@@ -253,7 +253,14 @@ pub fn check_endpoint(endpoint: &str, deny_private: bool) -> Result<(), (String,
             format!("blob.register: endpoint host '{host}' is not allowed (loopback)"),
         ));
     }
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+    // 规范 parse 之外再过 inet_aton 语义归一："127.1"/"0x7f000001"/"2130706433"/
+    // "0177.0.0.1" 等形态 getaddrinfo 会解析回 IPv4，IpAddr::parse 却不认——不拦则
+    // loopback 恒拒被绕过。
+    if let Some(ip) = host
+        .parse::<std::net::IpAddr>()
+        .ok()
+        .or_else(|| inet_aton(host))
+    {
         let always_denied = match ip {
             std::net::IpAddr::V4(v4) => {
                 v4.is_loopback() || v4.is_link_local() || v4.is_unspecified()
@@ -280,13 +287,58 @@ pub fn check_endpoint(endpoint: &str, deny_private: bool) -> Result<(), (String,
             ));
         }
     }
-    // 域名（非 IP）：不做解析期拦截；公网 30x 跳内网由插件动态 handle 的重定向限制兜底
-    // （实施注：DNS rebinding 属部署级 egress 管控，本层不做）。
+    // 域名（非 IP）：不做解析期拦截。公网 30x 跳内网的残留缺口：插件签名 REST 面
+    // （rest.rs shared_client）已禁重定向；object_store 数据面（get/put/list，0.11
+    // ClientOptions 无 redirect 旋钮）仍跟随 reqwest 默认重定向——升级路径 = object_store
+    // 暴露 redirect policy 或自管 client。DNS rebinding 属部署级 egress 管控，本层不做。
     Ok(())
 }
 
 fn is_aws_imds_v6(v6: std::net::Ipv6Addr) -> bool {
     v6 == "fd00:ec2::254".parse::<std::net::Ipv6Addr>().unwrap_or(v6)
+}
+
+/// inet_aton(3) 语义的非规范 IPv4 解析：1~4 个 `.` 段，每段支持 0x 十六进制 /
+/// 前导 0 八进制 / 十进制；末段填满剩余字节（"127.1"→127.0.0.1，"0x7f000001"→
+/// 127.0.0.1）。非数字形态（真域名）返回 None 落回域名分支。
+fn inet_aton(host: &str) -> Option<std::net::IpAddr> {
+    if host.is_empty() || !host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.') {
+        return None;
+    }
+    let mut parts: Vec<u64> = Vec::new();
+    for seg in host.split('.') {
+        if seg.is_empty() {
+            return None;
+        }
+        let (radix, digits) =
+            if let Some(h) = seg.strip_prefix("0x").or_else(|| seg.strip_prefix("0X")) {
+                (16, h)
+            } else if seg.len() > 1 && seg.starts_with('0') {
+                (8, &seg[1..])
+            } else {
+                (10, seg)
+            };
+        let v = u64::from_str_radix(if digits.is_empty() { "0" } else { digits }, radix).ok()?;
+        parts.push(v);
+    }
+    if parts.len() > 4 {
+        return None;
+    }
+    let (last, init) = parts.split_last()?;
+    let mut addr: u64 = 0;
+    for (i, p) in init.iter().enumerate() {
+        if *p > 0xff {
+            return None;
+        }
+        addr |= p << (24 - 8 * i);
+    }
+    // 末段占剩余字节：1 段→32 bit，2 段→24，3 段→16，4 段→8。
+    let last_bits = 8 * (5 - parts.len()) as u32;
+    if *last >= (1u64 << last_bits) {
+        return None;
+    }
+    addr |= last;
+    Some(std::net::IpAddr::V4(std::net::Ipv4Addr::from(addr as u32)))
 }
 
 fn ip_is_private(ip: std::net::IpAddr) -> bool {

@@ -254,7 +254,7 @@ JS 侧 `catch (e) { e.code }` 分支；message 带 `[blob.<code>]` 前缀供日�
 | code | 场景 |
 |---|---|
 | `not_supported` | 后端不支持该能力 / 动态注册开关关闭 / local 带 url opts |
-| `param` | 参数错误（maxKeys/expiresIn/partNumber/token 形状/bucket opt） |
+| `param` | 参数错误（maxKeys/expiresIn/partNumber/token 形状/bucket opt/list prefix 含 `.`/`..` 段） |
 | `not_found` | 对象不存在（metadata 等）/ 动态后端未注册或已注销 / complete 后重试 |
 | `name_conflict` | 动态注册撞静态名或保留名 |
 | `quota_exceeded` | per-tenant 动态后端配额满 |

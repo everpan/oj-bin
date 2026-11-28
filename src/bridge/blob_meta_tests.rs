@@ -209,3 +209,19 @@ mod blob_meta_tests_support {
         out
     }
 }
+
+/// 前缀穿越防线：`.`/`..` 段在下降前拒绝（不拦则 join("..") 越出 blob root）。
+#[test]
+fn list_prefix_rejects_dot_segments() {
+    let root = tmp_root("traverse");
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    std::fs::write(root.join("sub/a.txt"), b"x").unwrap();
+    for bad in ["../", "..", "./", "sub/../", "sub/../../etc"] {
+        let r = walk_local(&root, &opts(bad, "", 100), None);
+        assert!(r.is_err(), "prefix {bad:?} must be rejected");
+    }
+    // 正常前缀不受影响。
+    let (objs, _, _) = walk_local(&root, &opts("sub/", "", 100), None).unwrap();
+    assert_eq!(objs.len(), 1);
+    let _ = std::fs::remove_dir_all(&root);
+}

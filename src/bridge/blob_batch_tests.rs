@@ -77,3 +77,14 @@ async fn concurrency_clamped_to_max() {
         PEAK.load(std::sync::atomic::Ordering::SeqCst)
     );
 }
+
+/// item_error 只剥 `blob:<cat>:` 前缀：无前缀错误（local/旧插件）首词是正文，不可误删。
+#[test]
+fn item_error_strips_only_blob_prefix() {
+    let v = super::item_error("blob:notfound: object 'x' not found");
+    assert_eq!(v["error"]["message"], "object 'x' not found");
+    assert_eq!(v["error"]["code"], "not_found");
+    let v = super::item_error("permission denied");
+    assert_eq!(v["error"]["message"], "permission denied");
+    assert_eq!(v["error"]["code"], "failed");
+}

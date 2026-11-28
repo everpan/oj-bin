@@ -314,6 +314,17 @@ pub fn walk_local(
         if seg.is_empty() {
             break; // 尾 `/` 或双斜杠：段结束
         }
+        // 防穿越：`.`/`..` 段拒绝下降（local key 本就不允许这两类段——valid_key；
+        // 不拦则 join("..") 会越出 blob root 列宿主目录）。
+        if seg == "." || seg == ".." {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "blob.list: prefix '{}' contains a '.' or '..' segment",
+                    opts.prefix
+                ),
+            ));
+        }
         let next = start.join(seg);
         if next.is_dir() {
             start = next;

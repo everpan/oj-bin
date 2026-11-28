@@ -558,6 +558,9 @@ fn build_store(c: &S3Cfg) -> Result<Arc<AmazonS3>, String> {
         // 默认 virtual-hosted 风格；path_style（MinIO/自建）切回。
         .with_virtual_hosted_style_request(!c.path_style);
     if c.dynamic {
+        // 注：object_store 0.11 ClientOptions 无 redirect policy 旋钮——动态端点
+        // 30x 跳私网的缺口只在签名 REST 面（rest.rs 禁重定向）被堵，数据面仍跟随
+        // reqwest 默认重定向（见宿主 blob_dynamic::check_endpoint 注释）。
         b = b
             .with_retry(RetryConfig {
                 backoff: Default::default(),
@@ -595,6 +598,62 @@ fn build_store(c: &S3Cfg) -> Result<Arc<AmazonS3>, String> {
 
 // ---- ABI 14 do_*（签名 REST 面；XML 提取 + 错误分类走 rest.rs，金样本单测锁定）----
 
+/// GET ?versions 响应 → 指定 key 的版本行（lastModifiedMs 倒序）。`prefix=key` 是
+/// 前缀匹配，必须按 Key == key 精确过滤——否则 versions("a") 会混入 "ab"/"a/old.txt"
+/// 等共享前缀 key 的版本。
+fn version_rows(text: &str, key: &str) -> Vec<serde_json::Value> {
+    let mut rows: Vec<(u64, serde_json::Value)> = Vec::new();
+    for r in rest::xml_entries(
+        text,
+        "Version",
+        &[
+            "Key",
+            "VersionId",
+            "IsLatest",
+            "LastModified",
+            "Size",
+            "ETag",
+        ],
+    ) {
+        if r[0].as_deref() != Some(key) {
+            continue;
+        }
+        let lm = rest::iso8601_to_ms(&r[3].clone().unwrap_or_default());
+        rows.push((
+            lm,
+            serde_json::json!({
+                "versionId": r[1].clone().unwrap_or_default(),
+                "isLatest": r[2].as_deref() == Some("true"),
+                "lastModifiedMs": lm,
+                "size": r[4].as_ref().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0),
+                "etag": r[5].as_ref().map(|e| e.trim_matches('"').to_string()),
+            }),
+        ));
+    }
+    for r in rest::xml_entries(
+        text,
+        "DeleteMarker",
+        &["Key", "VersionId", "IsLatest", "LastModified"],
+    ) {
+        if r[0].as_deref() != Some(key) {
+            continue;
+        }
+        let lm = rest::iso8601_to_ms(&r[3].clone().unwrap_or_default());
+        rows.push((
+            lm,
+            serde_json::json!({
+                "versionId": r[1].clone().unwrap_or_default(),
+                "isLatest": r[2].as_deref() == Some("true"),
+                "lastModifiedMs": lm,
+                "size": 0,
+                "isDeleteMarker": true,
+            }),
+        ));
+    }
+    rows.sort_by_key(|r| std::cmp::Reverse(r.0));
+    rows.into_iter().map(|(_, v)| v).collect()
+}
+
 impl BlobPluginState {
     /// REQ-B 对象枚举。list-type=2 原生分页（continuation-token 透传为不透明 token 的
     /// 内载荷）；includeVersions → GET ?versions（key-marker+version-id-marker 双标记
@@ -610,7 +669,13 @@ impl BlobPluginState {
         let client = rest::shared_client();
         if include_versions {
             // 版本视图：key-marker + version-id-marker 双标记打包为 JSON 串。
-            let cur = v["cursor"]["s3"].as_str().unwrap_or("");
+            let cur = v["cursor"].clone();
+            if !cur.is_null() && cur["s3"].as_str().is_none() {
+                // 与下方当前视图同口径：local 形游标贴给 s3 = 跨后端参数错误，
+                // 不静默当「无 cursor」从头列（token 驱动客户端会死循环翻页）。
+                return Err("blob:param: continuationToken does not belong to this backend".into());
+            }
+            let cur = cur["s3"].as_str().unwrap_or("");
             let (key_marker, vid_marker): (Option<String>, Option<String>) = if cur.is_empty() {
                 (None, None)
             } else {
@@ -954,47 +1019,9 @@ impl BlobPluginState {
             return Err(rest::classify_rest("versions", status, &body));
         }
         let text = String::from_utf8_lossy(&body);
-        let mut rows: Vec<(u64, serde_json::Value)> = Vec::new();
-        for r in rest::xml_entries(
-            &text,
-            "Version",
-            &["VersionId", "IsLatest", "LastModified", "Size", "ETag"],
-        ) {
-            let lm = rest::iso8601_to_ms(&r[2].clone().unwrap_or_default());
-            rows.push((
-                lm,
-                serde_json::json!({
-                    "versionId": r[0].clone().unwrap_or_default(),
-                    "isLatest": r[1].as_deref() == Some("true"),
-                    "lastModifiedMs": lm,
-                    "size": r[3].as_ref().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0),
-                    "etag": r[4].as_ref().map(|e| e.trim_matches('"').to_string()),
-                }),
-            ));
-        }
-        for r in rest::xml_entries(
-            &text,
-            "DeleteMarker",
-            &["VersionId", "IsLatest", "LastModified"],
-        ) {
-            let lm = rest::iso8601_to_ms(&r[2].clone().unwrap_or_default());
-            rows.push((
-                lm,
-                serde_json::json!({
-                    "versionId": r[0].clone().unwrap_or_default(),
-                    "isLatest": r[1].as_deref() == Some("true"),
-                    "lastModifiedMs": lm,
-                    "size": 0,
-                    "isDeleteMarker": true,
-                }),
-            ));
-        }
-        rows.sort_by_key(|r| std::cmp::Reverse(r.0));
-        Ok(
-            serde_json::json!({"versions": rows.into_iter().map(|(_, v)| v).collect::<Vec<_>>()})
-                .to_string()
-                .into_bytes(),
-        )
+        Ok(serde_json::json!({"versions": version_rows(&text, key)})
+            .to_string()
+            .into_bytes())
     }
 
     /// REQ-E 带参预签名：caps 探测（同槽 kind:"caps"）；带参 = AwsAuthorizer 语义经
@@ -1391,6 +1418,25 @@ mod tests {
             assert!(!valid_key(bad), "{bad}");
         }
         assert!(valid_key("a/b.png"));
+    }
+
+    /// versions 的 prefix 是前缀匹配：共享前缀的其他 key（"ab"、"a/old.txt"）必须
+    /// 被 Key == key 精确过滤掉；DeleteMarker 同口径；输出 lastModifiedMs 倒序。
+    #[test]
+    fn version_rows_filters_exact_key() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ListVersionsResult>
+  <Version><Key>a</Key><VersionId>v1</VersionId><IsLatest>true</IsLatest><LastModified>2024-01-01T00:00:00.000Z</LastModified><Size>3</Size><ETag>"e1"</ETag></Version>
+  <Version><Key>ab</Key><VersionId>v2</VersionId><IsLatest>true</IsLatest><LastModified>2024-01-02T00:00:00.000Z</LastModified><Size>4</Size><ETag>"e2"</ETag></Version>
+  <DeleteMarker><Key>a/old.txt</Key><VersionId>v3</VersionId><IsLatest>true</IsLatest><LastModified>2024-01-03T00:00:00.000Z</LastModified></DeleteMarker>
+  <DeleteMarker><Key>a</Key><VersionId>v0</VersionId><IsLatest>false</IsLatest><LastModified>2023-12-31T00:00:00.000Z</LastModified></DeleteMarker>
+</ListVersionsResult>"#;
+        let rows = version_rows(xml, "a");
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0]["versionId"], "v1");
+        assert_eq!(rows[1]["versionId"], "v0");
+        assert_eq!(rows[1]["isDeleteMarker"], true);
+        assert!(version_rows(xml, "missing").is_empty());
     }
 
     /// upload_url 信封必须是**合法 JSON**：URL 含非 ASCII（Rust `{:?}` 会产出 `\u{…}`

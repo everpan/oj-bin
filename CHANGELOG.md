@@ -119,6 +119,49 @@
   `roomStateSet` 补身份键回收语义；api-manual §server 冻结段清单补
   `predict`；jdbc.md 补 connect 超时一节。
 
+**评审修复轮二（/code-review xhigh，v0.1.140→HEAD 复审，10 项全清）**：
+
+- **local blob list 前缀防穿越**（important）：`walk_local` 的 prefix 下降循环
+  此前不拦 `.`/`..` 段，`blob.list({prefix:"../x"})` 可越出 blob root 列宿主
+  目录；现下降前逐段拒绝（`blob.list: prefix ... contains a '.' or '..'
+  segment`），local key 本就不允许这两类段（valid_key 同口径）。
+- **s3 versions 精确 key 过滤**（important）：`?versions&prefix=key` 是前缀
+  匹配，此前不过滤返回行，`blob.versions("a")` 混入 `"ab"`/`"a/old.txt"` 的
+  版本；现按 `Key == key` 精确过滤（Version 与 DeleteMarker 同口径），解析
+  抽为 `version_rows` 纯函数并补金样本单测。
+- **local urlCapabilities 不再落静默兜底**（important）：`LocalBlob::url_ex`
+  此前先验 key 后答 caps，探测占位空 key 必挂 → 回落全 false，把 local 真实
+  的 `returnsUnauthenticatedLink:true` 吞成 false（客户端可能把免鉴权裸链当
+  签名链接外发）；现 caps 探测先于 key 校验（与 s3 插件同口径）。
+- **SSRF 守卫补非规范 IPv4 形态**（important）：`check_endpoint` 此前只认
+  `IpAddr::parse` 的四段点分十进制，`127.1`/`0x7f000001`/`2130706433`/
+  `0177.0.0.1` 被当域名放行，绕过 loopback 恒拒；现按 inet_aton(3) 语义归一
+  （1~4 段、hex/octal/decimal、末段填剩余字节）后过同一套恒拒/deny 规则。
+- **JDBC stream_cancel 移出读线程**（important）：未知 stream_id 的 5s 有界
+  轮询此前内联在 stdin 读线程（cancel 与 close 竞争即触发），冻结全桥请求帧
+  ——v0.1.147 connect/disconnect 同款事故形态；现与 connect/disconnect 共用
+  单线程 executor 分发。
+- **JDBC connect executor 生命周期随 serve**（测试 9 连败根因）：static
+  executor 被首个 serve 的 EOF shutdown 毒化，同 JVM 后续 serve 的 connect/
+  cancel 提交全被 RejectedExecutionException 拒绝（生产单 serve 不触发）。
+  改为每次 serve 新建、EOF 收尾语义不变；测试驱动改双工 pacing（新
+  `TestServe`：connect 响应落地再发后续帧——handle 由响应分配，blast 全帧
+  是内联 connect 时代的化石，不代表生产时序）。jdbc-bridge 21/21 转绿。
+- **blob 批量错误消息不再误剥首词**（nit）：`item_error` 此前无脑剥首个空白
+  前 token，无前缀错误（local/旧插件）"permission denied" 变 "denied"；现仅
+  当首 token 以 `blob:` 开头才剥类别前缀。
+- **s3 includeVersions 跨后端 cursor 报错**（nit）：local 形游标此前被静默当
+  「无 cursor」从头列（token 驱动客户端死循环翻页）；现与当前视图同口径报
+  `blob:param: continuationToken does not belong to this backend`。
+- **SSRF 重定向注释更正**（nit）：object_store 0.11 ClientOptions 无 redirect
+  旋钮，数据面（get/put/list）仍跟随 reqwest 默认重定向——原注释声称的「插件
+  动态 handle 重定向限制兜底」不实，更正为残留缺口说明（签名 REST 面已禁
+  重定向；升级路径 = object_store 暴露 redirect policy 或自管 client）。
+- **uploadUrl multipart 翻译按解析判定**（nit）：kind 翻译的守卫两操作数重复
+  且子串匹配漏带空白的 `{"kind": "multipart"}`；现 parse JSON 后按
+  `v["kind"] == "multipart"` 判定，非 multipart 的 opts 原文透传。
+- **xtask 注释更正**（nit）：第一方插件数 11→12（db×2→db×3）。
+
 ## v0.1.145（2026-11-24，未打标签）
 
 **REQ-PREDICT Phase 4：预测执行与合规网关（上游 UPSTREAM-REQS §3.2 五条验收对照；

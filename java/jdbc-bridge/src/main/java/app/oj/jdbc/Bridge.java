@@ -31,16 +31,20 @@ public final class Bridge {
 
     private Bridge() {}
 
-    /** connect/disconnect 专用单线程 executor（v0.1.147 评审收口）：此前二者在
-     *  stdin 读线程**内联**执行——一个网络黑洞 connect 会无限阻塞 dispatcher，
-     *  所有会话的请求帧全停（全租户停摆）。单线程串行保持 connect/disconnect
-     *  的先后语义；写帧与常规路径同一把锁（跨 conn 帧可交错，既有语义）。 */
-    private static final ExecutorService CONNECT_EXEC =
-            Executors.newSingleThreadExecutor(r -> {
-                Thread t = new Thread(r, "oj-jdbc-connect");
-                t.setDaemon(true);
-                return t;
-            });
+    /** connect/disconnect 与 stream_cancel 分发专用单线程 executor（v0.1.147 评审收口）：
+     *  此前 connect/disconnect 在 stdin 读线程**内联**执行——一个网络黑洞 connect 会
+     *  无限阻塞 dispatcher，所有会话的请求帧全停（全租户停摆）；stream_cancel 的
+     *  未知 id 轮询同款（与 close 竞争冻结全桥 5s）。单线程串行保持 connect/disconnect
+     *  的先后语义；写帧与常规路径同一把锁（跨 conn 帧可交错，既有语义）。
+     *  生命周期随 serve 调用（每次 serve 新建、EOF 收尾）——static 共享会被首个
+     *  EOF 的 shutdown 毒化后续 serve（同 JVM 多次 serve 的调用方全灭）。 */
+    private static ExecutorService newConnectExecutor() {
+        return Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "oj-jdbc-connect");
+            t.setDaemon(true);
+            return t;
+        });
+    }
 
     /** 登录超时秒数：环境变量 OJ_JDBC_LOGIN_TIMEOUT_SECS > 0 覆盖，缺省 30。 */
     private static int loginTimeoutSecs() {
@@ -83,6 +87,7 @@ public final class Bridge {
      *  handle 投递到对应 Session 的单线程队列严格 FIFO。 */
     static void serve(BufferedReader in, BufferedWriter out) throws IOException {
         Object lock = new Object(); // 多 Session 执行线程并发写帧的互斥（不同 conn 的帧可交错）
+        ExecutorService connectExec = newConnectExecutor();
         String line;
         while ((line = in.readLine()) != null) {
             if (line.isEmpty()) {
@@ -99,7 +104,7 @@ public final class Bridge {
                     final long fid = id;
                     final BufferedWriter fout = out;
                     final Object flock = lock;
-                    CONNECT_EXEC.submit(() -> {
+                    connectExec.submit(() -> {
                         JSONObject resp;
                         try {
                             resp = new JSONObject().put("id", fid).put("ok", dispatch(req));
@@ -117,7 +122,14 @@ public final class Bridge {
                     continue;
                 }
                 if ("stream_cancel".equals(op)) {
-                    dispatchStreamCancel(req, s, out, lock, id);
+                    // cancel 的未知 stream_id 轮询（等 open 在途登记，有界 5s）不能在
+                    // 读线程内联——与 close 竞争时会把全桥请求帧冻结 5s（v0.1.147
+                    // connect/disconnect 同款事故形态）。复用 connect 的单线程
+                    // executor 串行：stream_open 登记在 Session 队列，与本 executor 无环路。
+                    final long fid = id;
+                    final BufferedWriter fout = out;
+                    final Object flock = lock;
+                    connectExec.submit(() -> dispatchStreamCancel(req, s, fout, flock, fid));
                     continue;
                 }
                 final long fid = id;
@@ -136,14 +148,14 @@ public final class Bridge {
         }
         // EOF：先等 connect/disconnect executor 收尾（有界 = 登录超时上界），
         // 再等各 Session 在途任务——响应全部落盘后再返回。
-        CONNECT_EXEC.shutdown();
+        connectExec.shutdown();
         try {
-            if (!CONNECT_EXEC.awaitTermination(loginTimeoutSecs() + 5L, TimeUnit.SECONDS)) {
-                CONNECT_EXEC.shutdownNow();
+            if (!connectExec.awaitTermination(loginTimeoutSecs() + 5L, TimeUnit.SECONDS)) {
+                connectExec.shutdownNow();
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            CONNECT_EXEC.shutdownNow();
+            connectExec.shutdownNow();
         }
         Session.drainAll();
     }

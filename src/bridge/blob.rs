@@ -696,12 +696,14 @@ impl BlobBackend for LocalBlob {
     /// 带参预签名：local 无 TTL/disposition——带 opts = 结构化 not_supported（不裸链
     /// 冒充分享链接）；caps 探测如实申报（免鉴权直链 = true）。
     async fn url_ex(&self, key: &str, op: &serde_json::Value) -> BridgeResult<serde_json::Value> {
-        os_path(key)?;
+        // caps 探测的 key 是宿主占位空串——先答能力再验 key（与 s3 插件同口径；
+        // 顺序反了会让 caps 必挂 os_path("") 落静默兜底，如实申报被吞）。
         if op["kind"].as_str() == Some("caps") {
             return Ok(serde_json::json!({
                 "maxTtlSeconds": 0, "supportsDisposition": false, "returnsUnauthenticatedLink": true
             }));
         }
+        os_path(key)?;
         Err("blob:not_supported: local blob backend has no presign TTL or disposition (use the default url or the host-authenticated /blob/ route)".into())
     }
 }
@@ -854,15 +856,20 @@ pub async fn op_blob_upload_url(
 ) -> Result<String, JsErrorBox> {
     let b = { backend_named(&state.borrow(), &name)? };
     // REQ 面 kind:"multipart" → 线协议 kind:"multipart_initiate"（JS 接口名与插件
-    // op kind 名解耦；v0.1.147 真机冒烟发现的翻译缺口）。
+    // op kind 名解耦；v0.1.147 真机冒烟发现的翻译缺口）。按解析后的 kind 判定——
+    // 子串匹配会漏带空白的 `{"kind": "multipart"}`。
     let op = match op.as_deref() {
-        Some(s) if s.contains(r#""kind":"multipart""#) || s.contains("\"kind\":\"multipart\"") => {
+        Some(s) => {
             let mut v: serde_json::Value = serde_json::from_str(s)
                 .map_err(|e| JsErrorBox::generic(format!("blob uploadUrl: bad opts JSON: {e}")))?;
-            v["kind"] = serde_json::Value::String("multipart_initiate".into());
-            serde_json::to_string(&v).map_err(|e| JsErrorBox::generic(e.to_string()))?
+            if v["kind"].as_str() == Some("multipart") {
+                v["kind"] = serde_json::Value::String("multipart_initiate".into());
+                serde_json::to_string(&v).map_err(|e| JsErrorBox::generic(e.to_string()))?
+            } else {
+                s.to_string()
+            }
         }
-        _ => op.unwrap_or_else(|| r#"{"kind":"put"}"#.into()),
+        None => r#"{"kind":"put"}"#.into(),
     };
     let v = b
         .upload_url(&key, &op)

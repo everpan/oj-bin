@@ -59,69 +59,57 @@ public class BridgeTest {
 
     @Test
     void txCommitMakesRowVisible() throws Exception {
-        BufferedReader in = new BufferedReader(new StringReader(
-                "{\"id\":1,\"op\":\"connect\",\"url\":\"jdbc:h2:mem:txc\"}\n"
-                        + "{\"id\":2,\"op\":\"exec\",\"handle\":1,\"sql\":\"create table t (id int, name varchar(20))\"}\n"
-                        + "{\"id\":3,\"op\":\"begin\",\"handle\":1}\n"
-                        + "{\"id\":4,\"op\":\"tx_exec\",\"handle\":1,\"tx_id\":1,\"sql\":\"insert into t values (1, 'a')\"}\n"
-                        + "{\"id\":5,\"op\":\"tx_commit\",\"handle\":1,\"tx_id\":1}\n"
-                        + "{\"id\":6,\"op\":\"query\",\"handle\":1,\"sql\":\"select id, name from t\"}\n"));
-        StringWriter sw = new StringWriter();
-        Bridge.serve(in, new BufferedWriter(sw));
-        String[] lines = sw.toString().split("\n");
-        JSONObject begin = new JSONObject(lines[2]);
+        java.util.List<JSONObject> f = serveFrames(
+                "{\"id\":1,\"op\":\"connect\",\"url\":\"jdbc:h2:mem:txc\"}",
+                "{\"id\":2,\"op\":\"exec\",\"handle\":1,\"sql\":\"create table t (id int, name varchar(20))\"}",
+                "{\"id\":3,\"op\":\"begin\",\"handle\":1}",
+                "{\"id\":4,\"op\":\"tx_exec\",\"handle\":1,\"tx_id\":1,\"sql\":\"insert into t values (1, 'a')\"}",
+                "{\"id\":5,\"op\":\"tx_commit\",\"handle\":1,\"tx_id\":1}",
+                "{\"id\":6,\"op\":\"query\",\"handle\":1,\"sql\":\"select id, name from t\"}");
+        JSONObject begin = f.get(2);
         assertTrue(begin.has("ok"), "expect ok frame: " + begin);
         assertEquals(1, begin.getJSONObject("ok").getLong("tx_id"));
-        JSONObject exec = new JSONObject(lines[3]);
+        JSONObject exec = f.get(3);
         assertTrue(exec.has("ok"), "expect ok frame: " + exec);
         assertEquals(1, exec.getInt("ok"));
-        JSONObject commit = new JSONObject(lines[4]);
+        JSONObject commit = f.get(4);
         assertTrue(commit.has("ok"), "expect ok frame: " + commit);
-        JSONObject rows = new JSONObject(lines[5]);
+        JSONObject rows = f.get(5);
         assertEquals(1, rows.getJSONObject("ok").getJSONArray("rows").length());
     }
 
     @Test
     void txRollbackUndoesInsert() throws Exception {
-        BufferedReader in = new BufferedReader(new StringReader(
-                "{\"id\":1,\"op\":\"connect\",\"url\":\"jdbc:h2:mem:txr\"}\n"
-                        + "{\"id\":2,\"op\":\"exec\",\"handle\":1,\"sql\":\"create table t (id int)\"}\n"
-                        + "{\"id\":3,\"op\":\"begin\",\"handle\":1}\n"
-                        + "{\"id\":4,\"op\":\"tx_exec\",\"handle\":1,\"tx_id\":1,\"sql\":\"insert into t values (1)\"}\n"
-                        + "{\"id\":5,\"op\":\"tx_rollback\",\"handle\":1,\"tx_id\":1}\n"
-                        + "{\"id\":6,\"op\":\"query\",\"handle\":1,\"sql\":\"select id from t\"}\n"));
-        StringWriter sw = new StringWriter();
-        Bridge.serve(in, new BufferedWriter(sw));
-        String[] lines = sw.toString().split("\n");
-        JSONObject rollback = new JSONObject(lines[4]);
+        java.util.List<JSONObject> f = serveFrames(
+                "{\"id\":1,\"op\":\"connect\",\"url\":\"jdbc:h2:mem:txr\"}",
+                "{\"id\":2,\"op\":\"exec\",\"handle\":1,\"sql\":\"create table t (id int)\"}",
+                "{\"id\":3,\"op\":\"begin\",\"handle\":1}",
+                "{\"id\":4,\"op\":\"tx_exec\",\"handle\":1,\"tx_id\":1,\"sql\":\"insert into t values (1)\"}",
+                "{\"id\":5,\"op\":\"tx_rollback\",\"handle\":1,\"tx_id\":1}",
+                "{\"id\":6,\"op\":\"query\",\"handle\":1,\"sql\":\"select id from t\"}");
+        JSONObject rollback = f.get(4);
         assertTrue(rollback.has("ok"), "expect ok frame: " + rollback);
-        JSONObject rows = new JSONObject(lines[5]);
+        JSONObject rows = f.get(5);
         assertEquals(0, rows.getJSONObject("ok").getJSONArray("rows").length());
     }
 
     @Test
     void nestedBeginReturnsErr() throws Exception {
-        BufferedReader in = new BufferedReader(new StringReader(
-                "{\"id\":1,\"op\":\"connect\",\"url\":\"jdbc:h2:mem:txn\"}\n"
-                        + "{\"id\":2,\"op\":\"begin\",\"handle\":1}\n"
-                        + "{\"id\":3,\"op\":\"begin\",\"handle\":1}\n"));
-        StringWriter sw = new StringWriter();
-        Bridge.serve(in, new BufferedWriter(sw));
-        String[] lines = sw.toString().split("\n");
-        JSONObject err = new JSONObject(lines[2]);
+        java.util.List<JSONObject> f = serveFrames(
+                "{\"id\":1,\"op\":\"connect\",\"url\":\"jdbc:h2:mem:txn\"}",
+                "{\"id\":2,\"op\":\"begin\",\"handle\":1}",
+                "{\"id\":3,\"op\":\"begin\",\"handle\":1}");
+        JSONObject err = f.get(2);
         assertEquals(3, err.getLong("id"));
         assertTrue(err.has("err"), "expect err frame: " + err);
     }
 
     @Test
     void unknownTxIdReturnsErr() throws Exception {
-        BufferedReader in = new BufferedReader(new StringReader(
-                "{\"id\":1,\"op\":\"connect\",\"url\":\"jdbc:h2:mem:txu\"}\n"
-                        + "{\"id\":2,\"op\":\"tx_commit\",\"handle\":1,\"tx_id\":99}\n"));
-        StringWriter sw = new StringWriter();
-        Bridge.serve(in, new BufferedWriter(sw));
-        String[] lines = sw.toString().split("\n");
-        JSONObject err = new JSONObject(lines[1]);
+        java.util.List<JSONObject> f = serveFrames(
+                "{\"id\":1,\"op\":\"connect\",\"url\":\"jdbc:h2:mem:txu\"}",
+                "{\"id\":2,\"op\":\"tx_commit\",\"handle\":1,\"tx_id\":99}");
+        JSONObject err = f.get(1);
         assertEquals(2, err.getLong("id"));
         assertTrue(err.has("err"), "expect err frame: " + err);
     }
@@ -242,16 +230,7 @@ public class BridgeTest {
     }
 
     private static java.util.List<JSONObject> serveFrames(String... reqs) throws Exception {
-        BufferedReader in = new BufferedReader(new StringReader(String.join("\n", reqs) + "\n"));
-        StringWriter sw = new StringWriter();
-        Bridge.serve(in, new BufferedWriter(sw));
-        java.util.List<JSONObject> frames = new java.util.ArrayList<>();
-        for (String l : sw.toString().split("\n")) {
-            if (!l.isEmpty()) {
-                frames.add(new JSONObject(l));
-            }
-        }
-        return frames;
+        return TestServe.frames(reqs);
     }
 
     @Test

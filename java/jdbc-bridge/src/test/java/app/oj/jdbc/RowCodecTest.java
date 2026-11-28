@@ -108,20 +108,15 @@ class RowCodecTest {
     /** T3 遗留负向用例：绑参数目不匹配只回 err 帧，serve 循环不中断。 */
     @Test
     void paramCountMismatchReturnsErrAndLoopSurvives() throws Exception {
-        BufferedReader in = new BufferedReader(new StringReader(String.join("\n",
+        java.util.List<JSONObject> f = TestServe.frames(
                 "{\"id\":1,\"op\":\"connect\",\"url\":\"jdbc:h2:mem:mismatch\"}",
                 "{\"id\":2,\"op\":\"query\",\"handle\":1,\"sql\":\"select ?\",\"params\":[1,2]}",
-                "{\"id\":3,\"op\":\"query\",\"handle\":1,\"sql\":\"select 1 as x\"}")
-                + "\n"));
-        StringWriter sw = new StringWriter();
-        Bridge.serve(in, new BufferedWriter(sw));
-
-        String[] lines = sw.toString().split("\n");
-        assertEquals(3, lines.length);
-        JSONObject bad = new JSONObject(lines[1]);
+                "{\"id\":3,\"op\":\"query\",\"handle\":1,\"sql\":\"select 1 as x\"}");
+        assertEquals(3, f.size());
+        JSONObject bad = f.get(1);
         assertEquals(2, bad.getLong("id"));
         assertTrue(bad.has("err"), "参数不匹配须回 err 帧: " + bad);
-        JSONObject good = new JSONObject(lines[2]);
+        JSONObject good = f.get(2);
         assertEquals(3, good.getLong("id"));
         assertTrue(good.has("ok"), "err 帧后循环须存活: " + good);
     }
@@ -192,28 +187,23 @@ class RowCodecTest {
 
     @Test
     void bridgeQueryExecFrames() throws Exception {
-        BufferedReader in = new BufferedReader(new StringReader(String.join("\n",
+        java.util.List<JSONObject> f = TestServe.frames(
                 "{\"id\":1,\"op\":\"connect\",\"url\":\"jdbc:h2:mem:frames\"}",
                 "{\"id\":2,\"op\":\"exec\",\"handle\":1,"
                         + "\"sql\":\"create table t(a int, b varchar, c double, d boolean, e blob)\"}",
                 "{\"id\":3,\"op\":\"exec\",\"handle\":1,"
                         + "\"sql\":\"insert into t values(?,?,?,?,?)\","
                         + "\"params\":[1,null,1.5,true,\"$blob:aGk=\"]}",
-                "{\"id\":4,\"op\":\"query\",\"handle\":1,\"sql\":\"select a,b,c,d,e from t\"}")
-                + "\n"));
-        StringWriter sw = new StringWriter();
-        Bridge.serve(in, new BufferedWriter(sw));
-
-        String[] lines = sw.toString().split("\n");
-        assertEquals(4, lines.length);
-        JSONObject connect = new JSONObject(lines[0]);
+                "{\"id\":4,\"op\":\"query\",\"handle\":1,\"sql\":\"select a,b,c,d,e from t\"}");
+        assertEquals(4, f.size());
+        JSONObject connect = f.get(0);
         assertTrue(connect.has("ok"), "expect ok frame: " + connect);
 
-        JSONObject exec = new JSONObject(lines[2]);
+        JSONObject exec = f.get(2);
         assertEquals(3, exec.getLong("id"));
         assertEquals(1, exec.getInt("ok"), "exec 回受影响行数");
 
-        JSONObject query = new JSONObject(lines[3]);
+        JSONObject query = f.get(3);
         assertEquals(4, query.getLong("id"));
         JSONObject row = query.getJSONObject("ok").getJSONArray("rows").getJSONObject(0);
         assertEquals(1, row.getInt("A"));

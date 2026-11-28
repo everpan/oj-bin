@@ -793,7 +793,7 @@ mod tests {
 
     #[test]
     fn given_first_party_plugins_when_listed_then_covers_all_axes() {
-        // 业务约定：11 个第一方插件 = es/db×2/blob/bus×2/kv/auth/mail/ldap/predict。
+        // 业务约定：12 个第一方插件 = es/db×3/blob/bus×2/kv/auth/mail/ldap/predict。
         assert_eq!(PLUGINS.len(), 12);
         assert!(PLUGINS.contains(&"auth"));
         assert!(PLUGINS.contains(&"bus-kafka"));

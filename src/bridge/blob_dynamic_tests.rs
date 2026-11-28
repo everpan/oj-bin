@@ -138,6 +138,20 @@ fn ssrf_endpoint_guard() {
     ] {
         assert!(check_endpoint(bad, false).is_err(), "{bad} must be denied");
     }
+    // 非规范 IPv4 形态（inet_aton 语义）：getaddrinfo 会解析回 loopback/metadata，
+    // IpAddr::parse 不认——必须过同一套恒拒规则。
+    for bad in [
+        "http://127.1:9000",
+        "http://0x7f000001:9000",
+        "http://2130706433:9000",
+        "http://0177.0.0.1:9000",
+        "http://0xa9fea9fe:9000", // 169.254.169.254 十六进制整串
+    ] {
+        assert!(check_endpoint(bad, false).is_err(), "{bad} must be denied");
+    }
+    // 非规范形态的 RFC1918 同样受 deny 开关管（0x0a000005 = 10.0.0.5）。
+    assert!(check_endpoint("http://0x0a000005:9000", false).is_ok());
+    assert!(check_endpoint("http://0x0a000005:9000", true).is_err());
     // RFC1918：默认放行（自建 MinIO），deny 开关生效。
     assert!(check_endpoint("http://192.168.65.2:9000", false).is_ok());
     assert!(check_endpoint("http://10.0.0.5:9000", true).is_err());

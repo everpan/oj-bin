@@ -555,3 +555,24 @@ async fn op_blob_content_type_via_bridge() {
     assert_eq!(v["data"]["inferred"], "image/png");
     assert_eq!(v["data"]["missing"], "");
 }
+
+/// caps 探测（key="" 占位）必须先答能力再验 key——顺序反了会落静默兜底，
+/// 把 local 真实的 returnsUnauthenticatedLink:true 吞成 false。
+#[tokio::test(flavor = "current_thread")]
+async fn local_url_caps_answered_before_key_validation() {
+    let root = tmp_root();
+    let b = LocalBlob::new(&root, "/v1/api").unwrap();
+    let v = b
+        .url_ex("", &serde_json::json!({"kind": "caps"}))
+        .await
+        .unwrap();
+    assert_eq!(v["returnsUnauthenticatedLink"], true);
+    assert_eq!(v["maxTtlSeconds"], 0);
+    // 非 caps 路径仍先验 key：空 key 拒绝。
+    assert!(
+        b.url_ex("", &serde_json::json!({"kind": "share"}))
+            .await
+            .is_err()
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

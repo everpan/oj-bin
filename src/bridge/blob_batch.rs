@@ -42,8 +42,13 @@ fn item_code(prefixed: &str) -> &'static str {
 }
 
 /// 单项错误 → `{ok:false,error:{code,message}}` 值（剥类别前缀，保留 detail）。
+/// 仅当首 token 是 `blob:<cat>:` 前缀才剥——无前缀错误（local/旧插件）首词是
+/// 正文（"permission denied" 剥成 "denied" 就是误删）。
 fn item_error(e: &str) -> serde_json::Value {
-    let msg = e.split_once(' ').map(|(_, r)| r).unwrap_or(e);
+    let msg = match e.split_once(' ') {
+        Some((head, rest)) if head.starts_with("blob:") => rest,
+        _ => e,
+    };
     serde_json::json!({"ok": false, "error": {"code": item_code(e), "message": msg}})
 }
 
