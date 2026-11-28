@@ -1045,7 +1045,7 @@ pub async fn op_blob_multipart_complete(
         .into_iter()
         .map(|p| {
             serde_json::json!({
-                "part_number": p.get("partNumber").or_else(|| p.get("part_number")).cloned().unwrap_or(0),
+                "part_number": p.get("partNumber").or_else(|| p.get("part_number")).cloned().unwrap_or(serde_json::Value::from(0)),
                 "etag": p.get("etag").cloned().unwrap_or_default(),
             })
         })
