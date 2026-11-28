@@ -1037,11 +1037,24 @@ pub async fn op_blob_multipart_complete(
 ) -> Result<String, JsErrorBox> {
     let parts: serde_json::Value = serde_json::from_str(&parts)
         .map_err(|e| JsErrorBox::generic(format!("blob.multipartComplete: bad parts JSON: {e}")))?;
+    // JS 面 camelCase（partNumber）→ 线协议 snake_case（part_number）。
+    let norm: Vec<serde_json::Value> = parts
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| {
+            serde_json::json!({
+                "part_number": p.get("partNumber").or_else(|| p.get("part_number")).cloned().unwrap_or(0),
+                "etag": p.get("etag").cloned().unwrap_or_default(),
+            })
+        })
+        .collect();
     multipart_op(
         state,
         name,
         key,
-        serde_json::json!({"kind":"multipart_complete","upload_id":upload_id,"parts":parts}),
+        serde_json::json!({"kind":"multipart_complete","upload_id":upload_id,"parts":norm}),
     )
     .await
 }
