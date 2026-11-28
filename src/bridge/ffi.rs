@@ -225,6 +225,12 @@ impl Drop for FfiGuard {
 }
 
 fn ffi_err(ctx: &str, e: impl std::fmt::Display) -> Box<dyn std::error::Error + Send + Sync> {
+    let s = e.to_string();
+    // blob 轴错误类别前缀契约（v0.1.147）：插件侧已分类的错误原样透传——
+    // 宿主的 ping/批量分类靠前缀判别，包一层 "ffi …:" 会让类别失效。
+    if s.starts_with("blob:") {
+        return s.into();
+    }
     format!("ffi {ctx}: {e}").into()
 }
 
