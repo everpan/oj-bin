@@ -959,13 +959,13 @@ globalThis.blob = (name) => ({
   // Best effort: a failed probe lands in errors (field/code/message); the call itself
   // does not throw. Cost note: three S3 probes per call.
   bucketInfo: (bucket) =>
-    blobUnwrap(op_blob_bucket_info(String(name), String(bucket))).then((v) => v),
+    blobUnwrap(op_blob_bucket_info(String(bucket), String(name))).then((v) => v),
   // metadata(key) -> {contentType?, size, lastModifiedMs, etag?, userMetadata, errors?}.
   // Never contains a URL. Missing object -> throws not_found.
-  metadata: (key) => blobUnwrap(op_blob_metadata(String(name), String(key))).then((v) => v),
+  metadata: (key) => blobUnwrap(op_blob_metadata(String(key), String(name))).then((v) => v),
   // versions(key) -> [{versionId, isLatest, lastModifiedMs, size, isDeleteMarker?}]
   // sorted lastModified desc; [] when versioning is off or the key is absent.
-  versions: (key) => blobUnwrap(op_blob_versions(String(name), String(key))).then((v) => v.versions),
+  versions: (key) => blobUnwrap(op_blob_versions(String(key), String(name))).then((v) => v.versions),
   // urlCapabilities() -> {maxTtlSeconds, supportsDisposition, returnsUnauthenticatedLink}.
   // returnsUnauthenticatedLink=true: use the host-authenticated route instead of
   // handing the link to end users.
