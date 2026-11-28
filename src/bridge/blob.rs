@@ -853,8 +853,19 @@ pub async fn op_blob_upload_url(
     #[string] op: Option<String>,
 ) -> Result<String, JsErrorBox> {
     let b = { backend_named(&state.borrow(), &name)? };
+    // REQ 面 kind:"multipart" → 线协议 kind:"multipart_initiate"（JS 接口名与插件
+    // op kind 名解耦；v0.1.147 真机冒烟发现的翻译缺口）。
+    let op = match op.as_deref() {
+        Some(s) if s.contains(r#""kind":"multipart""#) || s.contains("\"kind\":\"multipart\"") => {
+            let mut v: serde_json::Value = serde_json::from_str(s)
+                .map_err(|e| JsErrorBox::generic(format!("blob uploadUrl: bad opts JSON: {e}")))?;
+            v["kind"] = serde_json::Value::String("multipart_initiate".into());
+            serde_json::to_string(&v).map_err(|e| JsErrorBox::generic(e.to_string()))?
+        }
+        _ => op.unwrap_or_else(|| r#"{"kind":"put"}"#.into()),
+    };
     let v = b
-        .upload_url(&key, op.as_deref().unwrap_or(r#"{"kind":"put"}"#))
+        .upload_url(&key, &op)
         .await
         .map_err(|e| JsErrorBox::generic(e.to_string()))?;
     serde_json::to_string(&v).map_err(|e| JsErrorBox::generic(e.to_string()))
