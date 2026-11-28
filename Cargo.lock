@@ -4316,7 +4316,7 @@ dependencies = [
 
 [[package]]
 name = "oj"
-version = "0.1.146"
+version = "0.1.147"
 dependencies = [
  "async-trait",
  "axum",
@@ -4363,11 +4363,13 @@ dependencies = [
 name = "oj-blob-s3"
 version = "0.1.0"
 dependencies = [
+ "hmac 0.12.1",
  "object_store 0.11.2",
  "oj-plugin-ffi",
  "reqwest 0.13.1",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
 ]
 

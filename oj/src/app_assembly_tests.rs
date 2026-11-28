@@ -57,6 +57,8 @@ fn stable_min(platform: Option<Arc<PlatformGrant>>, old: PerGenAssembly) -> Stab
             &only_js::bridge::db_policy::DbImportSection::default(),
         )),
         exec_sessions: Arc::new(only_js::bridge::db_exec::ExecRegistry::default()),
+        blob_dynamic: only_js::bridge::blob_dynamic::BlobDynamicRegistry::disabled(),
+        blob_upload_limits: (1024 * 1024 * 1024, 5 * 1024 * 1024 * 1024),
         mgmt_section: Arc::new(only_js::bridge::db_policy::MgmtSection::default()),
         mgmt_axes: only_js::bridge::generic_axis::registry_from(vec![]),
         mgmt: Arc::new(only_js::bridge::mgmt::MgmtRegistry::new(16, 4)),

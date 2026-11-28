@@ -798,6 +798,8 @@ async fn oj_require_cjs_interop_end_to_end() {
             allow_as_tenant: false,
         }))),
         input_contracts: None, // 单测路径不注入契约（默认不校验）
+        blob_dynamic: crate::bridge::blob_dynamic::BlobDynamicRegistry::disabled(),
+        blob_upload_limits: (1024 * 1024 * 1024, 5 * 1024 * 1024 * 1024),
         seq_ensured: std::sync::Mutex::new(std::collections::HashSet::new()),
         secret_keys: None,
         module_index: None,

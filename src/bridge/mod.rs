@@ -25,6 +25,9 @@ mod accessor_sqlx;
 pub mod audit;
 pub mod auth;
 pub mod blob;
+pub mod blob_batch;
+pub mod blob_dynamic;
+pub mod blob_meta;
 pub mod broker;
 mod bus;
 pub mod bus_backend;
@@ -299,6 +302,14 @@ pub struct StableState {
     /// 执行登记表（U-5 v0.1.96）：`db.cancel(executionId)` 的跨请求路由表。
     /// 进程级生命周期（热更存活），无配置段（取消判权只看归属主体）。
     pub exec_sessions: Arc<db_exec::ExecRegistry>,
+    /// blob 动态后端注册表（REQ-A，v0.1.147）：进程级生命周期（热更存活；exec_sessions
+    /// 同款注入），租户作用域命名后端 + secretRef 宿主解封 + SSRF 底线。旋钮与工厂在
+    /// 装配期冻结（blob 段 restart_pending）。
+    pub blob_dynamic: Arc<blob_dynamic::BlobDynamicRegistry>,
+    /// 上传上限（REQ-F，v0.1.147）：(直传 PUT 硬顶 = server.blob_upload_max_bytes，
+    /// 单 part 咨询值 = blob.upload_part_max_bytes)。multipart 走预签名不经宿主，
+    /// 后者为咨询值；装配期冻结。
+    pub blob_upload_limits: (u64, u64),
     /// 管理面配置段（U-15）+ 装配期收编的泛型轴（**不进** `axis()` 公开面）+ 运行期登记表。
     pub mgmt_section: Arc<db_policy::MgmtSection>,
     pub mgmt_axes: generic_axis::GenericAxisRegistry,
@@ -414,6 +425,10 @@ pub struct Extras {
     pub audit: Option<Arc<audit::AuditStore>>,
     /// 执行登记表（装配层构造后注入，以便热更前后同源）。None = 进程内新表。
     pub exec_sessions: Option<Arc<db_exec::ExecRegistry>>,
+    /// blob 动态后端注册表（REQ-A）。None = 进程内新空表（禁用旋钮，`oj test` 路径）。
+    pub blob_dynamic: Option<Arc<blob_dynamic::BlobDynamicRegistry>>,
+    /// 上传上限（REQ-F）。None = (1 GiB, 5 GiB) 缺省（直传 PUT 硬顶，单 part 咨询值）。
+    pub blob_upload_limits: Option<(u64, u64)>,
     /// 任务式导出段 + 登记表（U-18 v0.1.104，`db_export:`）。None = 段落缺省 + 新表。
     pub export_section: Option<Arc<db_policy::DbExportSection>>,
     pub export_registry: Option<Arc<db_export::ExportRegistry>>,
@@ -670,6 +685,25 @@ deno_core::extension!(
         blob::op_blob_copy,
         blob::op_blob_move,
         blob::op_blob_read_range,
+        blob_dynamic::op_blob_register,
+        blob_dynamic::op_blob_unregister,
+        blob_dynamic::op_blob_ping,
+        blob_dynamic::op_blob_list_registered,
+        blob_batch::op_blob_delete_batch,
+        blob_batch::op_blob_copy_batch,
+        blob_batch::op_blob_move_batch,
+        blob::op_blob_upload_part_url,
+        blob::op_blob_multipart_parts,
+        blob::op_blob_multipart_complete,
+        blob::op_blob_multipart_abort,
+        blob::op_blob_upload_limits,
+        blob_meta::op_blob_list,
+        blob_meta::op_blob_buckets,
+        blob_meta::op_blob_bucket_info,
+        blob_meta::op_blob_metadata,
+        blob_meta::op_blob_versions,
+        blob_meta::op_blob_url_ex,
+        blob_meta::op_blob_url_capabilities,
         bus::op_bus_publish,
         bus::op_bus_publish_bin,
         bus::op_bus_subscribe,
@@ -1109,6 +1143,15 @@ impl Bridge {
             .clone()
             .unwrap_or_else(|| Arc::new(HashMap::new()));
         let secret_keys = extras.secret_keys.clone();
+        // 缺省（oj test / 嵌入式直构造）= disabled()：register 族全部
+        // not_supported / plugin_missing，静态后端不受影响。
+        let blob_dynamic = extras
+            .blob_dynamic
+            .clone()
+            .unwrap_or_else(blob_dynamic::BlobDynamicRegistry::disabled);
+        let blob_upload_limits = extras
+            .blob_upload_limits
+            .unwrap_or((1024 * 1024 * 1024, 5 * 1024 * 1024 * 1024));
         // 每代装配槽：装配层穿参（Extras.assembly，跨 Bridge 单实例）优先；
         // 缺省 = registry 参数 + Extras fallback 字段包初代（oj test / 嵌入式形态）。
         let assembly: AssemblySlot = match extras.assembly.clone() {
@@ -1172,6 +1215,8 @@ impl Bridge {
             predict_section,
             predict_axes,
             secret_keys,
+            blob_dynamic,
+            blob_upload_limits,
             db_access_rt: extras
                 .db_access_rt
                 .unwrap_or_else(|| Arc::new(Mutex::new(HashMap::new()))),

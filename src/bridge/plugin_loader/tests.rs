@@ -874,6 +874,12 @@ extern "C" fn pl_blob_read_range_stub(_h: u64, _k: RString, _o: u64, _l: u64) ->
 }
 extern "C" fn pl_blob_close(_h: u64) {}
 
+extern "C" fn pl_blob_list_stub(_h: u64, _op: RString) -> FfiFuture {
+    oj_plugin_ffi::ready_err("stub")
+}
+extern "C" fn pl_blob_meta_stub(_h: u64, _k: RString, _op: RString) -> FfiFuture {
+    oj_plugin_ffi::ready_err("stub")
+}
 static PL_BLOB_VT: BlobBackendVtable = BlobBackendVtable {
     connect: pl_blob_connect,
     put: pl_blob_put,
@@ -890,6 +896,12 @@ static PL_BLOB_VT: BlobBackendVtable = BlobBackendVtable {
     copy: pl_blob_copy_stub,
     move_to: pl_blob_copy_stub,
     read_range: pl_blob_read_range_stub,
+    list: pl_blob_list_stub,
+    buckets: pl_blob_stub,
+    bucket_info: pl_blob_stub,
+    metadata: pl_blob_meta_stub,
+    versions: pl_blob_meta_stub,
+    url_ex: pl_blob_meta_stub,
 };
 
 /// 七类加载失败的 Display 文案（运维 / CLI 报错可读，spec §4 失败分类）。

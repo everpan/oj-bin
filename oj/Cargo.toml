@@ -1,6 +1,6 @@
 [package]
 name = "oj"
-version = "0.1.146"
+version = "0.1.147"
 edition = "2024"
 authors = ["everpan <unix@vip.qq.com>"]
 

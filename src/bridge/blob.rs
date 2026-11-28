@@ -99,6 +99,45 @@ pub trait BlobBackend: Send + Sync {
         let end = offset.saturating_add(len).min(size) as usize;
         Ok(all[start..end].to_vec())
     }
+
+    /// REQ-F：multipart 上传能力（uploadLimits.multipartSupported 数据源）。
+    /// 默认 false；FFI 后端（s3 插件，ABI 同代）为 true。core 内部 trait 方法，非 ABI。
+    fn multipart_supported(&self) -> bool {
+        false
+    }
+
+    // ---- ABI 14（v0.1.147）REQ-B/C/E 新面：默认 = 结构化 not_supported（错误类别
+    // 前缀契约，见 oj-plugin-ffi/src/blob.rs）。返回值 = 契约 JSON；op 层包 envelope。
+
+    /// 对象枚举（REQ-B）。opts 已由 op 层校验（maxKeys/token 身份绑定等）；
+    /// 返回原始游标页（nextContinuationToken 的身份签名由 op 层做）。
+    async fn list(
+        &self,
+        _opts: &super::blob_meta::ListOpts,
+    ) -> BridgeResult<super::blob_meta::ListPage> {
+        Err("blob:not_supported: list not implemented for this backend".into())
+    }
+    /// 桶枚举（REQ-C）。
+    async fn buckets(&self) -> BridgeResult<serde_json::Value> {
+        Err("blob:not_supported: buckets not implemented for this backend".into())
+    }
+    /// 桶信息（REQ-C，尽力而为；errors 逐项，不炸整调用）。
+    async fn bucket_info(&self, _bucket: &str) -> BridgeResult<serde_json::Value> {
+        Err("blob:not_supported: bucketInfo not implemented for this backend".into())
+    }
+    /// 对象元数据（REQ-C）。对象不存在 = Err(blob:notfound:)。
+    async fn metadata(&self, _key: &str) -> BridgeResult<serde_json::Value> {
+        Err("blob:not_supported: metadata not implemented for this backend".into())
+    }
+    /// 对象版本列表（REQ-C）：未开版本/不存在 = `[]`（验收 5 口径）。
+    async fn versions(&self, _key: &str) -> BridgeResult<serde_json::Value> {
+        Err("blob:not_supported: versions not implemented for this backend".into())
+    }
+    /// 带参预签名（REQ-E）：`{expiresIn?,disposition?,fileName?}` → `{url}`；
+    /// `{"kind":"caps"}` → 能力 JSON。local 后端带 opts = Err（不裸链冒充分享链接）。
+    async fn url_ex(&self, _key: &str, _op: &serde_json::Value) -> BridgeResult<serde_json::Value> {
+        Err("blob:not_supported: url_ex not implemented for this backend".into())
+    }
 }
 
 /// serve 结果：内联直出或重定向（s3 presign）。
@@ -539,6 +578,132 @@ impl BlobBackend for LocalBlob {
         }
         Ok(buf)
     }
+
+    // ---- ABI 14（REQ-B/C/E）local 形态 ----
+
+    /// 枚举：目录游走（层级字典序；sidecar/临时文件过滤）。includeVersions → 当前
+    /// 视图（REQ 明文：未开版本的桶返回当前视图不报错）。
+    async fn list(
+        &self,
+        opts: &super::blob_meta::ListOpts,
+    ) -> BridgeResult<super::blob_meta::ListPage> {
+        let after = match &opts.cursor {
+            Some(super::blob_meta::Cursor::Local { after }) => after.clone(),
+            Some(super::blob_meta::Cursor::S3 { .. }) => {
+                return Err("blob:param: continuationToken does not belong to this backend".into());
+            }
+            None => None,
+        };
+        let (objects, prefixes, truncated) = super::blob_meta::walk_local(&self.root, opts, after)
+            .map_err(|e| format!("blob list: {e}"))?;
+        let objects: Vec<serde_json::Value> = objects
+            .iter()
+            .map(|e| {
+                serde_json::json!({
+                    "key": e.key, "size": e.size, "lastModifiedMs": e.mtime_ms,
+                })
+            })
+            .collect();
+        // 截断时的原始游标 = 本页最后一条产出（objects 与 prefixes 合序的最后项——
+        // walk 按产出顺序，两列表各自最后一条取 key 序较大者）。
+        let raw_next = if truncated {
+            let o_last = objects
+                .last()
+                .map(|o| o["key"].as_str().unwrap_or_default().to_string());
+            let p_last = prefixes.last().cloned();
+            let after = match (o_last, p_last) {
+                (Some(o), Some(p)) => {
+                    if o.as_str().max(p.as_str()) == o.as_str() {
+                        ('o', o)
+                    } else {
+                        ('p', p)
+                    }
+                }
+                (Some(o), None) => ('o', o),
+                (None, Some(p)) => ('p', p),
+                (None, None) => {
+                    return Err("blob:list: truncated page with no entries".into());
+                }
+            };
+            Some(super::blob_meta::RawNext::Local { after })
+        } else {
+            None
+        };
+        Ok(super::blob_meta::ListPage {
+            objects,
+            prefixes,
+            raw_next,
+            is_truncated: truncated,
+        })
+    }
+
+    /// 桶枚举：装配真相 = 单根（R10 裁决——不编造 not_supported）。
+    async fn buckets(&self) -> BridgeResult<serde_json::Value> {
+        Ok(serde_json::json!({"buckets": [{"name": self.name}]}))
+    }
+
+    /// 桶信息：versioning Unknown + not_supported 逐项 errors（REQ-C local 口径）。
+    async fn bucket_info(&self, _bucket: &str) -> BridgeResult<serde_json::Value> {
+        Ok(serde_json::json!({
+            "versioning": "Unknown",
+            "errors": [
+                {"field": "versioning", "code": "not_supported", "message": "local backend has no versioning"},
+                {"field": "encryption", "code": "not_supported", "message": "local backend has no server-side encryption"},
+                {"field": "lifecycleRules", "code": "not_supported", "message": "local backend has no lifecycle rules"}
+            ]
+        }))
+    }
+
+    /// 元数据：stat + `.ct` sidecar（可推导字段如实回显，其余逐项 errors——不编造值）。
+    async fn metadata(&self, key: &str) -> BridgeResult<serde_json::Value> {
+        let fs_path = self
+            .fs_path(key)
+            .map_err(|e| format!("blob:notfound: metadata: {e}"))?;
+        let md = tokio::fs::metadata(&fs_path)
+            .await
+            .map_err(|_| format!("blob:notfound: metadata: object '{key}' not found"))?;
+        let last_modified_ms = md
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let ct = std::fs::read_to_string(self.ct_path(key))
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| infer_content_type(key));
+        Ok(serde_json::json!({
+            "contentType": ct,
+            "size": md.len(),
+            "lastModifiedMs": last_modified_ms,
+            "userMetadata": {},
+            "errors": [
+                {"field": "etag", "code": "not_supported", "message": "local backend does not store etags"},
+                {"field": "storageClass", "code": "not_supported", "message": "local backend has no storage classes"},
+                {"field": "encryption", "code": "not_supported", "message": "local backend has no server-side encryption"},
+                {"field": "checksums", "code": "not_supported", "message": "local backend does not store checksums"},
+                {"field": "versionId", "code": "not_supported", "message": "local backend has no versioning"},
+                {"field": "userMetadata", "code": "not_supported", "message": "local backend stores no user metadata"}
+            ]
+        }))
+    }
+
+    /// 版本：local 无版本 → `[]`（REQ-C 验收 5 口径，与「未开版本的桶」一致）。
+    async fn versions(&self, _key: &str) -> BridgeResult<serde_json::Value> {
+        Ok(serde_json::json!({"versions": []}))
+    }
+
+    /// 带参预签名：local 无 TTL/disposition——带 opts = 结构化 not_supported（不裸链
+    /// 冒充分享链接）；caps 探测如实申报（免鉴权直链 = true）。
+    async fn url_ex(&self, key: &str, op: &serde_json::Value) -> BridgeResult<serde_json::Value> {
+        os_path(key)?;
+        if op["kind"].as_str() == Some("caps") {
+            return Ok(serde_json::json!({
+                "maxTtlSeconds": 0, "supportsDisposition": false, "returnsUnauthenticatedLink": true
+            }));
+        }
+        Err("blob:not_supported: local blob backend has no presign TTL or disposition (use the default url or the host-authenticated /blob/ route)".into())
+    }
 }
 
 // S3 驱动 Task 4.2 迁出：`oj-blob-s3` cdylib 插件承载（core 只留 LocalBlob）。
@@ -586,19 +751,35 @@ pub fn registry_with_default(b: Arc<dyn BlobBackend>) -> Arc<BlobRegistry> {
 }
 
 /// 按名取后端（spec §2）：default 经别名解析（CLI `--blob` 选源）；default 缺失保留旧文案；
-/// 其余名字缺失报「blob backend '<name>' not configured」。
-fn backend_named(state: &OpState, name: &str) -> Result<Arc<dyn BlobBackend>, JsErrorBox> {
-    let reg = &state.borrow::<Arc<StableState>>().blobs;
+/// 其余名字静态 miss 后走动态臂（REQ-A，租户作用域），动态 miss 与静态 miss 文案区分。
+pub(crate) fn backend_named(
+    state: &OpState,
+    name: &str,
+) -> Result<Arc<dyn BlobBackend>, JsErrorBox> {
+    let st = state.borrow::<Arc<StableState>>().clone();
     if name == "default" {
-        return reg.default().ok_or_else(|| {
+        return st.blobs.default().ok_or_else(|| {
             JsErrorBox::generic("blob not configured (config blob: section missing)".to_string())
         });
     }
-    reg.get(name).ok_or_else(|| {
-        JsErrorBox::generic(format!(
+    if let Some(b) = st.blobs.get(name) {
+        return Ok(b);
+    }
+    // 动态臂：当前租户名空间（tenant_id 由服务端派生注入 ReqState，不接受调用方自报）。
+    let tenant = state.borrow::<super::ReqState>().req.tenant_id.clone();
+    if let Some(b) = st.blob_dynamic.get(tenant.as_deref(), name) {
+        return Ok(b);
+    }
+    if st.blob_dynamic.cfg().allow {
+        // 动态开关开启：miss 更可能是「未注册/已注销」而非配置缺失（评审：动态 miss 单独文案）。
+        Err(JsErrorBox::generic(format!(
+            "blob backend '{name}' not registered (blob.register it, or declare it in config blob.backends)"
+        )))
+    } else {
+        Err(JsErrorBox::generic(format!(
             "blob backend '{name}' not configured (config blob.backends.{name} missing)"
-        ))
-    })
+        )))
+    }
 }
 
 /// blob.put(key, bytes, contentType?)。
@@ -755,6 +936,139 @@ pub async fn op_blob_read_range(
     b.read_range(&key, offset, len)
         .await
         .map_err(|e| JsErrorBox::generic(e.to_string()))
+}
+
+// ---- REQ-F（v0.1.147）multipart 上传面：走既有 upload_url op JSON（五态，插件契约
+// 见 oj-plugin-ffi/src/blob.rs）。local 后端 upload_url 对 multipart 一律 Err（结构化
+// not_supported 信封）。错误信封同 blob_dynamic（R11）。----
+
+/// multipart op JSON 组装 + upload_url 调用 + 信封包装（五态共用）。
+async fn multipart_op(
+    state: Rc<RefCell<OpState>>,
+    name: String,
+    key: String,
+    op: serde_json::Value,
+) -> Result<String, JsErrorBox> {
+    let b = { backend_named(&state.borrow(), &name)? };
+    let v = match b.upload_url(&key, &op.to_string()).await {
+        Ok(v) => v,
+        Err(e) => return Ok(super::blob_dynamic::prefixed_err_envelope(e.to_string())),
+    };
+    let mut env = serde_json::json!({"ok": true});
+    if let serde_json::Value::Object(map) = v {
+        for (k, val) in map {
+            env[k] = val;
+        }
+    }
+    Ok(env.to_string())
+}
+
+/// blob.uploadPartUrl(key, uploadId, partNumber, name?) → 预签名 PUT URL
+///（partNumber/uploadId 参与签名；TTL 15min）。
+#[op2]
+#[string]
+pub async fn op_blob_upload_part_url(
+    state: Rc<RefCell<OpState>>,
+    #[string] name: String,
+    #[string] key: String,
+    #[string] upload_id: String,
+    part_number: f64,
+) -> Result<String, JsErrorBox> {
+    let pn = match num_to_u64(part_number, "partNumber") {
+        Ok(v) => v,
+        Err(e) => {
+            return Ok(super::blob_dynamic::envelope_err("param", e.to_string()));
+        }
+    };
+    if !(1..=10000).contains(&pn) {
+        return Ok(super::blob_dynamic::envelope_err(
+            "param",
+            "blob.uploadPartUrl: partNumber must be 1..=10000".into(),
+        ));
+    }
+    multipart_op(
+        state,
+        name,
+        key,
+        serde_json::json!({"kind":"multipart_part","upload_id":upload_id,"part_number":pn}),
+    )
+    .await
+}
+
+/// blob.multipartParts(key, uploadId, name?) → 已完成分片（断点续传数据源）。
+#[op2]
+#[string]
+pub async fn op_blob_multipart_parts(
+    state: Rc<RefCell<OpState>>,
+    #[string] name: String,
+    #[string] key: String,
+    #[string] upload_id: String,
+) -> Result<String, JsErrorBox> {
+    multipart_op(
+        state,
+        name,
+        key,
+        serde_json::json!({"kind":"multipart_list_parts","upload_id":upload_id}),
+    )
+    .await
+}
+
+/// blob.multipartComplete(key, uploadId, parts, name?) → 提交（按 partNumber 排序在
+/// 插件侧强制；重复 partNumber 参数错误）。
+#[op2]
+#[string]
+pub async fn op_blob_multipart_complete(
+    state: Rc<RefCell<OpState>>,
+    #[string] name: String,
+    #[string] key: String,
+    #[string] upload_id: String,
+    #[string] parts: String,
+) -> Result<String, JsErrorBox> {
+    let parts: serde_json::Value = serde_json::from_str(&parts)
+        .map_err(|e| JsErrorBox::generic(format!("blob.multipartComplete: bad parts JSON: {e}")))?;
+    multipart_op(
+        state,
+        name,
+        key,
+        serde_json::json!({"kind":"multipart_complete","upload_id":upload_id,"parts":parts}),
+    )
+    .await
+}
+
+/// blob.multipartAbort(key, uploadId, name?) → 幂等（该 uploadId 无未完成分片即成功）。
+#[op2]
+#[string]
+pub async fn op_blob_multipart_abort(
+    state: Rc<RefCell<OpState>>,
+    #[string] name: String,
+    #[string] key: String,
+    #[string] upload_id: String,
+) -> Result<String, JsErrorBox> {
+    multipart_op(
+        state,
+        name,
+        key,
+        serde_json::json!({"kind":"multipart_abort","upload_id":upload_id}),
+    )
+    .await
+}
+
+/// blob.uploadLimits(name?) → `{maxBytes, maxPartBytes, multipartSupported}`。
+/// **文档口径**：multipart 走预签名 URL 不经宿主——maxBytes 是咨询值（直传 PUT 才有
+/// 服务端硬顶）；multipartSupported = 后端能力（local false / FFI s3 true）。
+#[op2]
+#[string]
+pub async fn op_blob_upload_limits(
+    state: Rc<RefCell<OpState>>,
+    #[string] name: String,
+) -> Result<String, JsErrorBox> {
+    let (max_bytes, max_part_bytes, supported) = {
+        let g = state.borrow();
+        let (mb, pb) = g.borrow::<Arc<StableState>>().blob_upload_limits;
+        let b = backend_named(&g, &name)?;
+        (mb, pb, b.multipart_supported())
+    };
+    Ok(serde_json::json!({"ok": true, "maxBytes": max_bytes, "maxPartBytes": max_part_bytes, "multipartSupported": supported}).to_string())
 }
 
 #[cfg(test)]

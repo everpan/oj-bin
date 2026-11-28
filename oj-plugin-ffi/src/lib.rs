@@ -95,7 +95,11 @@ pub struct GenericVtable {
 ///      group 参——空串 = 插件缺省语义，显式组供「每实例广播扇出」类订阅（如 WS 房间
 ///      集群中继，kafka 臂 per-subscribe consumer group）。宿主 + 插件同产物重编发布。
 ///      B1，2026-11）。
-pub const ABI_VERSION: u32 = 13;
+/// 14 = blob 对象存储能力面起（BlobBackendVtable 增 list / buckets / bucket_info /
+///      metadata / versions / url_ex 六槽——枚举、桶与元数据、带参预签名（REQ-B/C/E，
+///      上游 blob 能力包）。op JSON 模式：字段演进走 JSON 不再 bump ABI；错误类别前缀
+///      契约（blob:notfound: 等）随本版生效。宿主 + 插件同产物重编发布。2026-11）。
+pub const ABI_VERSION: u32 = 14;
 
 /// 构建指纹：rustc 版本 + oj-plugin-ffi 版本 + target triple（诊断用，不匹配仅告警）。
 pub const HOST_FINGERPRINT: &str = concat!(

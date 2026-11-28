@@ -16,6 +16,51 @@
 
 详见 `docs/devkit/README.md`「版本同步要求」。
 
+## v0.1.147（2026-11-28，未打标签）
+
+**上游 blob 能力面补齐**（下游需求包 `oj-s3-browser/docs/upstream/` REQ-A~F，
+方案与评审记录 `docs/upstream-blob-capability-plan.md`）：
+
+- **REQ-A 动态后端注册（P0）**：`blob.register/unregister/ping/listRegistered`——
+  进程级租户作用域注册表（热更存活，`exec_sessions` 同款注入）；`secretRef`（`ENC[...]`）
+  宿主 Rust 侧解封（明文 AK/SK 不回 JS）；SSRF 底线（loopback/链路本地/云 metadata
+  恒拒，RFC1918 部署级 deny 开关）；动态 handle 收紧超时/重试（防坏端点占死 2-worker
+  插件 runtime）；装配期门禁：租户启用时强制 `tenant.require_signed_claim=true`。
+  config 新键：`blob.allow_dynamic_backends`（默认 false）/ `blob.max_dynamic_backends`
+  （默认 20，per-tenant）/ `blob.dynamic_deny_private_endpoints`（默认 false）。
+- **REQ-D 批量原语（P2）**：`blob.deleteBatch/copyBatch/moveBatch`——同序逐项结果、
+  上限 1000、并发 clamp 1..8；deleteBatch 幂等（不存在 = ok:true，与 del 一致）；
+  `blob:auth:`/`blob:net:` 类整批性错误中止余项并带已完成前缀计数；一次调用一个
+  `BLOB_BATCH` 审计事件。
+- **REQ-F 分片上传（P0）**：`uploadUrl({kind:"multipart"})` → `{uploadId}` +
+  `uploadPartUrl`（逐 part 预签名，partNumber/uploadId 参与签名）+ `multipartParts`
+  （断点续传）+ `multipartComplete`（partNumber 排序 + 200-Error-body 扫描）+
+  `multipartAbort`（幂等 = 无未完成分片口径）+ `uploadLimits`（复用
+  `server.blob_upload_max_bytes`，新增 `blob.upload_part_max_bytes` 默认 5GiB 咨询值）。
+  s3 插件补签名 REST 面（SigV4 query auth 手写，金样本向量 + MinIO 真腿双验证）。
+- **REQ-B 枚举（ABI 14）**：`blob.list`（prefix/delimiter/maxKeys 1..=1000/token 翻页/
+  includeVersions）；local 目录游走（层级字典序；sidecar 仅 base 存在才滤，
+  `.oj-tmp-upload-*` 恒滤）；token 不透明 base64 内嵌 (tenant,name) 身份（跨后端 =
+  参数错误）；s3 ListObjectsV2 原生分页透传 + `?versions` 版本视图。
+- **REQ-C 桶与元数据（ABI 14）**：`blob.buckets/bucketInfo/metadata/versions`——
+  尽力而为 errors 逐项（bucketInfo 三探测；local metadata stat+sidecar，拿不到的
+  不编造）；versions 未开版本/不存在 = `[]`；元数据不含任何 URL 字段。
+- **REQ-E 带参预签名（ABI 14）**：`blob.url(key, {expiresIn?, disposition?, fileName?})`
+  （整数 60..=604800 校验在宿主 op 层；local 带 opts 结构化 `not_supported` 不裸链
+  冒充）+ `blob.urlCapabilities`（url_ex `{"kind":"caps"}` 槽内探测，Err 回落保守值）。
+- **错误形状（统一口径）**：新面可预期失败 = op 信封 `{ok:false,error:{code,message}}`
+  → JS `Error` 带 `.code`（message 带 `[blob.<code>]` 前缀）；错误类别前缀契约
+  （`blob:notfound:` 等）分类在插件侧，宿主不猜字符串。
+- **ABI 13 → 14**：BlobBackendVtable 尾部追加 list/buckets/bucket_info/metadata/
+  versions/url_ex 六槽（op JSON 模式，后续演进不再 bump）。**宿主 + 插件同产物重编
+  发布**（严格相等门禁拒绝混装；`cargo xtask build` 一键归置）。
+- 需求包偏离裁决（回复稿要点）：分片接口修正（initiate 只回 uploadId——SigV4 协议
+  纠错）；deleteBatch 幂等口径（验收改写）；versions 不存在 = `[]`（验收 5 胜出）；
+  `bucket` opt 不支持（显式参数错误）；B6/F5/F2 内存与客户端断言改功能代理口径。
+- 测试：blob_dynamic/blob_meta/blob_batch 单测 + s3 插件 XML/签名金样本（独立 python
+  实现交叉验证）+ MinIO 真腿五条（multipart 全生命周期/分页折叠/元数据/url_ex/版本
+  视图，`OJ_TEST_S3` / `OJ_TEST_S3_VER` env-gated）；既有 43 blob 单测 + 66 e2e 零回归。
+
 ## v0.1.146（2026-11-24，未打标签）
 
 **上游提案 `docs/upstream-proposal-no-restart-after-market-install.md` 方案 A（oj 侧）

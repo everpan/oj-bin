@@ -483,6 +483,20 @@ pub struct BlobSection {
     pub path_style: bool,
     /// 命名多后端：`blob.backends.<name>`。
     pub backends: HashMap<String, BlobCfg>,
+    // ---- REQ-A 动态后端旋钮（v0.1.147；段级，不参与 entries 平铺歧义判定；
+    // blob 段整段 restart_pending——改动重启生效）----
+    /// 运行期动态注册开关（默认 false；关闭时 blob.register 族结构化 not_supported）。
+    /// 装配期门禁：开启且租户启用 ⇒ 强制 tenant.require_signed_claim=true（fail-fast，
+    /// 见 validate_dynamic_blob——租户 id 可伪造时注册权等于匿名开放面）。
+    pub allow_dynamic_backends: bool,
+    /// 单租户动态后端配额（默认 20；per-tenant 计数，跨租户互不挤占）。
+    pub max_dynamic_backends: usize,
+    /// 拒绝 RFC1918 私网 endpoint（默认 false = 允许自建 MinIO；
+    /// loopback/链路本地/云 metadata 恒拒，无开关）。
+    pub dynamic_deny_private_endpoints: bool,
+    /// 单 part 上限（REQ-F v0.1.147；默认 5 GiB = S3 协议硬顶。**咨询值**——
+    /// multipart 走预签名 URL 不经宿主，实际执行面在对象存储侧）。
+    pub upload_part_max_bytes: u64,
 }
 
 impl Default for BlobSection {
@@ -500,6 +514,10 @@ impl Default for BlobSection {
             secret_key: None,
             path_style: false,
             backends: HashMap::new(),
+            allow_dynamic_backends: false,
+            max_dynamic_backends: 20,
+            dynamic_deny_private_endpoints: false,
+            upload_part_max_bytes: 5 * 1024 * 1024 * 1024,
         }
     }
 }
@@ -723,6 +741,24 @@ pub fn validate_tenant_binding(cfg: &Config, has_auth: bool) -> Result<(), Strin
     if !has_auth {
         return Err(
             "tenant.require_signed_claim: needs an auth guard (auth: section) — the tenant id must come from a verified token claim, not the raw header".into(),
+        );
+    }
+    Ok(())
+}
+
+/// REQ-A（v0.1.147）：动态 blob 后端注册的租户信任前置——默认部署 tenant_id 是裸 header
+/// （可伪造），动态后端持有 AK/SK 且注册权绑在租户名空间上；开着开关而不验签 = 给匿名
+/// 开注册面。装配期 fail-fast（本仓库门禁惯例），多租户部署必须 `require_signed_claim=true`。
+pub fn validate_dynamic_blob(cfg: &Config) -> Result<(), String> {
+    if cfg.blob.as_ref().map(|b| b.allow_dynamic_backends) != Some(true) {
+        return Ok(());
+    }
+    if !cfg.tenant.enable {
+        return Ok(()); // 无租户部署：匿名请求在 op 层恒拒 register，无伪造面
+    }
+    if !cfg.tenant.require_signed_claim {
+        return Err(
+            "blob.allow_dynamic_backends: needs tenant.require_signed_claim=true when tenants are enabled (tenant id must come from a verified claim, not the raw header)".into(),
         );
     }
     Ok(())

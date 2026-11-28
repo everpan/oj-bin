@@ -5491,3 +5491,40 @@ const denies = await audit.query({ kind: "PREDICT_DENY", limit: 10 });
 | 引擎错误消息里看不到我的 PQL | 有意脱敏：网关剥 PQL 原文 + 300 字符截断——引擎把请求内容回显进错误文案也不会泄漏租户数据；审计里 PQL 只出 sha256 前 12 hex |
 | 超时后引擎侧还在算 | 网关超时是**放弃等待非取消**——外部引擎适配器自备服务端超时；mock/联调无此问题 |
 | 想绕过网关自建 `fetch` 外呼预测服务 | 红线：= 绕过合规治理（租户数据出境无审计痕迹）；出境走 predict.run 三闸。平台 fetch 无出站白名单是既有事实（独立需求） |
+
+## 场景：对象存储浏览 / 大文件分片直传 / 用户自登记连接（v0.1.147）
+
+```ts
+// ① 目录树与对象列表（真实数据源，不再自建会漂移的索引表）：
+let token: string | undefined;
+const all: { key: string; size: number }[] = [];
+do {
+  const page = await blob.list({
+    prefix: `uploads/2026/`,
+    delimiter: "/",                    // 只列当前层，子目录折叠进 prefixes
+    maxKeys: 1000,
+    continuationToken: token,
+  });
+  all.push(...page.objects);
+  token = page.nextContinuationToken;  // 只按 isTruncated + token 翻页（弱一致）
+} while (token);
+
+// ② 大文件分片直传（字节不进 JS 堆，弱网断点续传）：
+const { uploadId } = await blob.uploadUrl(key, { kind: "multipart" });
+const done = await blob.multipartParts(key, uploadId);   // 已完成 part → 跳过
+// ...逐 part 拿 uploadPartUrl 给浏览器直传存储，收集 {partNumber, etag}
+await blob.multipartComplete(key, uploadId, collected);
+
+// ③ 用户在界面登记自己的 S3 连接（动态后端，即时生效；需部署开关）：
+await blob.register("userconn", { driver: "s3", endpoint, bucket, region,
+  credentials: { secretRef: "ENC[...]" }, pathStyle: false });  // 凭据宿主侧解封
+const caps = await blob("userconn").urlCapabilities();
+// caps.returnsUnauthenticatedLink=false → 预签名链接可直接下发；=true 改走宿主代理
+const url = await blob("userconn").url(objKey, { expiresIn: 3600,
+  disposition: "attachment", fileName: "报表.csv" });
+```
+
+要点：`blob.register` 需要 `blob.allow_dynamic_backends=true`（默认关）且多租户部署必须
+`tenant.require_signed_claim=true`；批量用 `blob.deleteBatch` / `blob.moveBatch`
+（同序逐项结果，单项失败不中断，上限 1000）；桶与元数据走 `blob.buckets` /
+`blob.bucketInfo` / `blob.metadata` / `blob.versions`（尽力而为，errors 逐项）。

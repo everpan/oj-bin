@@ -937,6 +937,117 @@ impl BlobBackend for FfiBlobBackend {
             }
         }
     }
+
+    /// REQ-F：FFI 后端（s3 插件，ABI 严格相等门禁保证同代实装 multipart op JSON）
+    /// 声明 multipart 能力；v0.1.147 起插件侧五态全实装。
+    fn multipart_supported(&self) -> bool {
+        true
+    }
+
+    // ---- ABI 14（REQ-B/C/E）：六槽转发。ok 值 = 契约 JSON；Err 透传（错误类别前缀
+    // 由插件侧给出，宿主 op 层映射信封）。----
+
+    async fn list(
+        &self,
+        opts: &super::blob_meta::ListOpts,
+    ) -> BridgeResult<super::blob_meta::ListPage> {
+        let op = serde_json::json!({
+            "prefix": opts.prefix,
+            "delimiter": opts.delimiter,
+            "maxKeys": opts.max_keys,
+            "cursor": match &opts.cursor {
+                Some(super::blob_meta::Cursor::Local { after }) => after.as_ref().map(|(k, key)| {
+                    serde_json::json!({"kind": k.to_string(), "key": key})
+                }),
+                Some(super::blob_meta::Cursor::S3 { token }) => {
+                    Some(serde_json::json!({"s3": token}))
+                }
+                None => None,
+            },
+            "includeVersions": opts.include_versions,
+        });
+        let fut = (self.vtable.list)(self.handle, RString::from(op.to_string()));
+        let bytes = await_ffi(fut).await.map_err(|e| ffi_err("blob list", e))?;
+        decode_list_page(&bytes)
+    }
+
+    async fn buckets(&self) -> BridgeResult<serde_json::Value> {
+        let fut = (self.vtable.buckets)(self.handle, RString::from("{}"));
+        let bytes = await_ffi(fut)
+            .await
+            .map_err(|e| ffi_err("blob buckets", e))?;
+        Ok(serde_json::from_slice(&bytes).map_err(|e| format!("blob buckets decode: {e}"))?)
+    }
+
+    async fn bucket_info(&self, bucket: &str) -> BridgeResult<serde_json::Value> {
+        let op = serde_json::json!({ "bucket": bucket }).to_string();
+        let fut = (self.vtable.bucket_info)(self.handle, RString::from(op));
+        let bytes = await_ffi(fut)
+            .await
+            .map_err(|e| ffi_err("blob bucketInfo", e))?;
+        Ok(serde_json::from_slice(&bytes).map_err(|e| format!("blob bucketInfo decode: {e}"))?)
+    }
+
+    async fn metadata(&self, key: &str) -> BridgeResult<serde_json::Value> {
+        let fut = (self.vtable.metadata)(self.handle, RString::from(key), RString::from("{}"));
+        let bytes = await_ffi(fut)
+            .await
+            .map_err(|e| ffi_err("blob metadata", e))?;
+        Ok(serde_json::from_slice(&bytes).map_err(|e| format!("blob metadata decode: {e}"))?)
+    }
+
+    async fn versions(&self, key: &str) -> BridgeResult<serde_json::Value> {
+        let fut = (self.vtable.versions)(self.handle, RString::from(key), RString::from("{}"));
+        let bytes = await_ffi(fut)
+            .await
+            .map_err(|e| ffi_err("blob versions", e))?;
+        Ok(serde_json::from_slice(&bytes).map_err(|e| format!("blob versions decode: {e}"))?)
+    }
+
+    async fn url_ex(&self, key: &str, op: &serde_json::Value) -> BridgeResult<serde_json::Value> {
+        let fut = (self.vtable.url_ex)(
+            self.handle,
+            RString::from(key),
+            RString::from(op.to_string()),
+        );
+        let bytes = await_ffi(fut)
+            .await
+            .map_err(|e| ffi_err("blob url_ex", e))?;
+        Ok(serde_json::from_slice(&bytes).map_err(|e| format!("blob url_ex decode: {e}"))?)
+    }
+}
+
+/// list 页 JSON → ListPage（op 载荷：`{objects, prefixes, next?, isTruncated}`；
+/// next = 原始游标 `{kind,key}` 或 `{s3}`——身份签名由宿主 op 层做）。
+fn decode_list_page(bytes: &[u8]) -> BridgeResult<super::blob_meta::ListPage> {
+    let v: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|e| format!("blob list decode: {e}"))?;
+    let raw_next = v.get("next").and_then(|n| {
+        if let Some(s3) = n["s3"].as_str() {
+            Some(super::blob_meta::RawNext::S3 {
+                token: s3.to_string(),
+            })
+        } else {
+            let kind = n["kind"].as_str()?;
+            let key = n["key"].as_str()?;
+            Some(super::blob_meta::RawNext::Local {
+                after: (kind.chars().next()?, key.to_string()),
+            })
+        }
+    });
+    Ok(super::blob_meta::ListPage {
+        objects: v["objects"].as_array().cloned().unwrap_or_default(),
+        prefixes: v["prefixes"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        raw_next,
+        is_truncated: v["isTruncated"].as_bool().unwrap_or(false),
+    })
 }
 
 /// 全量字节 → 区间切片（短读截断：`offset` 过尾返回空，越尾只读到 EOF）。

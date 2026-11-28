@@ -848,6 +848,12 @@ fn mock_blob_vtable() -> &'static BlobBackendVtable {
         copy: mock_blob_copy,
         move_to: mock_blob_move_to,
         read_range: mock_blob_read_range,
+        list: mock_blob_err_stub,
+        buckets: mock_blob_err_stub2,
+        bucket_info: mock_blob_err_stub2,
+        metadata: mock_blob_err_stub3,
+        versions: mock_blob_err_stub3,
+        url_ex: mock_blob_err_stub3,
     }))
 }
 
@@ -1971,4 +1977,23 @@ async fn given_kv_gibberish_when_get_expire_incr_then_decode_errs() {
             .to_string()
             .contains("kv incr decode")
     );
+}
+
+// ---- ABI 14 六槽位 stub（mock 后端不实现新面——FfiBlobBackend 的六方法转发由
+// oj-blob-s3 env-gated 真腿覆盖；此处仅填充槽位使 vtable 字面量可构造）----
+extern "C" fn mock_blob_err_stub(_h: u64, _op: oj_plugin_ffi::RString) -> oj_plugin_ffi::FfiFuture {
+    oj_plugin_ffi::ready_err("not implemented in mock")
+}
+extern "C" fn mock_blob_err_stub2(
+    _h: u64,
+    _op: oj_plugin_ffi::RString,
+) -> oj_plugin_ffi::FfiFuture {
+    oj_plugin_ffi::ready_err("not implemented in mock")
+}
+extern "C" fn mock_blob_err_stub3(
+    _h: u64,
+    _k: oj_plugin_ffi::RString,
+    _op: oj_plugin_ffi::RString,
+) -> oj_plugin_ffi::FfiFuture {
+    oj_plugin_ffi::ready_err("not implemented in mock")
 }

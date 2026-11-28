@@ -479,6 +479,13 @@ oj（only-js）是一个低代码后端框架：你用 JS/TS 写 handler，框�
 | HeavyDB（OmniSci/MapD）驱动装不上（v0.1.144） | 上游 2026-05-27 官宣废弃，Maven 停在 2022 的 6.1.0 且是 thin jar（需 `-Pfatjar` 自构）——oj 只承诺通用连接 + 用户自备 jar，插件诊断方言族为 `heavydb`（旧前缀 mapd/omnisci 同臂识别） |
 | Trino `connect` 成功却连不上服务器（v0.1.144） | **懒连接**：Trino 驱动 connect 只建对象不开 TCP，不可达端点 connect 也成功，网络错误落在首个查询——健康探针至少补一刀 `select 1`，勿以 connect 成功为连通判据 |
 | jdbc 错误里找不到是哪家的库出错（v0.1.144） | 结构化错误信封 `data.vendor` 附方言族诊断名（postgresql/…/duckdb 七方言全表，URL 前缀识别、未知原样透出）——多 vendor 共处部署用它定位 |
+| blob.list 翻页漏项/重复 | **只按 `isTruncated` + token 翻页**，别用 `objects.length` 推断（sidecar 过滤会让页内条目少于 maxKeys）；枚举是弱一致——local 可能漏、s3 可能重也可能漏，建索引按 key upsert 去重（v0.1.147） |
+| blob.list token 换个后端就报错 | token 绑定（租户, 后端名）——跨后端/跨租户使用是参数错误（不是空页），篡改同罪（v0.1.147） |
+| local 后端 blob.url 带 opts 报 not_supported | local 的 `url()` 是**免鉴权直链**，不是按 TTL 生成的分享链接——先查 `urlCapabilities().returnsUnauthenticatedLink`，=true 改走宿主 `/blob/` 鉴权代理（v0.1.147） |
+| multipartComplete 收到 not_found 又不知道成没成功 | complete 后重试遇 `[blob.not_found]` = uploadId 已终结——**先查 `metadata` 确认对象是否已落**，别无限重试；abort 成功同理只代表「无未完成分片」（v0.1.147） |
+| 大文件按 uploadLimits.maxBytes 预检通过却被 413 | `maxBytes` 对 multipart 是**咨询值**（预签名直传不经宿主）；只有 `PUT {base}/blob/{key}` 直传路由有服务端硬顶（v0.1.147） |
+| blob.register 报 name_conflict / quota_exceeded | 动态名撞静态配置名或 `"default"` 保留名；单租户配额默认 20（`blob.max_dynamic_backends`）；租户启用时装配期强制 `tenant.require_signed_claim=true`；匿名请求恒拒（v0.1.147） |
+| deleteBatch 里有 key 明明不存在却 ok:true | 删除是**幂等**的（与 `blob.del` 一致）——不存在 = 成功；靠 `ok:false` 判断「删除前是否存在」不成立，用 `metadata`（v0.1.147） |
 
 ## 手册
 

@@ -19,6 +19,25 @@ import {
   op_blob_copy,
   op_blob_move,
   op_blob_read_range,
+  op_blob_register,
+  op_blob_unregister,
+  op_blob_ping,
+  op_blob_list_registered,
+  op_blob_delete_batch,
+  op_blob_copy_batch,
+  op_blob_move_batch,
+  op_blob_upload_part_url,
+  op_blob_multipart_parts,
+  op_blob_multipart_complete,
+  op_blob_multipart_abort,
+  op_blob_upload_limits,
+  op_blob_list,
+  op_blob_buckets,
+  op_blob_bucket_info,
+  op_blob_metadata,
+  op_blob_versions,
+  op_blob_url_ex,
+  op_blob_url_capabilities,
   op_bus_publish,
   op_bus_publish_bin,
   op_bus_subscribe,
@@ -836,13 +855,37 @@ globalThis.kv = {
 };
 
 // ----- blob: object storage (blob(name) named multi-backend; bare call = blob("default")) -----
+// New-surface envelope (REQ-A v0.1.147): ops return {ok:false,error:{code,message}} on
+// predictable failures; this wrapper throws an Error carrying `.code` (message keeps the
+// "[blob.<code>]" prefix for logs) so callers can branch on the machine-readable code.
+function blobUnwrap(text) {
+  const v = JSON.parse(text);
+  if (!v.ok) {
+    const e = new Error("[blob." + v.error.code + "] " + v.error.message);
+    e.code = v.error.code;
+    throw e;
+  }
+  return v;
+}
 globalThis.blob = (name) => ({
   put: (key, bytes, ct) => op_blob_put(String(name), String(key), bytes, ct === undefined ? null : String(ct)),
   get: (key) => op_blob_get(String(name), String(key)),
   del: (key) => op_blob_del(String(name), String(key)),
-  url: (key) => op_blob_url(String(name), String(key)),
+  // url(key) -> download URL (legacy, unchanged). url(key, opts) with
+  // {expiresIn? (integer 60..604800), disposition? ("inline"|"attachment",
+  // requires fileName)} -> presigned URL with those semantics (REQ-E); local
+  // backend with opts throws not_supported (never an unauthenticated bare
+  // link pretending to be a TTL'd share link).
+  url: (key, opts) => {
+    const has = opts !== undefined && opts !== null &&
+      (opts.expiresIn !== undefined || opts.disposition !== undefined || opts.fileName !== undefined);
+    return has
+      ? blobUnwrap(op_blob_url_ex(String(name), String(key), JSON.stringify(opts))).then((v) => v.url)
+      : op_blob_url(String(name), String(key));
+  },
   // uploadUrl(key, opts?) -> presigned direct-upload JSON (v0.1.30); s3 only
   // (local backend: use the direct PUT route instead; the error says so).
+  // opts {kind:"multipart"} (REQ-F) -> {uploadId}; then uploadPartUrl per part.
   uploadUrl: (key, opts) => op_blob_upload_url(String(name), String(key), opts === undefined ? null : JSON.stringify(opts)),
   contentType: (key) => op_blob_content_type(String(name), String(key)),
   // copy(src, dst): server-side copy, src is kept (v0.1.47, ABI 11).
@@ -852,6 +895,82 @@ globalThis.blob = (name) => ({
   // readRange(key, offset, len) -> Uint8Array; short read is truncated at EOF
   // (empty array when offset is past the end).
   readRange: (key, offset, len) => op_blob_read_range(String(name), String(key), Number(offset), Number(len)),
+  // ---- dynamic backend registration (REQ-A v0.1.147; tenant scope is derived
+  // server-side from the request, never from caller input) ----
+  // register(name, cfg): cfg = {driver:"s3", endpoint?, bucket, region?,
+  //   credentials:{accessKey?, secretKey?, sessionToken?, secretRef?}, pathStyle?}.
+  // secretRef is an ENC[...] token unsealed host-side; plaintext AK/SK never round-trips.
+  register: (regName, cfg) =>
+    blobUnwrap(op_blob_register(String(regName), JSON.stringify(cfg ?? {}))).then((v) => undefined),
+  // unregister(name): explicit not_found on unknown names (no silent idempotency).
+  unregister: (regName) =>
+    blobUnwrap(op_blob_unregister(String(regName))).then(() => undefined),
+  // ping(name): probe = one GET of an internal key. ok:true = endpoint reachable and
+  // credentials can read; error is a sanitized category, never credentials/URLs.
+  ping: (regName) =>
+    blobUnwrap(op_blob_ping(String(regName))).then((v) => v.result),
+  // listRegistered(): this tenant's dynamic backends, oldest first.
+  listRegistered: () => blobUnwrap(op_blob_list_registered()).then((v) => v.backends),
+  // ---- batch primitives (REQ-D v0.1.147): same-order per-item results, one item
+  // failing does not stop the rest; auth/network-class errors abort with the
+  // completed-prefix count. deleteBatch keeps del's idempotent semantics
+  // (missing key = ok:true). Limit: 1000 items per call; concurrency clamps to 1..8.
+  deleteBatch: (keys, opts) =>
+    blobUnwrap(op_blob_delete_batch(JSON.stringify(keys ?? []), opts === undefined ? null : JSON.stringify(opts))).then((v) => v.results),
+  copyBatch: (pairs, opts) =>
+    blobUnwrap(op_blob_copy_batch(JSON.stringify(pairs ?? []), opts === undefined ? null : JSON.stringify(opts))).then((v) => v.results),
+  moveBatch: (pairs, opts) =>
+    blobUnwrap(op_blob_move_batch(JSON.stringify(pairs ?? []), opts === undefined ? null : JSON.stringify(opts))).then((v) => v.results),
+  // ---- multipart upload (REQ-F v0.1.147): presigned part PUTs go browser-to-store
+  // directly (bytes never enter the JS heap). resume: multipartParts lists completed
+  // parts; skip them, then multipartComplete with {partNumber, etag} pairs.
+  // uploadUrl(key, {kind:"multipart"}) -> {uploadId}
+  // uploadPartUrl(key, uploadId, partNumber) -> presigned PUT url (15 min TTL)
+  uploadPartUrl: (key, uploadId, partNumber) =>
+    blobUnwrap(op_blob_upload_part_url(String(name), String(key), String(uploadId), Number(partNumber))).then((v) => v.url),
+  // multipartParts(key, uploadId) -> [{partNumber, size, etag}] (completed parts)
+  multipartParts: (key, uploadId) =>
+    blobUnwrap(op_blob_multipart_parts(String(name), String(key), String(uploadId))).then((v) => v.parts),
+  // multipartComplete(key, uploadId, parts): parts sorted by partNumber host-side;
+  // duplicate partNumber = param error. NOTE: abort success only means "no
+  // incomplete parts left" -- if complete raced ahead, the object exists.
+  multipartComplete: (key, uploadId, parts) =>
+    blobUnwrap(op_blob_multipart_complete(String(name), String(key), String(uploadId), JSON.stringify(parts ?? []))).then(() => undefined),
+  // multipartAbort(key, uploadId): idempotent -- success whenever no incomplete
+  // parts remain (already aborted or already completed both count as success).
+  multipartAbort: (key, uploadId) =>
+    blobUnwrap(op_blob_multipart_abort(String(name), String(key), String(uploadId))).then(() => undefined),
+  // uploadLimits() -> {maxBytes, maxPartBytes, multipartSupported}. maxBytes is
+  // advisory for multipart (presigned uploads bypass the host; the direct PUT
+  // route enforces it server-side).
+  uploadLimits: () =>
+    blobUnwrap(op_blob_upload_limits(String(name))).then((v) => ({ maxBytes: v.maxBytes, maxPartBytes: v.maxPartBytes, multipartSupported: v.multipartSupported })),
+  // ---- enumeration / metadata / presign params (ABI 14, REQ-B/C/E v0.1.147) ----
+  // list(opts?) -> {objects:[{key,size,lastModifiedMs,etag?,...}], prefixes:[],
+  // nextContinuationToken?, isTruncated}. Weak consistency; keep paging by token
+  // (do NOT infer from objects.length). opts: {prefix?, delimiter?, maxKeys?
+  // (1..=1000, integer), continuationToken?, includeVersions?}. Backend backends
+  // that cannot list throw not_supported (never an empty page).
+  list: (opts) =>
+    blobUnwrap(op_blob_list(String(name), opts === undefined ? null : JSON.stringify(opts))).then((v) => ({ objects: v.objects, prefixes: v.prefixes, nextContinuationToken: v.nextContinuationToken, isTruncated: v.isTruncated })),
+  // buckets() -> [{name, createdAtMs?}] (local: [{name:"default"}]).
+  buckets: () => blobUnwrap(op_blob_buckets(String(name))).then((v) => v.buckets),
+  // bucketInfo(bucket) -> {versioning, encryption?, lifecycleRules?, errors?}.
+  // Best effort: a failed probe lands in errors (field/code/message); the call itself
+  // does not throw. Cost note: three S3 probes per call.
+  bucketInfo: (bucket) =>
+    blobUnwrap(op_blob_bucket_info(String(name), String(bucket))).then((v) => v),
+  // metadata(key) -> {contentType?, size, lastModifiedMs, etag?, userMetadata, errors?}.
+  // Never contains a URL. Missing object -> throws not_found.
+  metadata: (key) => blobUnwrap(op_blob_metadata(String(name), String(key))).then((v) => v),
+  // versions(key) -> [{versionId, isLatest, lastModifiedMs, size, isDeleteMarker?}]
+  // sorted lastModified desc; [] when versioning is off or the key is absent.
+  versions: (key) => blobUnwrap(op_blob_versions(String(name), String(key))).then((v) => v.versions),
+  // urlCapabilities() -> {maxTtlSeconds, supportsDisposition, returnsUnauthenticatedLink}.
+  // returnsUnauthenticatedLink=true: use the host-authenticated route instead of
+  // handing the link to end users.
+  urlCapabilities: () =>
+    blobUnwrap(op_blob_url_capabilities(String(name))).then((v) => ({ maxTtlSeconds: v.maxTtlSeconds, supportsDisposition: v.supportsDisposition, returnsUnauthenticatedLink: v.returnsUnauthenticatedLink })),
 });
 // back-compat: blob.put(...) === blob("default").put(...)
 Object.assign(globalThis.blob, globalThis.blob("default"));

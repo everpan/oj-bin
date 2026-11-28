@@ -214,6 +214,8 @@ mod tests {
             seq_ensured: std::sync::Mutex::new(HashSet::new()),
             loader: None,
             secret_keys: None,
+            blob_dynamic: crate::bridge::blob_dynamic::BlobDynamicRegistry::disabled(),
+            blob_upload_limits: (1024 * 1024 * 1024, 5 * 1024 * 1024 * 1024),
             module_index: None,
             blobs: Arc::new(crate::bridge::blob::BlobRegistry::new()),
             bus: Arc::new(crate::bridge::bus::Bus::new()),

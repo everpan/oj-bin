@@ -1723,6 +1723,38 @@ pub async fn assemble_backend(
     )
     .map_err(|e| format!("secrets: {e}"))?
     .map(Arc::new);
+    // blob 动态后端注册表（REQ-A v0.1.147）：进程级（exec_sessions 同款——装配层构造
+    // 一次，Extras 与 StableState 共享同一 Arc，后端重建型 reload 也存活）。工厂 = 已加载
+    // blob 轴 vtable；旋钮 blob: 段（整段 restart_pending，进程内冻结）。
+    let blob_dynamic = Arc::new(only_js::bridge::blob_dynamic::BlobDynamicRegistry::new(
+        registries.blob.map(|vt| {
+            Arc::new(only_js::bridge::blob_dynamic::PluginBlobFactory { vt })
+                as std::sync::Arc<dyn only_js::bridge::blob_dynamic::DynamicBlobFactory>
+        }),
+        only_js::bridge::blob_dynamic::BlobDynamicCfg::from_section(
+            cfg.blob
+                .as_ref()
+                .map(|b| b.allow_dynamic_backends)
+                .unwrap_or(false),
+            cfg.blob
+                .as_ref()
+                .map(|b| b.max_dynamic_backends)
+                .unwrap_or(20),
+            cfg.blob
+                .as_ref()
+                .map(|b| b.dynamic_deny_private_endpoints)
+                .unwrap_or(false),
+        ),
+    ));
+    // 上传上限（REQ-F v0.1.147）：(直传 PUT 硬顶，单 part 咨询值)——闭包外预取
+    // （cfg 引用不可进 'static make_bridge 闭包）。
+    let blob_upload_limits = (
+        cfg.server.blob_upload_max_bytes,
+        cfg.blob
+            .as_ref()
+            .map(|b| b.upload_part_max_bytes)
+            .unwrap_or(5 * 1024 * 1024 * 1024),
+    );
     // 运行期动态登记注册表（per-process 硬上限 = max_entries；U-7：per-owner 与流预算同源配置）。
     let client_dbs = Arc::new(only_js::bridge::ClientDbRegistry::with_caps(
         db_client.max_entries,
@@ -1806,6 +1838,7 @@ pub async fn assemble_backend(
         let predict_section = predict_section.clone();
         let predict_axes = predict_axes.clone();
         let secret_keys = secret_keys.clone();
+        let blob_dynamic = blob_dynamic.clone();
         let mgmt = mgmt.clone();
         let client_dbs = client_dbs.clone();
         let db_access_rt = db_access_rt.clone();
@@ -1882,6 +1915,10 @@ pub async fn assemble_backend(
                     mgmt: Some(mgmt.clone()),
                     // 运行期凭据密钥（U-10）：与 StableState.secret_keys 同源。
                     secret_keys: secret_keys.clone(),
+                    // blob 动态后端注册表（REQ-A）：与 StableState.blob_dynamic 同一 Arc。
+                    blob_dynamic: Some(blob_dynamic.clone()),
+                    // 上传上限（REQ-F）：闭包外预取值（cfg 引用不可进 'static 闭包）。
+                    blob_upload_limits: Some(blob_upload_limits),
                     client_dbs: Some(client_dbs.clone()),
                     db_access_rt: Some(db_access_rt.clone()),
                     db_backend: Some(db_backend.clone()),
@@ -1955,6 +1992,14 @@ pub async fn assemble_backend(
         predict_axes: predict_axes.clone(), // 与 Extras.predict_axes 同一注册表。
         mgmt: mgmt.clone(),                 // 与 make_bridge 的 Extras.mgmt 同一登记表。
         secret_keys: secret_keys.clone(),   // 与 make_bridge 的 Extras.secret_keys 同源。
+        blob_dynamic: blob_dynamic.clone(), // 与 make_bridge 的 Extras.blob_dynamic 同一注册表。
+        blob_upload_limits: (
+            cfg.server.blob_upload_max_bytes,
+            cfg.blob
+                .as_ref()
+                .map(|b| b.upload_part_max_bytes)
+                .unwrap_or(5 * 1024 * 1024 * 1024),
+        ), // 与 make_bridge 的 Extras.blob_upload_limits 同源。
         db_access_rt: db_access_rt.clone(), // 与 make_bridge 的 Extras.db_access_rt 同源（同一 Arc）。
         db_backend: db_backend.clone(), // 与 make_bridge 的 Extras.db_backend 同源（同一 Arc）。
         config_dir: config_dir_arc.clone(), // 与 make_bridge 的 Extras.config_dir 同源（同一 Arc）。
@@ -2396,6 +2441,7 @@ impl App {
         let (cert_status, cert_valid_until) = load_cert_with_watcher(&cfg, config_dir)?;
 
         config::validate_tenant_binding(&cfg, auth.is_some())?;
+        config::validate_dynamic_blob(&cfg)?;
         // MCP/RPC 装配防线（spec 2026-10-30 R7/R9 + v0.1.110 终审）：enabled 但未
         // 装配 auth 插件且未显式 allow_anonymous → 拒启——否则端点匿名暴露全路由
         // 机器可读目录。两端共用执行链，门控口径一致。

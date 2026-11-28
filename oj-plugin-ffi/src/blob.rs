@@ -21,11 +21,15 @@ pub struct BlobBackendVtable {
     /// ok 值 = URL 字符串字节（s3 presign / local 路由）。
     pub url: extern "C" fn(handle: u64, key: RString) -> FfiFuture,
     /// ABI 9 起：上传直传预签名。op = JSON：
-    /// `{"kind":"put"}` / `{"kind":"multipart_initiate"}` /
-    /// `{"kind":"multipart_part","upload_id":s,"part_number":n}` /
-    /// `{"kind":"multipart_complete","upload_id":s,"parts":[{"part_number":n,"etag":s}]}`。
-    /// ok 值 = JSON `{"url":s, ...}`（url 为客户端直传目标；multipart_complete 的 parts
-    /// 已在 op 内，返回仅需确认字段）。不支持的上传形态返回 Err（宿主回落 handler 收字节）。
+    /// `{"kind":"put"}` / `{"kind":"multipart_initiate"}`（v0.1.147 实装：响应
+    /// `{"uploadId":s}`）/ `{"kind":"multipart_part","upload_id":s,"part_number":n}`
+    /// （响应 `{"url":s}`——partNumber/uploadId 参与签名的直传 PUT 预签名）/
+    /// `{"kind":"multipart_list_parts","upload_id":s}`（响应 `{"parts":[{partNumber,size,etag}]}`，
+    /// 断点续传数据源）/
+    /// `{"kind":"multipart_complete","upload_id":s,"parts":[{"part_number":n,"etag":s}]}` /
+    /// `{"kind":"multipart_abort","upload_id":s}`（幂等口径 = 该 uploadId 无未完成分片）。
+    /// multipart 五态由插件服务器侧 REST 执行（除 part 预签名直传）。
+    /// ok 值 = JSON（各 kind 见上）。不支持的上传形态返回 Err（宿主回落 handler 收字节）。
     pub upload_url: extern "C" fn(handle: u64, key: RString, op: RString) -> FfiFuture,
     /// ok 值 = content-type 字符串字节（无 → 空串）。
     pub content_type: extern "C" fn(handle: u64, key: RString) -> FfiFuture,
@@ -50,4 +54,30 @@ pub struct BlobBackendVtable {
     /// 字节（可能短于 len），`offset` 已过尾部返回空字节。ok 值 = 读到的字节。
     /// 不支持区间读的后端返回 Err（宿主回落 `get` 全量再切片）。
     pub read_range: extern "C" fn(handle: u64, key: RString, offset: u64, len: u64) -> FfiFuture,
+    // ---- ABI 14（v0.1.147）起：对象存储能力面（REQ-B/C/E，op JSON 模式——字段演进
+    // 走 JSON 不再 bump ABI）。全部槽位对不支持的形态返回 Err（宿主透传结构化
+    // not_supported；「Err = 未实现」是 blob 轴显式契约，见 docs/plugins/plugin-development.md）。
+    // 错误类别前缀契约：blob:notfound:/blob:nobucket:/blob:auth:/blob:throttled:/blob:net:/
+    // blob:not_supported:/blob:param:（宿主不猜字符串，分类在插件侧）。----
+    /// 对象枚举（REQ-B）。op = `{prefix?,delimiter?,maxKeys?,token?,includeVersions?}`。
+    /// ok 值 = JSON `{objects:[{key,size,lastModifiedMs,etag?,storageClass?,versionId?,
+    /// isDeleteMarker?}], prefixes:[], nextContinuationToken?, isTruncated}`。
+    /// token 不透明（base64 载荷内嵌 (tenant,name) 身份——宿主负责绑定，插件只透传校验）。
+    pub list: extern "C" fn(handle: u64, op: RString) -> FfiFuture,
+    /// 桶枚举（REQ-C）。op = `{}`（预留）。ok 值 = JSON `[{name,createdAtMs?}]`。
+    pub buckets: extern "C" fn(handle: u64, op: RString) -> FfiFuture,
+    /// 桶信息（REQ-C，尽力而为）。op = `{bucket}`。ok 值 = JSON
+    /// `{versioning, encryption?, lifecycleRules?, errors?:[{field,code,message}]}`。
+    pub bucket_info: extern "C" fn(handle: u64, op: RString) -> FfiFuture,
+    /// 对象元数据（REQ-C）。op = `{}`（预留；userMetadata 键保留原样）。ok 值 = JSON
+    /// `{contentType?,size,lastModifiedMs,etag?,versionId?,storageClass?,encryption?,
+    /// checksums?,userMetadata:{},errors?:[...]}`。对象不存在 = Err(blob:notfound:)。
+    pub metadata: extern "C" fn(handle: u64, key: RString, op: RString) -> FfiFuture,
+    /// 对象版本列表（REQ-C）。ok 值 = JSON `[{versionId,isLatest,lastModifiedMs,size,
+    /// isDeleteMarker?}]`；未开版本/不存在 = `[]`（REQ-C 验收 5 口径）。
+    pub versions: extern "C" fn(handle: u64, key: RString, op: RString) -> FfiFuture,
+    /// 带参预签名（REQ-E）。op = `{expiresIn?,disposition?,fileName?}`（缺省 900s）或
+    /// `{"kind":"caps"}`（能力探测 → `{maxTtlSeconds,supportsDisposition,
+    /// returnsUnauthenticatedLink}`；Err = 宿主回落默认）。ok 值 = JSON `{url}` / caps JSON。
+    pub url_ex: extern "C" fn(handle: u64, key: RString, op: RString) -> FfiFuture,
 }
