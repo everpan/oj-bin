@@ -1000,15 +1000,15 @@ impl BlobPluginState {
     /// REQ-E 带参预签名：caps 探测（同槽 kind:"caps"）；带参 = AwsAuthorizer 语义经
     /// rest::presign（TTL 60..604800 已由宿主校验；response-content-disposition 参与签名）。
     async fn do_url_ex(&self, handle: u64, key: &str, op: &str) -> Result<Vec<u8>, String> {
-        let path = os_path(key)?;
-        let _ = path;
         let v: serde_json::Value =
             serde_json::from_str(op).map_err(|e| format!("blob:param: url_ex op: {e}"))?;
         if v["kind"].as_str() == Some("caps") {
+            // caps 探测的 key 是宿主占位空串——先答能力再验 key。
             return Ok(serde_json::json!({
                 "maxTtlSeconds": 604800, "supportsDisposition": true, "returnsUnauthenticatedLink": false
             }).to_string().into_bytes());
         }
+        os_path(key)?;
         let cfg = self.cfg_of(handle)?;
         let expires = v["expiresIn"].as_u64().unwrap_or(900).clamp(60, 604_800);
         let mut q: Vec<(String, String)> = Vec::new();

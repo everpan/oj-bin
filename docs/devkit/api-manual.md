@@ -1329,120 +1329,37 @@ auth 会话也在同一 Redis（多实例共享的前提）；未配置时均为
 
 ### blob —— 对象存储（`blob:` 段启用，未配置调用即报错）
 
-| API | 签名 | 说明 |
-|---|---|---|
-| `blob(name?)` | 可调用取命名实例：`blob("media").put(...)`；裸调用 `blob.put(...)` 等价 `blob("default")` | 命名多后端对应 config `blob.backends.<name>` |
-| `blob.put` | `put(key: string, bytes: Uint8Array, contentType?: string): Promise<boolean>` | 写对象（local 落盘 / s3 上传） |
-| `blob.get` | `get(key: string): Promise<Uint8Array>` | 读对象（不存在报错） |
-| `blob.del` | `del(key: string): Promise<boolean>` | 删对象（幂等：不存在视为成功） |
-| `blob.url` | `url(key: string): Promise<string>` | 下载地址：local = `{base}/blob/{key}`；s3 = presigned URL（15min） |
-| `blob.uploadUrl` | `uploadUrl(key: string, opts?: { kind: string }): Promise<{ url: string }>` | 上传直传预签名（v0.1.30）：s3 后端返回 15min 预签名 PUT URL，客户端直传**不经 handler**（绕开 `max_upload_bytes`/30s）；`opts` 缺省 `{"kind":"put"}`，multipart 形态暂返回 Err。local 后端无预签名——报 `local blob backend has no upload presign; use the direct PUT upload route`，改用直传路由 |
-| `blob.contentType` | `contentType(key: string): Promise<string \| null>` | Content-Type（local 读 sidecar / 按扩展名推断；缺失且无法推断返回空串；s3 无 Content-Type 返回 `null`） |
-| `blob.copy` | `copy(src: string, dst: string): Promise<boolean>` | **服务端复制（v0.1.47）：src 保留**。local = `fs::copy`；s3 = CopyObject。**字节不进 V8**——大文件搬运的替代写法（不要 `get` + `put`）。`src == dst` 为 no-op；src 不存在报错 |
-| `blob.move` | `move(src: string, dst: string): Promise<boolean>` | **服务端搬移（v0.1.47）：src 不再存在**。local 同父目录 = `fs::rename`（原子、零字节），跨目录 = copy + unlink；s3 = CopyObject + DeleteObject。`src == dst` 为 no-op |
-| `blob.readRange` | `readRange(key: string, offset: number, len: number): Promise<Uint8Array>` | **区间读（v0.1.47）：短读截断**——`offset + len` 越过对象尾部只返回实际可读字节（可能短于 `len`），`offset` 已过尾部返回**空数组**；key 不存在报错；`offset`/`len` 为负 / 非整数 / NaN 报错（`blob readRange: offset must be a non-negative integer`）。后端不支持区间读时宿主回落 `get` 全量再切片（local/s3 均原生支持） |
+blob 的**全部内容**已收敛进独立单册 [`blob-guide.md`](blob-guide.md)（随 devkit 发布，
+与本手册同源）：配置面（local/s3 双驱动 + 动态旋钮）、静态 JS 面、s3/MinIO 部署要点、
+动态注册（register/unregister/ping/listRegistered）、枚举与元数据
+（list/buckets/bucketInfo/metadata/versions，分页与弱一致口径）、批量
+（deleteBatch/copyBatch/moveBatch）、分片直传（multipart 五件 + uploadLimits）、
+带参预签名（url opts/urlCapabilities）、错误码表（`Error.code` + `[blob.<code>]`
+前缀）、陷阱速查与 MinIO 真机冒烟配方。
 
-**上传四件套完整例子**（摘自 `src/upload/api.ts`）：
+速查（详语义一律见 blob-guide.md 对应节）：
 
 ```ts
-export default {
-  async post() {
-    const f = http.files[0];                    // 1. 元信息
-    if (!f) json.fail(400, "need a file field (multipart)");
-    const b = await http.file(0);               // 2. 字节
-    await blob.put(f.filename, b, f.content_type);  // 3. 存储
-    json.ok({ key: f.filename, url: await blob.url(f.filename), size: b.length });  // 4. 下载地址
-  },
-  async del() {
-    await blob.del(http.param("k", ""));
-    json.ok({ ok: true });
-  },
-};
+blob(name?)                                  // 命名实例；裸调用 = blob("default")
+blob.put(key, bytes, contentType?)           // §2；幂等 del；服务端 copy/move/readRange 同节
+blob.url(key, opts?)                         // §8：opts {expiresIn 60..=604800, disposition, fileName}
+blob.list({prefix?, delimiter?, maxKeys?,    // §5：只按 isTruncated+token 翻页（弱一致）
+           continuationToken?, includeVersions?})
+blob.buckets() / bucketInfo(bucket) /        // §5：尽力而为 errors 逐项；metadata 无 URL 字段
+  metadata(key) / versions(key)              //    versions 未开版本 = []
+blob.deleteBatch(keys) / copyBatch(pairs) /  // §6：同序逐项；上限 1000；并发 clamp 1..8
+  moveBatch(pairs)                           //    deleteBatch 幂等（不存在 = ok:true）
+blob.uploadUrl(key, {kind:"multipart"})      // §7：→ {uploadId}；uploadPartUrl 逐 part 预签名；
+  multipartParts / multipartComplete /       //    断点续传（跳已完成 part）；abort 幂等 =
+  multipartAbort / uploadLimits()            //    「无未完成分片」；maxBytes 对分片是咨询值
+blob.register(name, cfg) / unregister(name)  // §4：动态后端（blob.allow_dynamic_backends 开启）；
+  ping(name) / listRegistered()              //    secretRef 宿主解封；租户作用域；SSRF 底线
+blob.urlCapabilities()                       // §8：{maxTtlSeconds, supportsDisposition,
+                                             //     returnsUnauthenticatedLink}
 ```
 
-下载走内置公开路由 `GET {base}/blob/{key}`（免鉴权、不落业务表；local 直出字节 +
-Content-Type，s3 302 跳 presigned URL）。key 按 `/` 分段白名单校验
-（第 13 章路径安全）。上传体积上限 `server.max_upload_bytes`（超限 413）。
-
-**大文件直传（v0.1.30，>10MB 或上传+处理超 30s 的场景）**：不经 handler 的两条直传路——
-① s3 后端：`blob.uploadUrl(key)` 拿预签名 PUT URL 给客户端直传；② 任意后端：
-`PUT {base}/blob/{key}` 内置路由（**过鉴权守卫**，Bearer/cookie 即令牌；体积上限独立
-`server.blob_upload_max_bytes`，默认 1 GiB；不经 JsActor，无 30s 限制）。下载侧 local
-内联附件的响应支持 `Range` 单区间（206 + Content-Range；越界 416），pdf.js/媒体 seek 直接可用。
-
-**multipart 大文件流式落 blob（v0.1.38）**：multipart 上传不再整段缓冲——**大于
-`server.max_upload_bytes` 的文件字段由服务端流式写进 blob**（local 落盘 / s3 multipart，
-单文件上限 `server.blob_upload_max_bytes`，服务端内存恒定），此时 `http.file(i)` 会报错
-（文件字节不进 handler），改用 `files[i].key`（`blob.get(key)` 读全文）或 `files[i].url`
-（下载/外链地址）；**≤ `max_upload` 的小文件行为完全不变**（`http.file(i)` 照常给字节）。
-服务端代分配的 key 形如 `uploads/<时间戳>-<序号>-<安全化文件名>`。
-
-**服务端搬运与区间读（v0.1.47）**：大文件的三件事不该让字节进 V8——
-
-```ts
-// ① 搬运：流式落盘的临时对象转正（不要 blob.get + blob.put，那是 2× 峰值）
-await blob.move(file.key, `docs/${id}/${file.filename}`);
-// ② 复制：src 保留（快照/多版本场景）
-await blob.copy(src, dst);
-// ③ 区间读：嗅探 / 魔数判定只读前 4KB，不必 get 全文
-const head = await blob.readRange(key, 0, 4096);
-```
-
-- `copy` / `move` 由后端服务端完成（local：`fs::copy` / 同目录 `fs::rename`；s3：CopyObject
-  / CopyObject+DeleteObject）；`move` 后 **src 不再存在**，`copy` 后 src 保留。
-- `readRange` 是**短读截断**语义：越尾只读到实际末尾，`offset` 过尾返回空数组——先判空
-  再按 `head.length` 定分支，不要假设一定拿满 `len`。
-- 后端不支持这三件事时宿主回落（`copy` → `get`+`put`、`readRange` → `get` 全量切片），
-  即 JS 侧永不因后端能力失败，但回落**字节进 V8**——local/s3 均原生支持，回落只是保险。
-- `src == dst` 是 no-op（`fs::copy` 同文件语义未定义，会截断文件，故显式挡掉）。
-
-**对象存储能力面（v0.1.147，ABI 14；上游 blob 能力包 REQ-A/B/C/D/E/F）**：
-
-| API | 签名 | 说明 |
-|---|---|---|
-| `blob.register` | `register(name: string, cfg: {driver:"s3", endpoint?, bucket, region?, credentials:{accessKey?, secretKey?, sessionToken?, secretRef?}, pathStyle?}): Promise<void>` | **运行时命名后端注册**（`blob.allow_dynamic_backends` 开启才可用，默认关）。租户作用域由服务端派生（调用方不可自报）；`secretRef` = `secret.seal` 的 `ENC[...]`，宿主 Rust 侧解封（明文 AK/SK 不回 JS）；同名 = 幂等替换（在途请求不混用新旧行实例）；撞静态名/`"default"`/保留名 → `[blob.name_conflict]`；单租户配额 `blob.max_dynamic_backends`（默认 20）。**租户启用时必须 `tenant.require_signed_claim=true`**（装配期 fail-fast）；匿名请求恒拒 |
-| `blob.unregister` | `unregister(name): Promise<void>` | 注销（**显式**：不存在 → `[blob.not_found]`，不幂等静默）。逻辑注销即时（配额立即回收），连接释放随 in-flight 引用归零 |
-| `blob.ping` | `ping(name): Promise<{ok, latencyMs?, error?}>` | 可用性探测（get 内部探测 key，无写无泄漏）。`ok:true` = 端点可达 + 凭据可读；`error` 是脱敏类别（`bucket not found` / `authentication failed` / `throttled` / `unreachable`），绝不含凭据/URL |
-| `blob.listRegistered` | `listRegistered(): Promise<[{name, driver, bucket, seq}]>` | 本租户动态后端清单（seq = 进程内单调写入序） |
-| `blob.list` | `list(opts?: {prefix?, delimiter?, maxKeys?, continuationToken?, includeVersions?}): Promise<{objects:[{key,size,lastModifiedMs,etag?,storageClass?,versionId?,isDeleteMarker?}], prefixes:[], nextContinuationToken?, isTruncated}>` | **对象枚举**：`maxKeys` 1..=1000 整数（非法值参数错误，不钳制）；`delimiter="/"` 折叠公共前缀；翻页**只看 `isTruncated` + token**（弱一致：local 无重复可能漏，s3 可能重复也可能漏——建索引按 key upsert 去重）；token 跨后端/跨租户 = 参数错误；`bucket` opt 不支持（参数错误）；不支持 list 的后端抛 `[blob.not_supported]`（**绝不静默空页**） |
-| `blob.buckets` | `buckets(): Promise<[{name, createdAtMs?}]>` | 桶枚举（local = `[{name:"default"}]`） |
-| `blob.bucketInfo` | `bucketInfo(bucket): Promise<{versioning, encryption?, lifecycleRules?, errors?}>` | 桶信息（**尽力而为**：单项探测失败进 `errors[{field,code,message}]`，不炸整调用；每次 3 个探测请求）。local = `versioning:"Unknown"` + errors |
-| `blob.metadata` | `metadata(key): Promise<{contentType?, size, lastModifiedMs, etag?, versionId?, storageClass?, encryption?, checksums?, userMetadata, errors?}>` | 对象元数据（**不含任何 URL 字段**；userMetadata 键保留原样，无 = `{}`；local 拿不到的字段逐项 `errors` 不编造）。对象不存在 → `[blob.not_found]` |
-| `blob.versions` | `versions(key): Promise<[{versionId, isLatest, lastModifiedMs, size, isDeleteMarker?}]>` | 版本列表（`lastModifiedMs` 倒序、`isLatest` 唯一；未开版本/不存在 = `[]`） |
-| `blob.deleteBatch` | `deleteBatch(keys: string[], opts?: {name?, concurrency?}): Promise<[{key, ok, error?}]>` | **批量删除**：同序逐项结果；**幂等**（不存在 = `ok:true`，与 `del` 一致）；上限 1000 项（超限参数错误）；`concurrency` clamp 1..8；一次调用一个 `BLOB_BATCH` 审计事件（不展开 key） |
-| `blob.copyBatch` / `blob.moveBatch` | `(pairs: [{src,dst}], opts?): Promise<[{ok, error?}]>` | 批量复制（src 保留）/搬移（src 不再存在）；同序对位；`blob:auth:`/`blob:net:` 类错误中止余项、错误信息带已完成前缀计数（moveBatch 断点续传依据）；`shortcut:` s3 原生 Multi-Object Delete 未做（逐项 REST，纯性能） |
-| `blob.uploadUrl` | `uploadUrl(key, {kind:"multipart", partSizeMiB?}): Promise<{uploadId}>` | **分片 initiate**（REQ-F 修正形态：initiate 只回 uploadId——part 数取决于文件大小且 partNumber 参与签名，一次签全部在协议上不成立）；local 后端结构化 `not_supported` |
-| `blob.uploadPartUrl` | `uploadPartUrl(key, uploadId, partNumber): Promise<string>` | 单 part 预签名 PUT（partNumber/uploadId 参与签名；TTL 15min；1..=10000） |
-| `blob.multipartParts` | `(key, uploadId): Promise<[{partNumber, size, etag}]>` | 已完成分片（**断点续传数据源**：跳过这些 part 再提交） |
-| `blob.multipartComplete` | `(key, uploadId, parts: [{partNumber, etag}]): Promise<void>` | 提交（按 partNumber 排序后签发；重复 partNumber 参数错误；HTTP 200 + Error body 的 S3 文档化形态按错误处理）。**重试语义**：complete 后再 complete 收 `[blob:not_found]`——可能已成功，查 `metadata` 确认 |
-| `blob.multipartAbort` | `(key, uploadId): Promise<void>` | 取消（幂等口径 =「该 uploadId 下无未完成分片」——已取消/已完成都算成功；**abort 成功 ≠ 对象未产生**，终态以 `metadata` 为准） |
-| `blob.uploadLimits` | `uploadLimits(): Promise<{maxBytes, maxPartBytes, multipartSupported}>` | 上限预检：`maxBytes` = `server.blob_upload_max_bytes`（**对 multipart 是咨询值**——预签名不经宿主，直传 PUT 才有服务端硬顶）；`multipartSupported` = 后端能力（local false / s3 true） |
-| `blob.url` | `url(key, opts?: {expiresIn?, disposition?, fileName?}): Promise<string>` | **带参预签名（v0.1.147）**：`expiresIn` 整数 60..=604800（非法值参数错误不钳制；缺省仍 15min 完全兼容）；`disposition` `inline\|attachment` + `fileName`（RFC 6266，UTF-8 filename*）。**local 后端带 opts → `[blob.not_supported]`**（不返回免鉴权裸链冒充分享链接——先查 `urlCapabilities`） |
-| `blob.urlCapabilities` | `urlCapabilities(): Promise<{maxTtlSeconds, supportsDisposition, returnsUnauthenticatedLink}>` | 预签名能力探测（s3 = `{604800,true,false}`；local = `{0,false,true}`）。`returnsUnauthenticatedLink=true` → **改走宿主鉴权代理**（`/blob/` 路由），勿把裸链交给终端用户 |
-
-新面错误统一形状：**JS `Error` 对象带 `.code` 属性**（message 带 `[blob.<code>]` 前缀供日志）——
-码表：`not_supported`（后端不支持/开关关闭）/ `param`（参数错误）/ `not_found`（对象/后端不存在）/
-`name_conflict`（动态名撞静态或保留名）/ `quota_exceeded`（配额）/ `plugin_missing`（无 blob 轴插件）/
-`secret`（secretRef 解封失败）/ `auth` / `net` / `throttled` / `nobucket` / `aborted`（批量整批中止）/
-`backend`（其余后端错误）。分支写法：`try { ... } catch (e) { if (e.code === "not_supported") ... }`。
-
-```ts
-// 分片直传（大文件不进 JS 堆，弱网断点续传）：
-const { uploadId } = await blob.uploadUrl(key, { kind: "multipart", partSizeMiB: 10 });
-const done = await blob.multipartParts(key, uploadId);      // 续传：已完成 part
-for (let pn = done.length + 1; pn <= totalParts; pn++) {
-  const url = await blob.uploadPartUrl(key, uploadId, pn);  // 浏览器 PUT 字节直传存储
-  // ...收集 {partNumber: pn, etag}（从存储响应头取）
-}
-await blob.multipartComplete(key, uploadId, collected);
-
-// 动态注册（用户在界面登记的 S3 连接，即时生效）：
-await blob.register("userconn", {
-  driver: "s3", endpoint: "https://s3.example.com", bucket: "app",
-  region: "us-east-1", credentials: { secretRef: "ENC[...]" }, pathStyle: false,
-});
-await blob("userconn").put("a.txt", bytes);                 // 即刻可用（租户内）
-```
+下载/直传路由与 multipart 流式落盘（`http.files[i].key`）见 blob-guide.md §2；
+`PUT {base}/blob/{key}` 直传上限 `server.blob_upload_max_bytes`（默认 1 GiB）。
 
 ### fs —— 本地文件（`fs:` 段启用，未配置调用即报错）
 

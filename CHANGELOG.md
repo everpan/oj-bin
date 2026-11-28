@@ -60,6 +60,19 @@
 - 测试：blob_dynamic/blob_meta/blob_batch 单测 + s3 插件 XML/签名金样本（独立 python
   实现交叉验证）+ MinIO 真腿五条（multipart 全生命周期/分页折叠/元数据/url_ex/版本
   视图，`OJ_TEST_S3` / `OJ_TEST_S3_VER` env-gated）；既有 43 blob 单测 + 66 e2e 零回归。
+- **真机冒烟（bin/oj serve + MinIO + HTTP 全链路）**：静态 put/get/meta/list/url(TTL+
+  disposition)/limits/caps、动态 register(secretRef 宿主解封)/ping/dyn-put/dyn-get、
+  12MiB 分片直传（客户端经预签名 URL 直传存储，逐字节一致）、repeat-complete 重试
+  语义、batch-del 幂等、unregister 显式 not_found。捕获并修复 5 处**胶水层缺陷**（Rust
+  单测/e2e 不覆盖、真机首次执行即暴露）：① `blobUnwrap` 缺 await（新 op 全 async，
+  JSON.parse(Promise) 必炸——全部新 JS 方法 500）；② metadata/versions/bucketInfo 的
+  JS↔Rust op 参数序相反；③ `ffi_err` 包层破坏插件错误类别前缀（ping 假阴性）；④
+  `uploadUrl` 面kind `multipart` → 线协议 `multipart_initiate` 翻译缺失；⑤
+  `multipartComplete` 的 `partNumber` → `part_number` 形状翻译缺失；另修 url_ex caps
+  探测被 key 校验抢先（空占位 key）。
+- **devkit 收敛**：新增独立单册 `docs/devkit/blob-guide.md`（v0.1.147 收敛稿——配置面/
+  静态 JS 面/MinIO 部署/动态注册/枚举元数据/批量/分片/预签名/错误码表/陷阱/真机冒烟
+  配方/验证矩阵）；api-manual「blob」节收敛为指针 + 速查表，SKILL blob 行加指针。
 
 ## v0.1.146（2026-11-24，未打标签）
 
