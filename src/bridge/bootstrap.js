@@ -858,8 +858,8 @@ globalThis.kv = {
 // New-surface envelope (REQ-A v0.1.147): ops return {ok:false,error:{code,message}} on
 // predictable failures; this wrapper throws an Error carrying `.code` (message keeps the
 // "[blob.<code>]" prefix for logs) so callers can branch on the machine-readable code.
-function blobUnwrap(text) {
-  const v = JSON.parse(text);
+async function blobUnwrap(text) {
+  const v = JSON.parse(await text);
   if (!v.ok) {
     const e = new Error("[blob." + v.error.code + "] " + v.error.message);
     e.code = v.error.code;
