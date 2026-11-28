@@ -84,9 +84,15 @@ fn valid_key(key: &str) -> bool {
 }
 
 fn os_path(key: &str) -> Result<Path, String> {
-    valid_key(key)
-        .then(|| Path::from(key))
-        .ok_or_else(|| format!("invalid blob key '{key}'"))
+    // Path::parse（逐字存储）而非 Path::from——后者会把非 ASCII 与 '%' 再编码一次
+    // （REQ-H：物理 key 变成 %E4%B8%AD 形态，与 rest.rs 签名面的单次 uri_encode
+    // 口径分裂）。parse 口径下 object_store 面与签名面都以原始逻辑 key 对齐，
+    // 物理 key = 标准单次编码。valid_key 已拒空段/`.`/`..`，parse 的额外拒绝
+    // （控制字符）更严，同口径报错。
+    if !valid_key(key) {
+        return Err(format!("invalid blob key '{key}'"));
+    }
+    Path::parse(key).map_err(|e| format!("invalid blob key '{key}': {e}"))
 }
 
 impl BlobPluginState {
@@ -1959,6 +1965,93 @@ mod real_s3_capability {
         assert_eq!(v["returnsUnauthenticatedLink"], false);
         drive(&mut del(h, rstr(&key))).await.expect("del");
         close(h);
+    }
+    /// REQ-H 回归腿（env-gated，MinIO 实测锁定）：原始逻辑 key（中文/空格/字面 %）
+    /// 全链路同口径——put 后物理 key 即原始形态（Path::parse 逐字），list 返回原始
+    /// key、原始前缀可匹配，metadata/url/del 同吃原始 key。v0.1.147 的 Path::from
+    /// 双重编码形态（%E4%B8%AD…）在本口径下必须**不**命中。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn real_key_encoding_roundtrip() {
+        let Some(cfg) = dsn() else { return };
+        let (h, _) = connect_of(&cfg).await;
+        let raw = format!("oj-test/enc{}/中文 a%E4.txt", std::process::id());
+        // v0.1.147 双重编码口径的等价物（下游曾被迫使用的形态）。
+        let legacy_encoded: String = raw
+            .replace('%', "%25")
+            .chars()
+            .map(|c| {
+                if c.is_ascii() {
+                    c.to_string()
+                } else {
+                    let mut b = [0u8; 4];
+                    c.encode_utf8(&mut b)
+                        .bytes()
+                        .map(|x| format!("%{x:02X}"))
+                        .collect::<String>()
+                }
+            })
+            .collect();
+
+        drive(&mut put(
+            h,
+            rstr(&raw),
+            super::tests::rbytes(b"probe"),
+            rstr(""),
+        ))
+        .await
+        .expect("put raw key");
+
+        // list：返回原始 key；原始中文前缀可匹配。
+        let prefix = format!("oj-test/enc{}/", std::process::id());
+        let l = drive(&mut list(h, rstr(&format!(r#"{{"prefix":"{prefix}"}}"#))))
+            .await
+            .expect("list");
+        let lv: serde_json::Value = serde_json::from_slice(&l).unwrap();
+        let keys: Vec<&str> = lv["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|o| o["key"].as_str())
+            .collect();
+        assert!(
+            keys.contains(&raw.as_str()),
+            "list must return the raw key: {keys:?}"
+        );
+        let lp = drive(&mut list(
+            h,
+            rstr(&format!(r#"{{"prefix":"{}中文"}}"#, prefix)),
+        ))
+        .await
+        .expect("list raw prefix");
+        let lpv: serde_json::Value = serde_json::from_slice(&lp).unwrap();
+        assert_eq!(
+            lpv["objects"].as_array().unwrap().len(),
+            1,
+            "raw Chinese prefix must match: {lpv}"
+        );
+
+        // metadata / url / del 同吃原始 key。
+        drive(&mut metadata(h, rstr(&raw), rstr("{}")))
+            .await
+            .expect("metadata raw key");
+        let u = drive(&mut url(h, rstr(&raw))).await.expect("url raw key");
+        let link = String::from_utf8_lossy(&u).trim().to_string();
+        let resp = reqwest::Client::new().get(&link).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "presigned GET of raw key");
+        // 旧编码形态不再是有效入参（口径已统一到原始 key）。
+        assert!(
+            drive(&mut metadata(h, rstr(&legacy_encoded), rstr("{}")))
+                .await
+                .is_err(),
+            "legacy double-encoded form must NOT resolve"
+        );
+        drive(&mut del(h, rstr(&raw))).await.expect("del raw key");
+        assert!(
+            drive(&mut metadata(h, rstr(&raw), rstr("{}")))
+                .await
+                .is_err(),
+            "deleted"
+        );
     }
 }
 

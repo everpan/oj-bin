@@ -4316,7 +4316,7 @@ dependencies = [
 
 [[package]]
 name = "oj"
-version = "0.1.147"
+version = "0.1.148"
 dependencies = [
  "async-trait",
  "axum",
@@ -6188,6 +6188,7 @@ dependencies = [
  "notify",
  "only-js",
  "percent-encoding",
+ "reqwest 0.13.1",
  "ring",
  "serde",
  "serde_json",

@@ -16,6 +16,35 @@
 
 详见 `docs/devkit/README.md`「版本同步要求」。
 
+## v0.1.148（2026-11-29）
+
+**上游 REQ-G/REQ-H**（下游需求包 `oj-s3-browser/docs/upstream/`）+ 评审修复轮二遗留
+测试根因修复：
+
+- **REQ-H key 编码口径统一（方案 A：原始逻辑 key）**：s3 后端 `object_store` 面从
+  `Path::from`（会对非 ASCII 与 `%` 再编码一次）改为 `Path::parse`（逐字存储）——
+  修复 put/list 走 `object_store`、url/metadata 走签名面的**双口径分裂**（同一逻辑
+  key 在两侧指向不同物理对象）。现在全部 blob API（put/get/del/list/metadata/url/
+  copy/move/deleteBatch/multipart）统一接受并返回**原始逻辑 key**，物理 key = 标准
+  单次百分号编码；`list` 的 `objects[].key`/`prefixes[]` 回原始 key。ASCII key 行为
+  不变；v0.1.147 未发布，无存量迁移负担。
+- **REQ-G 3.1 站点级 CSP 配置**：config 新键 `server.content_security_policy`
+  （`connect_src_append: []` / `upgrade_insecure_requests: bool`）——静态站点送出
+  HTML 时就地改写既有 `<meta http-equiv="Content-Security-Policy">`（connect-src
+  追加去重、uir 按显式布尔增删，其余指令原样保留）；页面无 CSP meta 且需追加源时
+  注入一条**只含 connect-src** 的新 meta（不发明 default-src）。默认未配置 = 零
+  行为变化。
+- **REQ-G 3.2 同源分片上传代理**：`PUT {base}/blob/{key}/part?uploadId=&partNumber=`
+  ——宿主用已登记后端预签 part URL 并服务器侧转发字节（reqwest，禁重定向，体积
+  上限同 `blob_upload_max` 档），回 `{etag}` 信封供 multipartComplete 收集。浏览器
+  只打同源请求，绕开 CSP connect-src / CORS / 私网地址强制升级三类拦截。与直传
+  PUT 的区分：必须同时带 `uploadId`+`partNumber` 查询参数（`.../part` 结尾的 key
+  直传不受影响）。参数非法 → 400；后端无 multipart 预签（local）→ 501；转发失败
+  → 502。
+- **测试根因修复**：`rest.rs` 金样本测试的固定签名日期从进程级 `OnceLock` 改为
+  `thread_local`——进程级静态会污染并行跑的 env-gated 真机腿（签名日期被冻结在
+  20261128 → MinIO "Request has expired"，全量并行跑 s3 插件测试必现 4 连挂）。
+
 ## v0.1.147（2026-11-28，未打标签）
 
 **上游 blob 能力面补齐**（下游需求包 `oj-s3-browser/docs/upstream/` REQ-A~F，

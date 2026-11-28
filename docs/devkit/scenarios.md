@@ -5528,3 +5528,33 @@ const url = await blob("userconn").url(objKey, { expiresIn: 3600,
 `tenant.require_signed_claim=true`；批量用 `blob.deleteBatch` / `blob.moveBatch`
 （同序逐项结果，单项失败不中断，上限 1000）；桶与元数据走 `blob.buckets` /
 `blob.bucketInfo` / `blob.metadata` / `blob.versions`（尽力而为，errors 逐项）。
+
+## 场景：浏览器分片直传被 CSP/CORS 拦截时的两条出路（v0.1.148）
+
+```yaml
+# 出路 ①（首选，字节不过宿主）：站点级 CSP 放行存储源，浏览器继续直连
+server:
+  content_security_policy:
+    connect_src_append: ["http://192.168.65.2:9000"]   # 预签名 URL 的源
+    upgrade_insecure_requests: false                    # 去掉会把 http 强升 https 的指令
+```
+
+```ts
+// 出路 ②（兜底，同源代理）：浏览器只打同源请求，宿主预签并服务器侧转发
+async function uploadPart(key: string, uploadId: string, partNumber: number, chunk: Blob) {
+  const r = await fetch(`${BASE}/blob/${key}/part?uploadId=${uploadId}&partNumber=${partNumber}`, {
+    method: "PUT",
+    body: chunk,                       // 字节直接 PUT，宿主转发到存储
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const env = await r.json();
+  if (env.code !== 0) throw new Error(env.msg);   // 400 参数 / 501 后端无 multipart / 502 转发失败
+  return { partNumber, etag: env.data.etag };     // 收进 multipartComplete 列表
+}
+// 前置照旧：const { uploadId } = await blob.uploadUrl(key, { kind: "multipart" });
+// 收尾照旧：await blob.multipartComplete(key, uploadId, collected);
+```
+
+要点：① 是部署配置（零代码、字节不过宿主），② 是运行时兜底（字节过宿主，吞吐受宿主
+网卡约束）；key 全程用**原始逻辑 key**（中文/`%` 直接写，v0.1.148 起全 API 统一口径，
+勿 `encodeURIComponent`）；代理体积上限同直传路由 `server.blob_upload_max_bytes`。

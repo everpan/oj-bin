@@ -498,3 +498,196 @@ pub(crate) fn escape_html(s: &str) -> String {
         .replace('"', "&quot;")
         .replace('\'', "&#39;")
 }
+
+// ---- REQ-G（v0.1.148）：站点级 CSP meta 改写 ----
+
+/// CSP 策略串改写：connect-src 追加源（去重）、upgrade-insecure-requests 按显式
+/// 布尔增删。指令名 ASCII 不敏感；其余指令原样保留。
+fn amend_csp_policy(policy: &str, appends: &[&str], uir: Option<bool>) -> String {
+    let mut directives: Vec<String> = policy
+        .split(';')
+        .map(|d| d.trim().to_string())
+        .filter(|d| !d.is_empty())
+        .collect();
+    if !appends.is_empty() {
+        let pos = directives.iter().position(|d| {
+            d.split_whitespace()
+                .next()
+                .is_some_and(|n| n.eq_ignore_ascii_case("connect-src"))
+        });
+        match pos {
+            Some(p) => {
+                let mut parts: Vec<String> = directives[p]
+                    .split_whitespace()
+                    .map(str::to_string)
+                    .collect();
+                for a in appends {
+                    if !parts.iter().any(|x| x == a) {
+                        parts.push((*a).to_string());
+                    }
+                }
+                directives[p] = parts.join(" ");
+            }
+            None => directives.push(format!("connect-src 'self' {}", appends.join(" "))),
+        }
+    }
+    if let Some(v) = uir {
+        let pos = directives
+            .iter()
+            .position(|d| d.eq_ignore_ascii_case("upgrade-insecure-requests"));
+        match (v, pos) {
+            (true, None) => directives.push("upgrade-insecure-requests".into()),
+            (false, Some(p)) => {
+                directives.remove(p);
+            }
+            _ => {}
+        }
+    }
+    directives.join("; ")
+}
+
+/// 改写送出 HTML 的 CSP meta（`server.content_security_policy`）：既有
+/// `<meta http-equiv="Content-Security-Policy">` 就地改 content；页面没有 CSP meta
+/// 且需追加源时，注入一条**只含 connect-src** 的新 meta（不发明 default-src，
+/// 不误伤页面其余策略）。无变更诉求 / 找不到 `</head>` 锚点 → 原样返回。
+/// 复用 element_at/attr_value 的扫描（script/style 内容不透明跳过）。
+pub(crate) fn rewrite_csp_meta(html: String, csp: &only_js::config::CspCfg) -> String {
+    let appends: Vec<&str> = csp
+        .connect_src_append
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if appends.is_empty() && csp.upgrade_insecure_requests.is_none() {
+        return html;
+    }
+    let Some(head_end) = find_ci(&html, b"</head>") else {
+        return html;
+    };
+    let head_start = match find_ci(&html, b"<head") {
+        Some(i) => match html[i..].find('>') {
+            Some(gt) => i + gt + 1,
+            None => return html,
+        },
+        None => 0,
+    };
+    if head_start > head_end {
+        return html;
+    }
+    let head = &html[head_start..head_end];
+    let mut i = 0usize;
+    while i < head.len() {
+        let Some(rel) = head[i..].find('<') else {
+            break;
+        };
+        let lt = i + rel;
+        let Some(el) = element_at(&head[lt..]) else {
+            break;
+        };
+        if el.name.eq_ignore_ascii_case("meta")
+            && attr_value(el.attrs, "http-equiv")
+                .is_some_and(|v| v.eq_ignore_ascii_case("content-security-policy"))
+        {
+            let tag = &head[lt..lt + el.len];
+            let Some(content) = attr_value(tag, "content") else {
+                return html;
+            };
+            let new_policy = amend_csp_policy(&content, &appends, csp.upgrade_insecure_requests);
+            if new_policy == content {
+                return html;
+            }
+            // CSP 策略串不会与 tag 内其他属性值撞车，替换首个出现即 content 值。
+            let new_tag = tag.replacen(&content, &escape_html(&new_policy), 1);
+            let mut out = String::with_capacity(html.len() + 64);
+            out.push_str(&html[..head_start + lt]);
+            out.push_str(&new_tag);
+            out.push_str(&html[head_start + lt + el.len..]);
+            return out;
+        }
+        i = lt + el.len;
+    }
+    if appends.is_empty() {
+        return html; // 无 meta 可改、又无追加诉求（仅 uir 开关）→ 不动
+    }
+    let policy = amend_csp_policy("", &appends, csp.upgrade_insecure_requests);
+    let tag = format!(
+        "<meta http-equiv=\"Content-Security-Policy\" content=\"{}\" />\n",
+        escape_html(&policy)
+    );
+    let mut out = String::with_capacity(html.len() + tag.len());
+    out.push_str(&html[..head_start]);
+    out.push_str(&tag);
+    out.push_str(&html[head_start..]);
+    out
+}
+
+#[cfg(test)]
+mod csp_tests {
+    use super::*;
+    use only_js::config::CspCfg;
+
+    fn cfg(appends: &[&str], uir: Option<bool>) -> CspCfg {
+        CspCfg {
+            connect_src_append: appends.iter().map(|s| s.to_string()).collect(),
+            upgrade_insecure_requests: uir,
+        }
+    }
+
+    /// REQ-G 3.1：既有 CSP meta 就地改——connect-src 追加源 + uir 显式删除，
+    /// 其余指令原样保留。
+    #[test]
+    fn amends_existing_meta_connect_src_append_and_uir_removal() {
+        let html = "<html><head><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self'; connect-src 'self'; upgrade-insecure-requests\" /></head><body>x</body></html>";
+        let out = rewrite_csp_meta(html.into(), &cfg(&["https://s3.example.com"], Some(false)));
+        assert!(
+            out.contains("content=\"default-src &#39;self&#39;; connect-src &#39;self&#39; https://s3.example.com\""),
+            "{out}"
+        );
+        assert!(!out.contains("upgrade-insecure-requests"), "{out}");
+    }
+
+    /// 指令名大小写不敏感；已存在的源去重不重复追加。
+    #[test]
+    fn directive_case_insensitive_and_dedup() {
+        let html = "<head><meta http-equiv=\"content-security-policy\" content=\"CONNECT-SRC 'self' https://a\"></head>";
+        let out = rewrite_csp_meta(html.into(), &cfg(&["https://a", "https://b"], None));
+        assert!(
+            out.contains("CONNECT-SRC &#39;self&#39; https://a https://b"),
+            "{out}"
+        );
+    }
+
+    /// 页面无 CSP meta 且需追加源 → 注入**只含 connect-src** 的新 meta
+    /// （不发明 default-src），位置在 head 内。
+    #[test]
+    fn injects_connect_src_only_meta_when_absent() {
+        let html = "<html><head><title>t</title></head></html>";
+        let out = rewrite_csp_meta(html.into(), &cfg(&["https://s3.example.com"], Some(true)));
+        assert!(
+            out.contains("<meta http-equiv=\"Content-Security-Policy\" content=\"connect-src &#39;self&#39; https://s3.example.com; upgrade-insecure-requests\" />"),
+            "{out}"
+        );
+        assert!(!out.contains("default-src"), "{out}");
+        let meta_pos = out.find("Content-Security-Policy").unwrap();
+        assert!(meta_pos < out.find("</head>").unwrap(), "{out}");
+    }
+
+    /// 无变更诉求 / 去重后无变化 / 找不到 `</head>` 锚点 / 仅 uir 开关且页面
+    /// 无 CSP meta（不发明新策略）→ 原样返回。
+    #[test]
+    fn noop_paths_return_html_unchanged() {
+        let html = "<head><meta http-equiv=\"Content-Security-Policy\" content=\"connect-src 'self'\"></head>";
+        assert_eq!(rewrite_csp_meta(html.into(), &cfg(&[], None)), html);
+        assert_eq!(rewrite_csp_meta(html.into(), &cfg(&["'self'"], None)), html);
+        let frag = "<div>x</div>";
+        assert_eq!(
+            rewrite_csp_meta(frag.into(), &cfg(&["https://a"], None)),
+            frag
+        );
+        let no_csp = "<head><title>t</title></head>";
+        assert_eq!(
+            rewrite_csp_meta(no_csp.into(), &cfg(&[], Some(false))),
+            no_csp
+        );
+    }
+}

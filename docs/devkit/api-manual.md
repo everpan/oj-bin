@@ -1360,6 +1360,8 @@ blob.urlCapabilities()                       // §8：{maxTtlSeconds, supportsDi
 
 下载/直传路由与 multipart 流式落盘（`http.files[i].key`）见 blob-guide.md §2；
 `PUT {base}/blob/{key}` 直传上限 `server.blob_upload_max_bytes`（默认 1 GiB）。
+（v0.1.148）同源分片代理 `PUT {base}/blob/{key}/part?uploadId=&partNumber=`（REQ-G，
+浏览器绕开 CSP/CORS 的分片直传，宿主预签并服务器侧转发）见 blob-guide.md §7。
 
 ### fs —— 本地文件（`fs:` 段启用，未配置调用即报错）
 
@@ -2735,6 +2737,9 @@ cron 文件是**脚本式**的：到点整模块跑一次（顶层 await 即执�
 | Bearer 缺失/无效/过期（`auth:` 启用） | 401 | `missing or invalid bearer token` |
 | cookie 会话 CSRF 校验失败（v0.1.30，非安全方法） | 401 | `missing or invalid csrf token` |
 | blob 直传超 `blob_upload_max_bytes`（v0.1.30） | 413 | `{"code":413,"msg":"upload too large","data":null}` |
+| 同源分片代理（v0.1.148）`partNumber` 越界/非整数、`uploadId` 空 | 400 | `{"code":400,"msg":"partNumber must be an integer in 1..=10000" / "uploadId is required (<=512 chars)","data":null}` |
+| 同源分片代理后端无 multipart 预签（local） | 501 | `{"code":501,"msg":"multipart not supported by this blob backend","data":null}` |
+| 同源分片代理转发存储失败 | 502 | `{"code":502,"msg":"blob part forward failed","data":null}` |
 | blob Range 越界 / 空文件（v0.1.30） | 416 | `Content-Range: bytes */<len>` |
 | WS 握手未过守卫（v0.1.30） | 401 | HTTP 401，不升级 |
 | fs 未配置 `fs:` / 越出 `fs.root` / readonly 写（v0.1.53） | 500 | `{"code":500,"msg":"NotCapable: …","data":null}`（未捕获异常走 500 信封） |
@@ -3224,6 +3229,7 @@ mounts:
 | `html_meta` | 无 | （v0.1.20）**构建期** per-route meta 目录名（相对各 web 挂载根）：送 HTML 前读 `<挂载根>/<dir>/<path>.json`，把 `title`/`description`/`canonical`/`og:*`/`twitter:*` 注入 `<head>`（值 HTML 转义、**不注入脚本**；目录自身不可公开访问）。只覆盖构建期已知路由 |
 | `html_meta_handler` | 无 | （v0.1.25）**动态** meta 源 = 业务 handler 的路由路径，见下「静态站点与 per-route meta」。静态 JSON 打底、动态按 key 覆盖；装配期校验它必须命中一个 **GET** 路由（拼错启动即报错） |
 | `html_cache_control` | 无 | （v0.1.25）HTML 响应的 `Cache-Control`（**只管 HTML**，js/css/图片不受影响）。动态 handler 返回的 `cache_control` 优先；两项都没有 = 不加头 |
+| `content_security_policy` | 无 | （v0.1.148，REQ-G）站点级 CSP meta 改写：`{connect_src_append: ["https://s3.example.com"], upgrade_insecure_requests: false}`——送 HTML 时就地改既有 `<meta http-equiv="Content-Security-Policy">`（connect-src 追加去重、uir 按显式布尔增删，其余指令原样保留）；页面无 CSP meta 且需追加源时注入一条**只含 connect-src** 的新 meta（不发明 default-src）。未配置 = 零行为变化。用途：放行预签名直传 URL 的源，绕开 CSP connect-src 拦截 |
 | `static` | 全默认 | （v0.1.116）静态层压缩与默认缓存策略子段，七键：`compression: true`（false = 不协商不压缩，连 Vary 也不加，逐字节同 v0.1.115）/ `compress_min_length: 1024` / `compress_types: []`（缺省=内置集 html/htm/css/js/mjs/json/map/txt/md/svg/xml/yaml/yml/woff/ttf；给出=全量替换）/ `brotli_quality: 5`（1..=11 越界启动报错）/ `gzip_level: 6`（1..=9）/ `compress_cache_dir`（未配置=`<config_dir>/compress-cache`；显式 `""`=纯内存直压；相对→相对 config 目录；**目录是派生数据可整删**；v0.1.119 起缓存文件按 `<键前 2 hex>/` 子目录分层落盘，旧版平铺文件启动时自动迁入子目录，语义不变）/ `web_cache_policy: auto`（`auto`=两档制：文件名哈希段→`immutable` 一年、**其余一律 `no-cache` 恒校验**；`none`=不加任何 Cache-Control）。图片/pdf/woff2 硬排除即列 `compress_types` 也不压。压缩协商 br>gzip、压缩产物落盘缓存 + single-flight 并发钳、可压资源恒带 `Vary: Accept-Encoding`（identity 变体亦带）、ETag 弱化 `W/` + 弱比较 304。默认行为变更见 CHANGELOG v0.1.116 |
 | `logs_dir` | 无（= config 目录下 `./logs`） | 日志目录（终端输出完整镜像落盘；每次启动新建文件 `server-<启动秒>_<pid>.log`，按 `logs_max_m` 滚动、保留 `logs_keep_files` 个）；不存在自动创建 |
 | `logs_max_m` | `100` | 单个日志文件大小上限（单位 M；**<100 按 100 生效**），超过滚动为 `base.1.log` 依次后移 |

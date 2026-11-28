@@ -486,6 +486,8 @@ oj（only-js）是一个低代码后端框架：你用 JS/TS 写 handler，框�
 | 大文件按 uploadLimits.maxBytes 预检通过却被 413 | `maxBytes` 对 multipart 是**咨询值**（预签名直传不经宿主）；只有 `PUT {base}/blob/{key}` 直传路由有服务端硬顶（v0.1.147） |
 | blob.register 报 name_conflict / quota_exceeded | 动态名撞静态配置名或 `"default"` 保留名；单租户配额默认 20（`blob.max_dynamic_backends`）；租户启用时装配期强制 `tenant.require_signed_claim=true`；匿名请求恒拒（v0.1.147） |
 | deleteBatch 里有 key 明明不存在却 ok:true | 删除是**幂等**的（与 `blob.del` 一致）——不存在 = 成功；靠 `ok:false` 判断「删除前是否存在」不成立，用 `metadata`（v0.1.147） |
+| 中文/`%` key 写入后 list 拿到却读不到/删不掉 | v0.1.147 及之前 s3 后端 put/list 面与签名面编码口径分裂；**v0.1.148 起全部 blob API 统一用原始逻辑 key**——直接写中文/空格/`%`，勿自行 `encodeURIComponent`；旧双重编码物理对象不会被新口径解析到，重传即可（v0.1.148） |
+| 浏览器分片直传被 CSP / CORS / http 强制升级拦截 | 二选一：① 配 `server.content_security_policy.connect_src_append` 放行存储源（`upgrade_insecure_requests: false` 去升级指令）；② 改打同源代理 `PUT {base}/blob/{key}/part?uploadId=&partNumber=`（宿主预签并转发，回 `{etag}`；local 后端 501）（v0.1.148） |
 | blob 全部细节（配置/动态注册/分片/预签名/错误码表/MinIO 配方） | 已收敛进独立单册 `blob-guide.md`（随 devkit 发布）——本表只留高频陷阱，逐 API 语义以其为准（v0.1.147） |
 
 ## 手册

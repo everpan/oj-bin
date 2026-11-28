@@ -170,6 +170,10 @@ pub struct StaticOpts {
     /// HTML 响应 Cache-Control（`server.html_cache_control`，v0.1.25）：None = 不加头。
     /// 动态 handler 返回的 `cache_control` 优先。
     pub html_cache_control: Option<String>,
+    /// 站点级 CSP 调整（`server.content_security_policy`，v0.1.148 REQ-G）：改写送出
+    /// HTML 的 CSP meta（connect-src 追加源 / 移除 upgrade-insecure-requests）。
+    /// None = 逐字节同旧行为。
+    pub csp: Option<only_js::config::CspCfg>,
     /// 自定义响应头全局默认（`server.response_headers`，v0.1.30）：施加于动态信封、
     /// 静态站点、blob 下载/直传响应；与框架自有头冲突时框架优先（只补缺），
     /// 静态站点可用 per-site `headers` 覆盖同名的全局值。默认空 = 行为不变。
@@ -753,6 +757,34 @@ async fn handle_api(
         };
         apply_custom_headers(&mut r, &st.static_opts.response_headers);
         return r;
+    }
+    // REQ-G 3.2（v0.1.148）同源分片上传代理：`PUT {prefix}/blob/{key}/part?uploadId=&partNumber=`。
+    // uploadId+partNumber 双参齐备才走代理——裸 key 恰以 "/part" 结尾的直传不受遮蔽
+    // （缺参落下方直传分支）。守卫/体积上限与直传同口径。
+    if verb == "PUT"
+        && let Some(blob) = st.pipeline.blob.as_ref()
+        && let Some(key) = blob_key_of(prefix, uri.path())
+        && let Some(raw_key) = key.strip_suffix("/part")
+        && let Some(key) = decode_blob_key(raw_key)
+    {
+        let q = parse_query(uri.query());
+        if let (Some(upload_id), Some(part_number)) =
+            (q.get("uploadId").cloned(), q.get("partNumber").cloned())
+        {
+            let path_no_base = format!("/blob/{key}/part");
+            if let Err(resp) = admit(st, headers, verb, Some(&path_no_base)).await {
+                return *resp;
+            }
+            return crate::multipart::blob_upload_part_proxy(
+                st,
+                blob.clone(),
+                &key,
+                &upload_id,
+                &part_number,
+                body,
+            )
+            .await;
+        }
     }
     // blob 直传上传（v0.1.30）：`PUT {prefix}/blob/{key}`。写面必须过守卫（GET 公开是
     // 读语义；上传公开 = 任意人写你的存储）。经 admit()（鉴权 + 租户，同 run_route 语义），

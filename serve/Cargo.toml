@@ -29,6 +29,8 @@ notify = "8"
 tower-http = { version = "0.6", features = ["cors"] }
 brotli = "9"
 flate2 = "1"
+# REQ-G 同源分片代理（v0.1.148）：服务器侧转发 part 字节到预签 URL（禁重定向）。
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "webpki-roots"] }
 
 # 终端镜像落盘（logging）：pipe/dup2 重定向 stdout/stderr。
 [target.'cfg(unix)'.dependencies]

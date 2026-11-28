@@ -1678,6 +1678,7 @@ async fn html_meta_handler_overrides_static_and_sets_cache_control() {
             html_meta: Some("__meta".into()),
             html_meta_handler: Some("/v1/api/html-meta".into()),
             html_cache_control: Some("no-cache".into()),
+            csp: None,
             response_headers: Vec::new(),
             // v0.1.116 OJ-9/10：本用例关静态层（既有行为域）。
             static_layer: None,
@@ -3117,4 +3118,136 @@ export default {
     assert!(r.contains("\"allow\":\"POST\""), "{r}");
     assert!(r.contains("\"head_health\":200"), "{r}");
     assert!(r.contains("\"head_body\":0"), "{r}");
+}
+
+// ===== REQ-G 3.2（v0.1.148）：同源分片上传代理 PUT {base}/blob/{key}/part =====
+
+/// 预签 mock：upload_url 记录 (key, op) 并返回 sink URL；其余方法未用。
+struct PartPresignBlob {
+    sink: String,
+    ops: std::sync::Mutex<Vec<(String, String)>>,
+}
+#[async_trait::async_trait]
+impl BlobBackend for PartPresignBlob {
+    async fn put(&self, _: &str, _: &[u8], _: Option<&str>) -> only_js::bridge::BridgeResult<()> {
+        Err("not used".into())
+    }
+    async fn get(&self, _: &str) -> only_js::bridge::BridgeResult<Vec<u8>> {
+        Err("not used".into())
+    }
+    async fn del(&self, _: &str) -> only_js::bridge::BridgeResult<()> {
+        Err("not used".into())
+    }
+    async fn url(&self, _: &str) -> only_js::bridge::BridgeResult<String> {
+        Err("not used".into())
+    }
+    async fn upload_url(
+        &self,
+        key: &str,
+        op: &str,
+    ) -> only_js::bridge::BridgeResult<serde_json::Value> {
+        self.ops.lock().unwrap().push((key.into(), op.into()));
+        Ok(serde_json::json!({ "url": self.sink }))
+    }
+    async fn content_type(&self, _: &str) -> only_js::bridge::BridgeResult<Option<String>> {
+        Ok(None)
+    }
+    async fn serve(&self, _: &str) -> only_js::bridge::BridgeResult<BlobServed> {
+        Err("not used".into())
+    }
+}
+
+/// 迷你 S3 分片接收端：PUT /part 记录 (query, body)，回 ETag。
+async fn spawn_part_sink() -> (
+    std::net::SocketAddr,
+    tokio::sync::mpsc::UnboundedReceiver<(String, Vec<u8>)>,
+) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<(String, Vec<u8>)>();
+    let app = axum::Router::new().route(
+        "/part",
+        axum::routing::put(move |req: axum::extract::Request| {
+            let tx = tx.clone();
+            async move {
+                let q = req.uri().query().unwrap_or_default().to_string();
+                let body = axum::body::to_bytes(req.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                tx.send((q, body.to_vec())).unwrap();
+                ([(axum::http::header::ETAG, "\"etag-1\"")], "")
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (addr, rx)
+}
+
+/// 宿主预签 part URL → 服务器侧转发字节 → 回 `{etag}` 信封；key 剥掉 /part 后缀、
+/// op 带 multipart_part + part_number + upload_id。
+#[tokio::test]
+async fn part_proxy_presigns_forwards_and_returns_etag() {
+    let (sink_addr, mut rx) = spawn_part_sink().await;
+    let blob = Arc::new(PartPresignBlob {
+        sink: format!("http://{sink_addr}/part?sig=abc"),
+        ops: std::sync::Mutex::new(Vec::new()),
+    });
+    let t = routes(&[("u/api.ts", "export default { get() { json.ok({}); } };")]);
+    let addr = spawn_blob("/v1/api", t.0.clone(), blob.clone()).await;
+    let r = raw_http(
+        addr,
+        "PUT /v1/api/blob/docs/k.bin/part?uploadId=u1&partNumber=2 HTTP/1.1\r\nHost: t\r\nContent-Length: 5\r\nConnection: close\r\n\r\nHELLO",
+    )
+    .await;
+    assert!(r.starts_with("HTTP/1.1 200") && r.contains("etag-1"), "{r}");
+    let (q, body) = rx.recv().await.unwrap();
+    assert_eq!(q, "sig=abc");
+    assert_eq!(body, b"HELLO");
+    let ops = blob.ops.lock().unwrap();
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0].0, "docs/k.bin");
+    let op = &ops[0].1;
+    assert!(
+        op.contains("multipart_part")
+            && op.contains("\"part_number\":2")
+            && op.contains("\"upload_id\":\"u1\""),
+        "{op}"
+    );
+}
+
+/// 参数非法（partNumber 0 / 非整数、uploadId 空）→ 400；无 multipart 预签的
+/// 后端（local）→ 501。
+#[tokio::test]
+async fn part_proxy_rejects_bad_params_and_unsupported_backend() {
+    let (sink_addr, _rx) = spawn_part_sink().await;
+    let blob = Arc::new(PartPresignBlob {
+        sink: format!("http://{sink_addr}/part"),
+        ops: std::sync::Mutex::new(Vec::new()),
+    });
+    let t = routes(&[("u/api.ts", "export default { get() { json.ok({}); } };")]);
+    let addr = spawn_blob("/v1/api", t.0.clone(), blob).await;
+    for q in [
+        "uploadId=u1&partNumber=0",
+        "uploadId=u1&partNumber=abc",
+        "uploadId=&partNumber=2",
+    ] {
+        let req = format!(
+            "PUT /v1/api/blob/k.bin/part?{q} HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let r = raw_http(addr, &req).await;
+        assert!(r.starts_with("HTTP/1.1 400"), "{q} → {r}");
+    }
+    let root = std::env::temp_dir().join(format!("oj-part-pp501-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let local: Arc<dyn BlobBackend> = Arc::new(LocalBlob::new(&root, "/v1/api").unwrap());
+    let addr2 = spawn_blob("/v1/api", t.0.clone(), local).await;
+    let r = raw_http(
+        addr2,
+        "PUT /v1/api/blob/k.bin/part?uploadId=u1&partNumber=1 HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(r.starts_with("HTTP/1.1 501"), "{r}");
+    let _ = std::fs::remove_dir_all(&root);
 }

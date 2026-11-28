@@ -322,7 +322,8 @@ pub(crate) async fn static_page(
     }
     let opts = &st.static_opts;
     let (has_static, has_dynamic) = (opts.html_meta.is_some(), opts.html_meta_handler.is_some());
-    if !has_static && !has_dynamic {
+    let has_csp = opts.csp.is_some();
+    if !has_static && !has_dynamic && !has_csp {
         // 注入面全关：**只**加缓存头（`html_cache_control` 是独立键——只想给壳挂
         // `no-cache` 而不做注入，是最常见的用法之一）；该键也没配才逐字节同旧行为。
         let mut r = file_response(file, body);
@@ -349,6 +350,11 @@ pub(crate) async fn static_page(
         }
     }
     let out = inject_head(text, &map);
+    // REQ-G（v0.1.148）：CSP meta 改写（connect-src 追加 / upgrade-insecure-requests）。
+    let out = match &opts.csp {
+        Some(c) => crate::meta_inject::rewrite_csp_meta(out, c),
+        None => out,
+    };
     let mut r = file_response(file, out.into_bytes());
     // 缓存头：动态 handler 的 cache_control > server.html_cache_control；都没有 = 不加。
     if let Some(cc) = dynamic_cc.as_deref().or(opts.html_cache_control.as_deref()) {

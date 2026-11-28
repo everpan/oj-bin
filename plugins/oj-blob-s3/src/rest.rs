@@ -17,16 +17,19 @@ use sha2::{Digest, Sha256};
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// 测试注入的固定日期（金样本签名向量用；生产恒 None）。
+// 金样本测试注入的固定签名日期（生产无此分支）。**thread_local**：进程级静态会
+// 污染并发跑的 env-gated 真机腿——签名日期被冻结 → MinIO "Request has expired"。
 #[cfg(test)]
-pub(crate) static FIXED_TEST_DATE: std::sync::OnceLock<(String, String)> =
-    std::sync::OnceLock::new();
+thread_local! {
+    pub(crate) static FIXED_TEST_DATE: std::cell::RefCell<Option<(String, String)>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 /// UTC 时间的 SigV4 形（civil-from-days，Hinnant 算法；仓库不引 chrono）。
 fn amz_dates() -> (String, String) {
     #[cfg(test)]
-    if let Some(d) = FIXED_TEST_DATE.get() {
-        return d.clone();
+    if let Some(d) = FIXED_TEST_DATE.with(|c| c.borrow().clone()) {
+        return d;
     }
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -440,7 +443,8 @@ mod golden {
     /// GET /oj-test/a b/c.txt?list-type=2，20261128T000000Z，expires 60。
     #[test]
     fn presign_matches_independent_vector() {
-        let _ = FIXED_TEST_DATE.set(("20261128".into(), "20261128T000000Z".into()));
+        FIXED_TEST_DATE
+            .with(|c| *c.borrow_mut() = Some(("20261128".into(), "20261128T000000Z".into())));
         let url = presign(
             &cfg(),
             "GET",

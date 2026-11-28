@@ -80,6 +80,14 @@ blob:
 ③ multipart 表单 > `server.max_upload_bytes` 由服务端流式落 blob（`http.files[i].key`）。
 三者上限分档：handler 面 10MB / 直传路由 1GiB（可调）/ 分片咨询值 5GiB。
 
+**key 口径（REQ-H，v0.1.148 起统一）**：所有 blob API（put/get/del/list/metadata/url/
+copy/move/deleteBatch/multipart）一律接受并返回**原始逻辑 key**——中文、`%`、空格直接
+写，**不要**自行 `encodeURIComponent`；物理 key 由后端按标准单次百分号编码生成。
+`list` 返回的 `objects[].key`/`prefixes[]` 同样是原始 key（「list 出来的 key 可直接喂回
+任何 API」）。ASCII key 行为与旧版完全一致；v0.1.147 及之前 s3 后端的 put/list 面与
+签名面编码口径分裂（同一逻辑 key 指向不同物理对象），升级后自然对齐，无需迁移动作
+（当时写入的非 ASCII 对象物理 key 是双重编码形态，不会被新口径解析到——重传即可）。
+
 ## 3. s3 / MinIO 部署要点
 
 ```yaml
@@ -230,6 +238,16 @@ await blob.uploadLimits();  // {maxBytes, maxPartBytes, multipartSupported} 上�
 - orphan multipart（传一半弃掉不 abort）依赖桶 lifecycle 规则
   `AbortIncompleteMultipartUpload` 清理。
 - local 后端请求 multipart → `[blob.not_supported]`（结构化，无静默缓冲）。
+- **同源分片代理（REQ-G 3.2，v0.1.148）**：浏览器直连存储被 CSP `connect-src` / CORS /
+  私网 http 端点强制升级（`upgrade-insecure-requests`）拦住时，改打同源
+  `PUT {base}/blob/{key}/part?uploadId=&partNumber=`——宿主用已登记后端预签 part URL
+  并服务器侧转发字节（体积上限同直传路由 `server.blob_upload_max_bytes`），响应
+  `{"code":0,"data":{"etag":"..."}}`，把 etag 收进 complete 列表即可。浏览器全程只打
+  同源请求。代价：字节过宿主（吞吐受宿主网卡约束），能直传就直传、被拦再走代理。
+  配套：`server.content_security_policy`（api-manual 第 10 章 server 表）可放行直连
+  源，两条路二选一。
+- **与直传 PUT 的区分**：`.../part` 结尾的 key 直传不受影响——代理分支要求
+  `uploadId`+`partNumber` **两个查询参数同时在场**，缺一即按普通直传处理。
 
 ## 8. 带参预签名（REQ-E）
 
@@ -281,6 +299,8 @@ JS 侧 `catch (e) { e.code }` 分支；message 带 `[blob.<code>]` 前缀供日�
 | deleteBatch 里不存在的 key ok:true | 删除幂等（与 del 一致）；判存在用 metadata |
 | db.asTenant 后 blob 落错租户 | asTenant 只改查询身份，不改 ReqState.tenant_id——blob 恒按请求租户作用域 |
 | 明文 http 端点建请求就失败 | endpoint 带 `http://` scheme（插件据此放开 allow_http） |
+| 中文/`%` key 经 list 拿到却删不掉/读不到 | v0.1.147 及之前 put/list 与签名面编码口径分裂；v0.1.148 起全部 API 用原始逻辑 key，勿自行 encodeURIComponent（旧双重编码物理对象重传即可） |
+| 浏览器分片直传被 CSP/CORS 拦截 | 配 `server.content_security_policy.connect_src_append` 放行存储源，或改打同源代理 `PUT {base}/blob/{key}/part?uploadId=&partNumber=`（§7） |
 
 ## 11. 真机冒烟配方（bin/oj serve + MinIO 全链路）
 

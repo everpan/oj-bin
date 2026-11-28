@@ -249,6 +249,13 @@ pub struct ServerCfg {
     /// 动态 handler 返回的 `cache_control` 优先于本项。
     #[serde(default)]
     pub html_cache_control: Option<String>,
+    /// 站点级 CSP 调整（v0.1.148，REQ-G）：改写送出 HTML 里的
+    /// `<meta http-equiv="Content-Security-Policy">`——`connect_src_append` 向
+    /// connect-src 追加源（预签名直传的 S3 端点源），`upgrade_insecure_requests`
+    /// 显式 false 时移除该指令（http-only 端点被强制升级 https 会握手失败）。
+    /// 整段缺席 = 逐字节同旧行为。只改写/注入 CSP meta，不动其他 meta。
+    #[serde(default)]
+    pub content_security_policy: Option<CspCfg>,
     /// 静态层压缩与默认缓存策略（v0.1.116 OJ-9/10，`server.static:` 子段；`static`
     /// 是 Rust 关键字，serde rename 进出）。缺席 = 全默认（压缩与策略均开）。
     #[serde(default, rename = "static")]
@@ -332,6 +339,18 @@ pub struct ServerCfg {
     pub rpc: RpcCfg,
 }
 
+/// 站点级 CSP 调整（v0.1.148，REQ-G，见 ServerCfg.content_security_policy）。
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct CspCfg {
+    /// 追加到 CSP `connect-src` 的源（如 `http://192.168.65.2:9000`——预签名直传
+    /// 的 S3 端点）。空 = 不动 connect-src。
+    pub connect_src_append: Vec<String>,
+    /// None = 不动该指令；Some(false) = 从 CSP 移除 `upgrade-insecure-requests`
+    /// （http-only 端点被升级 https 必握手失败）；Some(true) = 确保存在。
+    pub upgrade_insecure_requests: Option<bool>,
+}
+
 impl Default for ServerCfg {
     fn default() -> Self {
         Self {
@@ -342,6 +361,7 @@ impl Default for ServerCfg {
             html_meta: None,
             html_meta_handler: None,
             html_cache_control: None,
+            content_security_policy: None,
             static_conf: StaticConf::default(),
             timeout: "30s".into(),
             pool_size: 4,

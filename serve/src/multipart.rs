@@ -429,3 +429,92 @@ pub(crate) async fn parse_multipart(
     }
     (serde_json::to_vec(&fields).unwrap_or_default(), files)
 }
+
+/// REQ-G 3.2（v0.1.148）同源分片上传代理：`PUT {base}/blob/{key}/part?uploadId=&partNumber=`
+/// ——浏览器只打同源请求（绕开 CSP connect-src / CORS / http 端点被 upgrade-insecure-requests
+/// 强制升级三类拦截），宿主用已登记后端预签 part URL 并服务器侧转发字节，回 `{etag}`
+/// 供 multipartComplete 收集。体积上限与直传同档（blob_upload_max）；无 multipart 预签
+/// 的后端（local）→ 501。
+pub(crate) async fn blob_upload_part_proxy(
+    st: &AppState,
+    blob: std::sync::Arc<dyn only_js::bridge::BlobBackend>,
+    key: &str,
+    upload_id: &str,
+    part_number: &str,
+    body: axum::body::Body,
+) -> Response {
+    let pn: u32 = match part_number.parse() {
+        Ok(n) if (1..=10_000).contains(&n) => n,
+        _ => return fail_response(400, "partNumber must be an integer in 1..=10000"),
+    };
+    if upload_id.is_empty() || upload_id.len() > 512 {
+        return fail_response(400, "uploadId is required (<=512 chars)");
+    }
+    let op = serde_json::json!({
+        "kind": "multipart_part", "upload_id": upload_id, "part_number": pn,
+    })
+    .to_string();
+    let url = match blob.upload_url(key, &op).await {
+        Ok(v) => match v["url"].as_str().filter(|u| !u.is_empty()) {
+            Some(u) => u.to_string(),
+            None => return fail_response(502, "blob backend returned no part url"),
+        },
+        Err(e) => {
+            let msg = e.to_string();
+            // local 后端的老文案无 not_supported 前缀，一并归入 501。
+            if msg.contains("not_supported") || msg.contains("no upload presign") {
+                return fail_response(501, "multipart not supported by this blob backend");
+            }
+            tracing::warn!(key, err = msg.as_str(), "blob part presign failed");
+            return fail_response(500, "blob part presign failed");
+        }
+    };
+    let bytes = match axum::body::to_bytes(body, st.pipeline.blob_upload_max as usize).await {
+        Ok(b) => b,
+        Err(_) => return fail_response(413, "upload too large"),
+    };
+    match part_proxy_client().put(&url).body(bytes).send().await {
+        Ok(resp) if resp.status().is_success() => {
+            let etag = resp
+                .headers()
+                .get("etag")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let mut r = Response::new(axum::body::Body::from(only_js::bridge::ok(
+                &serde_json::json!({ "etag": etag }),
+            )));
+            *r.status_mut() = StatusCode::OK;
+            r.headers_mut().insert(
+                axum::http::header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("application/json"),
+            );
+            apply_custom_headers(&mut r, &st.static_opts.response_headers);
+            r
+        }
+        Ok(resp) => {
+            tracing::warn!(
+                key,
+                status = resp.status().as_u16(),
+                "blob part forward rejected"
+            );
+            fail_response(502, "blob part forward failed")
+        }
+        Err(e) => {
+            tracing::warn!(key, err = %e, "blob part forward error");
+            fail_response(502, "blob part forward failed")
+        }
+    }
+}
+
+/// 转发客户端（进程级复用）。禁重定向：预签 URL 是已鉴权终态，跟随 30x 只会
+/// 把字节送去别处（与 rest.rs shared_client 同口径）。
+fn part_proxy_client() -> &'static reqwest::Client {
+    static C: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    C.get_or_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("blob part proxy client")
+    })
+}

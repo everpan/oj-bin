@@ -2655,6 +2655,8 @@ impl App {
                 html_meta: cfg.server.html_meta.clone(),
                 html_meta_handler: cfg.server.html_meta_handler.clone(),
                 html_cache_control: cfg.server.html_cache_control.clone(),
+                // REQ-G（v0.1.148）：站点级 CSP meta 改写。
+                csp: cfg.server.content_security_policy.clone(),
                 // oj-8：全局自定义响应头（per-site 覆盖在 WebMount.headers）。
                 response_headers: cfg
                     .server
