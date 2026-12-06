@@ -195,6 +195,26 @@ impl WorkSlab {
         }
     }
 
+    /// 仅当条目在且尚无结果时写入（消息边界「无回包」兜底用，评审修复）：
+    /// 不覆写回包/error 已写入的真实结果；已取消条目收殓（同 complete 残骸路径）。
+    /// 返回是否真实写入。
+    pub fn complete_if_pending(&self, seq: u64, result: Result<Reply, ErrorEnvelope>) -> bool {
+        let mut inner = self.lock();
+        match inner.slots.get_mut(&seq) {
+            Some(slot) if slot.result.is_none() => {
+                if slot.cancelled {
+                    let bytes = std::mem::take(&mut slot.bytes);
+                    inner.in_flight -= bytes;
+                    inner.slots.remove(&seq);
+                } else {
+                    slot.result = Some(result);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn take(&self, seq: u64) -> Option<Result<Reply, ErrorEnvelope>> {
         let mut inner = self.lock();
         let slot = inner.slots.get_mut(&seq)?;
@@ -1217,6 +1237,17 @@ async fn worker_main(
             // handler 异常（driver 已 catch）：信封 kind=handler，worker 存活。
             if let Some(m) = handler_err {
                 core.slab.complete(seq, Err(env(ErrorKind::Handler, m)));
+            } else {
+                // 消息边界兜底（评审修复）：handler 正常返回但无回包 → 工单以
+                // kind=handler 拒绝，不悬挂 PostTicket；complete_if_pending 不覆写
+                // 回包已写入的真实结果。
+                core.slab.complete_if_pending(
+                    seq,
+                    Err(env(
+                        ErrorKind::Handler,
+                        "worker handler returned without postMessage",
+                    )),
+                );
             }
         }
         core.busy.store(false, Ordering::SeqCst);

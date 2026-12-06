@@ -200,7 +200,7 @@ fn take_on_pending_keeps_slot_until_complete() {
 // ===== Task 2：WorkerManager + worker 线程 =====
 
 use crate::bridge::{InMemoryAccessor, InMemoryKV};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 
@@ -254,11 +254,22 @@ fn poll_until(cond: impl Fn() -> bool, what: &'static str) {
 
 const ECHO_ENTRY: &str = "onmessage = (e) => { postMessage({echo: e.message.x}); };";
 
+/// spawn 统一走此 helper：持 `TRANSPILE_TEST_LOCK`（transpile.rs 的测试约定）。
+/// worker 线程在装载期调 `cached_transpile` 会推**进程全局**转译计数器，不加锁
+/// 会污染 `cache_hits_on_second_call_same_mtime` 的 delta 断言（锁中毒连锁炸同组）。
+/// 只圈 spawn（装载同步完成后即释放）；dispatch/等待期不再转译，无需覆盖。
+fn spawn_worker(mgr: &WorkerManager, entry: &Path) -> u64 {
+    let _g = crate::bridge::transpile::TRANSPILE_TEST_LOCK
+        .lock()
+        .unwrap();
+    mgr.spawn(entry, None).expect("worker spawn")
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn spawn_reply_roundtrip() {
     let mgr = WorkerManager::new(make_bridge(), work_limits(2000, 60_000, 1 << 20, 2));
     let entry = write_entry(ECHO_ENTRY);
-    let id = mgr.spawn(&entry, None).expect("worker spawn");
+    let id = spawn_worker(&mgr, &entry);
     let ticket = mgr
         .post(id, json_payload(serde_json::json!({ "x": 1 })), None)
         .expect("post");
@@ -275,7 +286,7 @@ async fn post_twice_before_settle_is_busy() {
     let entry = write_entry(
         "onmessage = async (e) => { const t0 = Date.now(); while (Date.now() - t0 < 150) { await 0; } postMessage({echo: e.message.x}); };",
     );
-    let id = mgr.spawn(&entry, None).expect("worker spawn");
+    let id = spawn_worker(&mgr, &entry);
     let t1 = mgr
         .post(id, json_payload(serde_json::json!({ "x": 1 })), None)
         .expect("first post");
@@ -298,7 +309,7 @@ async fn budget_kill_yields_kind_budget_and_frees_slot() {
     // 紧同步死循环：execute_script 不归还执行器，只有看门狗跨线程 terminate 能杀
     //（运行时无 setTimeout，计划里的 sleep 循环变体改用紧循环——两者都死在 budget）。
     let entry = write_entry("onmessage = () => { while (true) {} };");
-    let id = mgr.spawn(&entry, None).expect("worker spawn");
+    let id = spawn_worker(&mgr, &entry);
     let ticket = mgr
         .post(id, json_payload(serde_json::json!({ "x": 1 })), None)
         .expect("post");
@@ -310,7 +321,16 @@ async fn budget_kill_yields_kind_budget_and_frees_slot() {
     );
     poll_until(|| mgr.live() == 0, "worker slot freed after budget kill");
     let entry2 = write_entry(ECHO_ENTRY);
-    assert!(mgr.spawn(&entry2, None).is_ok(), "名额已释放，spawn 应成功");
+    // 同持 TRANSPILE_TEST_LOCK（约定见 spawn_worker）——断言只看 spawn 成败。
+    assert!(
+        {
+            let _g = crate::bridge::transpile::TRANSPILE_TEST_LOCK
+                .lock()
+                .unwrap();
+            mgr.spawn(&entry2, None).is_ok()
+        },
+        "名额已释放，spawn 应成功"
+    );
     mgr.shutdown_join();
 }
 
@@ -318,9 +338,14 @@ async fn budget_kill_yields_kind_budget_and_frees_slot() {
 async fn entry_import_error_is_dead_at_spawn() {
     let mgr = WorkerManager::new(make_bridge(), work_limits(2000, 60_000, 1 << 20, 2));
     let entry = write_entry("import \"./definitely_missing_oj_worker_dep.ts\";\n");
-    let err = mgr
-        .spawn(&entry, None)
-        .expect_err("装载错应同步 EntryCrashed");
+    // 装载失败路径同样持锁（cached_transpile 在装载期运行，约定见 spawn_worker）。
+    let err = {
+        let _g = crate::bridge::transpile::TRANSPILE_TEST_LOCK
+            .lock()
+            .unwrap();
+        mgr.spawn(&entry, None)
+            .expect_err("装载错应同步 EntryCrashed")
+    };
     assert!(matches!(err, SpawnError::EntryCrashed(_)), "{err}");
     assert_eq!(mgr.live(), 0, "装载失败的 worker 不得占名额");
     mgr.shutdown_join();
@@ -332,7 +357,7 @@ async fn terminate_rejects_inflight_with_kind_terminated() {
     let entry = write_entry(
         "onmessage = async (e) => { const t0 = Date.now(); while (Date.now() - t0 < 150) { await 0; } postMessage({echo: e.message.x}); };",
     );
-    let id = mgr.spawn(&entry, None).expect("worker spawn");
+    let id = spawn_worker(&mgr, &entry);
     let ticket = mgr
         .post(id, json_payload(serde_json::json!({ "x": 1 })), None)
         .expect("post");
@@ -354,7 +379,7 @@ async fn terminate_rejects_inflight_with_kind_terminated() {
 async fn overweight_rejected_at_post() {
     let mgr = WorkerManager::new(make_bridge(), work_limits(2000, 60_000, 64, 2));
     let entry = write_entry(ECHO_ENTRY);
-    let id = mgr.spawn(&entry, None).expect("worker spawn");
+    let id = spawn_worker(&mgr, &entry);
     let big = WorkPayload {
         json: serde_json::Value::Null,
         bytes: Some(vec![0u8; 100]),
@@ -382,7 +407,7 @@ async fn overweight_rejected_at_post() {
 async fn sweep_idle_terminates_idle_worker() {
     let mgr = WorkerManager::new(make_bridge(), work_limits(2000, 100, 1 << 20, 2));
     let entry = write_entry(ECHO_ENTRY);
-    let id = mgr.spawn(&entry, None).expect("worker spawn");
+    let id = spawn_worker(&mgr, &entry);
     poll_until(|| mgr.live() == 0, "idle worker retired (live==0)");
     // 自尽留下的死亡信封：post 应 Dead(terminated)。
     match mgr.post(id, json_payload(serde_json::json!({ "x": 1 })), None) {
@@ -396,11 +421,11 @@ async fn sweep_idle_terminates_idle_worker() {
 async fn sweep_generation_keeps_current_kills_old() {
     let mgr = WorkerManager::new(make_bridge(), work_limits(2000, 60_000, 1 << 20, 4));
     let e1 = write_entry(ECHO_ENTRY);
-    let old = mgr.spawn(&e1, None).expect("gen1 worker");
+    let old = spawn_worker(&mgr, &e1);
     mgr.bump_generation();
     assert_eq!(mgr.generation(), 2);
     let e2 = write_entry(ECHO_ENTRY);
-    let cur = mgr.spawn(&e2, None).expect("gen2 worker");
+    let cur = spawn_worker(&mgr, &e2);
     mgr.sweep_generation(2);
     // 旧 id：已被换代清扫 → post 拒 Dead(terminated)。
     match mgr.post(old, json_payload(serde_json::json!({ "x": 1 })), None) {
@@ -413,5 +438,75 @@ async fn sweep_generation_keeps_current_kills_old() {
         .expect("post to current-generation worker");
     let reply = ticket.result().await.expect("reply");
     assert_eq!(reply.json, serde_json::json!({ "echo": 9 }));
+    mgr.shutdown_join();
+}
+
+/// 评审修复钉子：handler 正常返回但不 postMessage → 消息边界以 kind=handler 拒绝，
+/// 不悬挂 PostTicket；名额不丢、busy 已释放、worker 可继续收下一条。
+#[tokio::test(flavor = "current_thread")]
+async fn no_reply_at_boundary_yields_handler_error() {
+    let mgr = WorkerManager::new(make_bridge(), work_limits(2000, 60_000, 1 << 20, 2));
+    // 设 onmessage 但不回包（消费 e 证明 dispatch 真实发生）。
+    let entry = write_entry("onmessage = (e) => { e.message.x; };");
+    let id = spawn_worker(&mgr, &entry);
+    let ticket = mgr
+        .post(id, json_payload(serde_json::json!({ "x": 1 })), None)
+        .expect("post");
+    let err = ticket
+        .result()
+        .await
+        .expect_err("无回包应落 handler 错误信封");
+    assert_eq!(err.kind, ErrorKind::Handler, "{err:?}");
+    assert_eq!(err.message, "worker handler returned without postMessage");
+    assert_eq!(mgr.live(), 1, "名额不丢");
+    // busy 已释放：下一条可收（不再 Busy），同样在边界落 handler 错误而非悬挂。
+    let t2 = mgr
+        .post(id, json_payload(serde_json::json!({ "x": 2 })), None)
+        .expect("second post 应成功（busy 已释放）");
+    let err2 = t2.result().await.expect_err("第二条同样无回包");
+    assert_eq!(err2.kind, ErrorKind::Handler, "{err2:?}");
+    mgr.shutdown_join();
+}
+
+/// 评审修复钉子：单条消息多回包超 recv cap → 超出部分丢弃（无 panic、非悬挂），
+/// cap 内回包按序可 take。
+#[tokio::test(flavor = "current_thread")]
+async fn recv_cap_overflow_drops_excess() {
+    // max_slab_bytes=16：{i:N} 各 7 字节——首条进工单，#1/#2 进 recv（14B），
+    // #3 记 21B 超 cap 丢弃。
+    let mgr = WorkerManager::new(
+        make_bridge(),
+        WorkLimits {
+            max_workers: 2,
+            budget: Duration::from_millis(2000),
+            max_message_bytes: 1 << 20,
+            max_slab_bytes: 16,
+            idle_ttl: Duration::from_secs(60),
+            default_heap: None,
+        },
+    );
+    let entry = write_entry(
+        "onmessage = () => { postMessage({i:0}); postMessage({i:1}); postMessage({i:2}); postMessage({i:3}); };",
+    );
+    let id = spawn_worker(&mgr, &entry);
+    let ticket = mgr
+        .post(id, json_payload(serde_json::json!({ "x": 0 })), None)
+        .expect("post");
+    let reply = ticket.result().await.expect("首条回包进工单");
+    assert_eq!(reply.json, serde_json::json!({ "i": 0 }));
+    let t1 = mgr.recv(id).expect("recv ticket #1");
+    assert_eq!(
+        t1.next().await.expect("recv #1").json,
+        serde_json::json!({ "i": 1 })
+    );
+    let t2 = mgr.recv(id).expect("recv ticket #2");
+    assert_eq!(
+        t2.next().await.expect("recv #2").json,
+        serde_json::json!({ "i": 2 })
+    );
+    // 超 cap 的 #3：200ms 有界等待内不再出现（丢弃，不 panic 不悬挂）。
+    let t3 = mgr.recv(id).expect("recv ticket #3");
+    let drained = tokio::time::timeout(Duration::from_millis(200), t3.next()).await;
+    assert!(drained.is_err(), "超 cap 回包应被丢弃，实际 {drained:?}");
     mgr.shutdown_join();
 }
