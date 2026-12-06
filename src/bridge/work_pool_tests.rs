@@ -570,10 +570,202 @@ async fn reply_wins_over_handler_error() {
         .expect("post");
     let reply = within_5s(ticket.result()).await.expect("真实回包应保留");
     assert_eq!(reply.json, serde_json::json!({ "echo": 3 }));
-    let t2 = mgr
-        .post(id, json_payload(serde_json::json!({ "x": 4 })), None)
-        .expect("second post");
+    // op 通道（Task 3 换装）下回包经 op_work_reply 在 busy 释放前即对调用方可见
+    // （旧 stringify 通道在宿主收割后才 complete，busy 已释放）——第二笔 post 按
+    // dropped_ticket 同款有界 Busy 重试；行为钉的是「worker 可续收」，不钉时点。
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let t2 = loop {
+        match mgr.post(id, json_payload(serde_json::json!({ "x": 4 })), None) {
+            Ok(t) => break t,
+            Err(PostError::Busy) => {}
+            Err(e) => panic!("worker 应可续收，post2 被拒: {e:?}"),
+        }
+        assert!(Instant::now() < deadline, "post2 never accepted within 5s");
+        std::thread::sleep(Duration::from_millis(1));
+    };
     let reply2 = within_5s(t2.result()).await.expect("post2 reply");
     assert_eq!(reply2.json, serde_json::json!({ "echo": 4 }));
+    mgr.shutdown_join();
+}
+
+// ===== Task 3：JS Worker 面（op 通道 + bootstrap Worker 类 + spec 解析）=====
+
+use crate::bridge::module_loader::LoaderShared;
+use crate::bridge::{Extras, ModuleCtx, SchemaRegistry};
+
+/// 临时模块目录：manifest.yaml + api.js（免转译）+ worker entry "w.js"。
+/// manifest 只是规范占位（spec 解析锚定装配 modules 表，不读 manifest）。
+fn work_module_fx(api_js: &str, worker_js: Option<&str>) -> PathBuf {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "oj-work-js-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, AtomicOrdering::SeqCst)
+    ));
+    std::fs::create_dir_all(&dir).expect("mkdir work module dir");
+    std::fs::write(
+        dir.join("manifest.yaml"),
+        "name: wm\ndesc: d\nversion: 0.1.0\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("api.js"), api_js).unwrap();
+    if let Some(w) = worker_js {
+        std::fs::write(dir.join("w.js"), w).unwrap();
+    }
+    dir
+}
+
+/// 带 Extras.work + modules 表（键 = 模块目录）的 Bridge：op_work_new 的
+/// base_dir 反查与 resolve_worker_entry 的 project_root 钳制都靠它。
+fn work_bridge(dir: &Path, mgr: Option<Arc<WorkerManager>>) -> Bridge {
+    Bridge::with_dbs_and_loader(
+        HashMap::new(),
+        Arc::new(InMemoryKV::new()),
+        SchemaRegistry::new(),
+        false,
+        Some(Arc::new(LoaderShared {
+            project_root: dir.to_path_buf(),
+            ts: false,
+        })),
+        Extras {
+            work: mgr,
+            modules: Arc::new(HashMap::from([(
+                dir.to_string_lossy().into_owned(),
+                ModuleCtx {
+                    name: "wm".to_string(),
+                    version: "0.1.0".into(),
+                    deps: Arc::new(std::collections::HashSet::new()),
+                    db: None,
+                },
+            )])),
+            ..Default::default()
+        },
+    )
+}
+
+/// run_module 包装：持 TRANSPILE_TEST_LOCK（api/entry 装载碰进程全局转译缓存，
+/// 约定见 spawn_worker；模块装载横跨整次 run_module——worker 线程在装载期调
+/// cached_transpile，无法只圈同步段），信封 code=0 断言后回 data。
+/// current_thread 测试 runtime：跨 await 持 std 锁无重入风险（同 ffi.rs 先例）。
+#[allow(clippy::await_holding_lock)]
+async fn work_run(b: &Bridge, api: &Path, handler: &str) -> serde_json::Value {
+    let _g = crate::bridge::transpile::TRANSPILE_TEST_LOCK
+        .lock()
+        .unwrap();
+    let cap = within_5s(b.run_module(api, handler, Default::default(), Duration::from_secs(30)))
+        .await
+        .unwrap_or_else(|e| panic!("run_module {handler} failed: {e}"));
+    let v: serde_json::Value =
+        serde_json::from_slice(&cap.body).unwrap_or_else(|e| panic!("envelope: {e}"));
+    assert_eq!(v["code"], 0, "{handler}: {}", v["msg"]);
+    v["data"].clone()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn js_worker_roundtrip() {
+    let dir = work_module_fx(
+        r#"export default { get: async () => {
+            const w = new Worker("./w");
+            const r = await w.post({ x: 2 });
+            json.ok({ echo: r.echo });
+        } };"#,
+        Some("onmessage = (e) => { postMessage({ echo: e.message.x }); };\n"),
+    );
+    let mgr = WorkerManager::new(make_bridge(), work_limits(2000, 60_000, 1 << 20, 2));
+    let b = work_bridge(&dir, Some(mgr.clone()));
+    let data = work_run(&b, &dir.join("api.js"), "get").await;
+    assert_eq!(
+        data,
+        serde_json::json!({ "echo": 2 }),
+        "post 回包应直达消息体"
+    );
+    mgr.shutdown_join();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn js_worker_rejects_with_kind() {
+    // 死循环 entry → 看门狗按预算杀 → post 以 kind=budget 信封 reject（胶水上抛）。
+    let dir = work_module_fx(
+        r#"export default { get: async () => {
+            const w = new Worker("./w");
+            try { await w.post({ x: 1 }); json.ok("no-reject"); }
+            catch (e) { json.ok({ kind: e.kind }); }
+        } };"#,
+        Some("onmessage = () => { while (true) {} };\n"),
+    );
+    let mgr = WorkerManager::new(make_bridge(), work_limits(200, 60_000, 1 << 20, 2));
+    let b = work_bridge(&dir, Some(mgr.clone()));
+    let data = work_run(&b, &dir.join("api.js"), "get").await;
+    assert_eq!(
+        data["kind"], "budget",
+        "reject 值应为信封且 kind 冻结: {data}"
+    );
+    mgr.shutdown_join();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn worker_unconfigured_throws() {
+    let b = Bridge::new(
+        Arc::new(InMemoryAccessor::new()),
+        Arc::new(InMemoryKV::new()),
+    );
+    let err = within_5s(b.run(r#"new Worker("./w");"#))
+        .await
+        .expect_err("worker plane 未配置应同步抛");
+    assert!(
+        err.to_string().contains("worker plane not configured"),
+        "{err}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn bytes_roundtrip() {
+    // bytes 经第二参数 opts.bytes 传 Uint8Array；worker 以 postMessage(m, e.bytes)
+    // 原样回传 → 主侧 reply.bytes 应为 Uint8Array 且逐字节相等。
+    let dir = work_module_fx(
+        r#"export default { get: async () => {
+            const w = new Worker("./w");
+            const r = await w.post({ n: 1 }, { bytes: new Uint8Array([1, 2, 3, 255, 0, 127]) });
+            const b = r.bytes;
+            const ok = b instanceof Uint8Array && b.length === 6 &&
+              b[0] === 1 && b[1] === 2 && b[2] === 3 && b[3] === 255 && b[4] === 0 && b[5] === 127;
+            json.ok({ ok, echo: r.message.n });
+        } };"#,
+        Some("onmessage = (e) => { postMessage(e.message, e.bytes); };\n"),
+    );
+    let mgr = WorkerManager::new(make_bridge(), work_limits(2000, 60_000, 1 << 20, 2));
+    let b = work_bridge(&dir, Some(mgr.clone()));
+    let data = work_run(&b, &dir.join("api.js"), "get").await;
+    assert_eq!(
+        data,
+        serde_json::json!({ "ok": true, "echo": 1 }),
+        "bytes 应逐字节无损往返且 message 不丢: {data}"
+    );
+    mgr.shutdown_join();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn worker_heap_limit_floor_rejects() {
+    // 1MiB < 32MiB 下限 → op_work_new 同步抛（文案冻结，进 api-manual）。
+    // 需已配置的 worker plane：manager 门禁在参数校验之前（主契约优先）。
+    let dir = work_module_fx("export default { get: async () => json.ok(1) };", None);
+    let mgr = WorkerManager::new(make_bridge(), work_limits(2000, 60_000, 1 << 20, 2));
+    let b = work_bridge(&dir, Some(mgr.clone()));
+    let cap = within_5s(b.run(
+        r#"try { new Worker("./w", { heapLimitBytes: 1048576 }); json.ok("no-throw"); }
+           catch (e) { json.ok({ msg: String(e && e.message || e) }); }"#,
+    ))
+    .await
+    .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&cap.body).unwrap();
+    assert_eq!(v["code"], 0, "{}", v["msg"]);
+    assert!(
+        v["data"]["msg"]
+            .as_str()
+            .unwrap()
+            .contains("below minimum (32MiB)"),
+        "{}",
+        v["data"]["msg"]
+    );
     mgr.shutdown_join();
 }

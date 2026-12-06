@@ -136,23 +136,24 @@ fn referrer_dir(referrer: &str) -> Result<PathBuf, String> {
     Ok(path.parent().map(|p| p.to_path_buf()).unwrap_or_default())
 }
 
-/// 相对导入解析：as-is → +.ts → +.js → /index.ts → /index.js（存在即命中）。
-pub fn resolve_relative(base_dir: &Path, spec: &str, ts: bool) -> Result<PathBuf, String> {
-    let mut tried = Vec::new();
+/// 候选探测公共底座（勿各写一套）：spec 相对 base_dir 词法归一后按 tails 逐个
+/// 拼接取第一个存在的文件。tail 形态：`""` = 原样；`".ts"` = 追加后缀；
+/// `"/index.ts"` = 目录 index 探测。resolve_relative（ESM）/ resolve_cjs_relative
+/// （require）/ resolve_worker_entry（Worker spec）共用同一实现。
+fn probe_existing(spec: &str, base_dir: &Path, tails: &[&str]) -> Result<PathBuf, String> {
     let stem = normalize_lexically(&base_dir.join(spec));
-    let mut candidates: Vec<PathBuf> = vec![stem.clone()];
-    if ts {
-        candidates.push(stem.with_extension("ts"));
-    }
-    candidates.push(stem.with_extension("js"));
-    if ts {
-        candidates.push(stem.join("index.ts"));
-    }
-    candidates.push(stem.join("index.js"));
-    for c in &candidates {
+    let mut tried = Vec::new();
+    for t in tails {
+        let c = if t.is_empty() {
+            stem.clone()
+        } else if let Some(idx) = t.strip_prefix('/') {
+            stem.join(idx)
+        } else {
+            stem.with_extension(&t[1..])
+        };
         tried.push(c.display().to_string());
         if c.is_file() {
-            return Ok(c.clone());
+            return Ok(c);
         }
     }
     Err(format!(
@@ -160,6 +161,16 @@ pub fn resolve_relative(base_dir: &Path, spec: &str, ts: bool) -> Result<PathBuf
         base_dir.display(),
         tried.join(", ")
     ))
+}
+
+/// 相对导入解析：as-is → +.ts → +.js → /index.ts → /index.js（存在即命中）。
+pub fn resolve_relative(base_dir: &Path, spec: &str, ts: bool) -> Result<PathBuf, String> {
+    let tails: &[&str] = if ts {
+        &["", ".ts", ".js", "/index.ts", "/index.js"]
+    } else {
+        &["", ".js", "/index.js"]
+    };
+    probe_existing(spec, base_dir, tails)
 }
 
 /// 剥除 Windows verbatim 前缀 `\\?\`（与 `oj-plugin-ffi/src/path_util.rs` 的
@@ -777,25 +788,39 @@ pub fn op_resolve_cjs(
 /// CJS 相对 require 解析：./ ../ → 候选依次 <p>、<p>.js、<p>.json、<p>/index.js、
 /// <p>/index.json（存在即命中）。
 fn resolve_cjs_relative(base_dir: &Path, spec: &str) -> Result<PathBuf, String> {
-    let stem = normalize_lexically(&base_dir.join(spec));
-    let candidates = [
-        stem.clone(),
-        stem.with_extension("js"),
-        stem.with_extension("json"),
-        stem.join("index.js"),
-        stem.join("index.json"),
-    ];
-    for c in &candidates {
-        if c.is_file() {
-            return Ok(c.clone());
+    probe_existing(
+        spec,
+        base_dir,
+        &["", ".js", ".json", "/index.js", "/index.json"],
+    )
+}
+
+/// Worker entry spec 解析（v0.1.149 P0）：
+/// - 无扩展名 → base_dir 下 `.ts` 优先 `.js`（与 ESM/require 同款探测底座）；
+/// - 带扩展名 → 逐字存在性（不存在即 Err 含字面名，**不静默探测**其他后缀——
+///   dist 形态引用错文件必须立即报错，不得静默换文件）；
+/// - loader Some 时结果 `ensure_within(project_root)`（worker 不得引用项目外文件）。
+pub fn resolve_worker_entry(
+    shared: Option<&LoaderShared>,
+    base_dir: &Path,
+    spec: &str,
+) -> Result<PathBuf, String> {
+    let p = if Path::new(spec).extension().is_some() {
+        let c = normalize_lexically(&base_dir.join(spec));
+        if !c.is_file() {
+            return Err(format!(
+                "worker entry not found: {spec} (tried {})",
+                c.display()
+            ));
         }
+        c
+    } else {
+        probe_existing(spec, base_dir, &[".ts", ".js"])?
+    };
+    match shared {
+        Some(l) => ensure_within(&p, &l.project_root),
+        None => Ok(p),
     }
-    let tried: Vec<String> = candidates.iter().map(|c| c.display().to_string()).collect();
-    Err(format!(
-        "cannot resolve '{spec}' from '{}': tried [{}]",
-        base_dir.display(),
-        tried.join(", ")
-    ))
 }
 
 /// 是否 node: 内建模块名（剥 "node:" 前缀后取首段，兼容 'node:path' 与 'path/...' 误形）。

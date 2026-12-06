@@ -1,15 +1,20 @@
 //! Worker isolate 数据平面（P0）：载荷/错误信封冻结形状 + slab 字节预算 + 接收缓冲。
 //! 纯 Rust 无 V8；WorkerManager（Task 2）与 JS ops（Task 3）只消费本模块签名。
 
-use deno_core::{JsRuntime, PollEventLoopOptions};
+use deno_core::{JsBuffer, JsRuntime, OpState, PollEventLoopOptions, ToJsBuffer, op2};
+use deno_error::JsErrorBox;
 use serde_json::Value;
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use super::Bridge;
+use super::ReqState;
+use super::StableState;
 use super::module_loader::versioned_specifier;
 use super::transpile;
 
@@ -313,46 +318,11 @@ impl RecvBuffer {
 
 // ===== 控制面（v0.1.149 P0 Task 2）：WorkerManager + worker 线程 =====
 
-/// worker driver JS（**纯 ASCII**——与 bootstrap.js 同款门禁，非 ASCII 会触发
-/// "Extension code must be 7-bit ASCII"）。职责：
-/// - 预声明 `globalThis.onmessage = null`：entry 是 strict-mode ESM，裸标识符赋值
-///   `onmessage = ...` 只有在该全局属性已存在时才合法（否则 ReferenceError）。
-/// - `__ojWorkerReceive(msg)`：宿主直注 JSON 字面量参数后调用的投递口——读
-///   `globalThis.onmessage`（可 await），handler 异常不杀死 isolate，改记
-///   `__ojWorker.error` 由宿主读回（信封 kind=handler，worker 存活）。
-/// - `postMessage(m)`：JS 回包口，入 replies 数组按序交宿主路由（首条 → 工单，
-///   其余 → RecvBuffer）。bytes 通道本任务不实现（Task 3 换 op 通道时实现）。
-const WORKER_DRIVER_JS: &str = r#"
-globalThis.__ojWorker = { replies: [], error: null };
-globalThis.onmessage = null;
-globalThis.postMessage = (m) => { globalThis.__ojWorker.replies.push(m); };
-globalThis.__ojWorkerReceive = async (msg) => {
-  if (typeof globalThis.onmessage !== "function") {
-    globalThis.__ojWorker.error = "worker entry has no onmessage handler";
-    return;
-  }
-  try {
-    await globalThis.onmessage(msg);
-  } catch (e) {
-    globalThis.__ojWorker.error = String((e && e.message) || e);
-  }
-};
-"#;
-
-/// driver 模块 spec（固定字面量；每 isolate 独立 module map，不与业务模块冲突，
-/// 同 boot_runtime 的 `file:///oj/ext_boot.js` 范式）。
-const WORKER_DRIVER_SPEC: &str = "file:///oj/worker_driver.js";
-
-/// 投递/读取脚本名（execute_script 的 name 参数，仅诊断用）。
-const MSG_SCRIPT: &str = "oj_worker_msg.js";
-const CLEAR_SCRIPT: &str = "oj_worker_clear.js";
-const REPLIES_SCRIPT: &str = "oj_worker_replies.js";
-const ERROR_SCRIPT: &str = "oj_worker_error.js";
-
-/// 回包读回脚本：宿主只取一个字符串（数组 JSON），无需任何 v8 scope 之外的值通道。
-const READ_REPLIES: &str = "JSON.stringify(globalThis.__ojWorker.replies)";
-const READ_ERROR: &str = "JSON.stringify(globalThis.__ojWorker.error)";
-const CLEAR_STATE: &str = "globalThis.__ojWorker.replies = []; globalThis.__ojWorker.error = null;";
+/// dispatch 脚本名（execute_script 的 name 参数，仅诊断用）。
+/// v0.1.149 P0 Task 3 起 worker 侧胶水（`__ojWorkerDispatch` / `postMessage` /
+/// `__ojWorker`）全部在 bootstrap.js（worker runtime 同样装载 bridge_ext），
+/// Task 2 的自嵌 WORKER_DRIVER_JS + stringify 回读通道已退役。
+const MSG_SCRIPT: &str = "oj_worker_dispatch.js";
 
 /// ticket 轮询的 yield 预算与退避（照抄 ffi.rs await_ffi：前 64 轮 yield_now，
 /// 之后 500µs 睡眠——快操作零延迟，慢操作不烧核）。
@@ -453,10 +423,11 @@ impl std::error::Error for PostError {}
 
 /// 投递给 worker 循环的入站消息（tokio mpsc；worker 自身 runtime 上 await）。
 enum Inbound {
-    /// 工单：slab 已记账的 seq + JSON 主体 + 本笔看门狗预算。
+    /// 工单：slab 已记账的 seq + JSON 主体 + 可选二进制附件 + 本笔看门狗预算。
     Msg {
         seq: u64,
         json: Value,
+        bytes: Option<Vec<u8>>,
         budget: Duration,
     },
     /// 停机（manager terminate / shutdown / Drop）：唤醒停靠在 recv 的 worker。
@@ -673,6 +644,7 @@ impl WorkerManager {
             .send(Inbound::Msg {
                 seq,
                 json: payload.json,
+                bytes: payload.bytes,
                 budget: budget.unwrap_or(self.limits.budget),
             })
             .is_err()
@@ -1021,40 +993,6 @@ async fn drain_after_kill(rt: &mut JsRuntime) {
     .await;
 }
 
-/// execute_script 取回一个字符串（JSON.stringify 的产物恒为 string 原语）。
-fn script_string(rt: &mut JsRuntime, name: &'static str, code: &str) -> Result<String, String> {
-    // execute_script 的 IntoModuleCodeString 只收 'static str / String——动态拼的脚本走 String。
-    let global = rt
-        .execute_script(name, code.to_string())
-        .map_err(|e| e.to_string())?;
-    deno_core::scope!(scope, rt);
-    let local = deno_core::v8::Local::new(scope, global);
-    let s = deno_core::v8::Local::<deno_core::v8::String>::try_from(local)
-        .map_err(|_| format!("{name}: value is not a string"))?;
-    Ok(s.to_rust_string_lossy(scope))
-}
-
-/// execute_script（忽略结果值——clear 等副作用脚本）。
-fn script_exec(rt: &mut JsRuntime, name: &'static str, code: &str) -> Result<(), String> {
-    rt.execute_script(name, code.to_string())
-        .map(|_| ())
-        .map_err(|e| e.to_string())
-}
-
-/// 读回 worker 状态：回包数组（JSON）+ handler 错误（null → None）。
-fn harvest_worker_state(rt: &mut JsRuntime) -> Result<(Vec<Value>, Option<String>), String> {
-    let arr = script_string(rt, REPLIES_SCRIPT, READ_REPLIES)?;
-    let replies: Vec<Value> =
-        serde_json::from_str(&arr).map_err(|e| format!("replies parse: {e}"))?;
-    let err_json = script_string(rt, ERROR_SCRIPT, READ_ERROR)?;
-    let err = match serde_json::from_str::<Value>(&err_json) {
-        Ok(Value::Null) | Err(_) => None,
-        Ok(Value::String(s)) => Some(s),
-        Ok(other) => Some(other.to_string()),
-    };
-    Ok((replies, err))
-}
-
 /// worker 主体：所有死亡路径收敛为返回死亡信封（线程尾 funnel 统一收殓）。
 #[allow(clippy::too_many_lines)]
 async fn worker_main(
@@ -1096,33 +1034,10 @@ async fn worker_main(
         }
     }
 
-    // 4) driver 装载（常量代码，无需武装）。
-    let drv_spec = match deno_core::ModuleSpecifier::parse(WORKER_DRIVER_SPEC) {
-        Ok(s) => s,
-        Err(e) => {
-            drain_after_kill(&mut rt).await;
-            return env(ErrorKind::Crashed, format!("worker driver spec: {e}"));
-        }
-    };
-    {
-        let loaded: Result<(), deno_core::error::CoreError> = async {
-            let id = rt
-                .load_side_es_module_from_code(&drv_spec, WORKER_DRIVER_JS.to_string())
-                .await?;
-            let eval = rt.mod_evaluate(id);
-            rt.run_event_loop(PollEventLoopOptions::default()).await?;
-            eval.await?;
-            Ok(())
-        }
-        .await;
-        if let Err(e) = loaded {
-            drain_after_kill(&mut rt).await;
-            return env(ErrorKind::Crashed, format!("worker driver load: {e}"));
-        }
-    }
-
-    // 5) entry 装载（run_task 范式：cached_transpile + versioned_specifier + side module；
-    // 装载期 KillSwitch 自臂 limits.budget——评审 A/C4 创建期同臂）。
+    // 4) entry 装载（run_task 范式：cached_transpile + versioned_specifier + side module；
+    // 装载期 KillSwitch 自臂 limits.budget——评审 A/C4 创建期同臂）。worker 侧 JS 胶水
+    // （__ojWorkerDispatch / postMessage / __ojWorker）随 bridge_ext 的 bootstrap.js
+    // 就位（spawn_runtime 对 worker runtime 同样注册 bridge_ext），无需自嵌 driver。
     let src = match transpile::cached_transpile(&entry) {
         Ok(s) => s,
         Err(e) => {
@@ -1180,7 +1095,22 @@ async fn worker_main(
         );
     }
 
-    // 6) 消息循环：停靠 = tokio mpsc recv（C5 合规）；空闲 TTL 超时自尽。
+    // 6) worker 运行期面注入（op 通道的数据面，v0.1.149 P0 裁决 1）：slab/recv
+    // 句柄 + inbox + 首条路由位。worker 线程与 runtime 同线程，RefCell 足够。
+    {
+        let st = rt.op_state();
+        st.borrow_mut().put(WorkerRt {
+            slab: core.slab.clone(),
+            recv: core.recv.clone(),
+            inbox: HashMap::new(),
+            replied: std::collections::HashSet::new(),
+            cur_seq: None,
+        });
+    }
+
+    // 7) 消息循环：停靠 = tokio mpsc recv（C5 合规）；空闲 TTL 超时自尽。
+    // 投递 = 载荷入 inbox + __ojWorkerDispatch(seq)（胶水经 op_worker_msg_take 取走、
+    // op_work_reply 路由回包、op_work_done_boundary 兜底无回包/handler 错）。
     // 所有出口 break 出循环收敛到循环后的 1s 有界兜底轮再 drop runtime
     //（SIGSEGV 纪律：budget/oom/crashed/terminated 四条死亡路径同待遇）。
     let death = loop {
@@ -1192,7 +1122,13 @@ async fn worker_main(
             Ok(None) => break env(ErrorKind::Terminated, "worker inbound channel closed"),
             Err(_) => break env(ErrorKind::Terminated, "worker idle ttl expired"),
         };
-        let Inbound::Msg { seq, json, budget } = msg else {
+        let Inbound::Msg {
+            seq,
+            json,
+            bytes,
+            budget,
+        } = msg
+        else {
             break env(ErrorKind::Terminated, "worker terminated");
         };
         // terminate 先到（死在队列里）→ 跳过 dispatch，等 Die 到站收殓。
@@ -1200,12 +1136,16 @@ async fn worker_main(
             continue;
         }
         *core.last_active.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
-        // 直注 JSON literal：信封形状 {message: <payload.json>}（Task 3 起 bytes 走 op 通道）。
-        let lit = serde_json::to_string(&json).unwrap_or_else(|_| "null".into());
-        let code = format!(r#"globalThis.__ojWorkerReceive({{"message":{lit}}});"#);
+        {
+            let st = rt.op_state();
+            let mut opst = st.borrow_mut();
+            let w = opst.borrow_mut::<WorkerRt>();
+            w.inbox.insert(seq, WorkPayload { json, bytes });
+            w.cur_seq = Some(seq);
+        }
         kill.arm(handle.clone(), budget);
         let dispatched: Result<(), deno_core::error::CoreError> = async {
-            rt.execute_script(MSG_SCRIPT, code)?;
+            rt.execute_script(MSG_SCRIPT, format!("globalThis.__ojWorkerDispatch({seq});"))?;
             rt.run_event_loop(PollEventLoopOptions::default()).await?;
             Ok(())
         }
@@ -1229,50 +1169,382 @@ async fn worker_main(
                 format!("worker {} dispatch failed (seq={seq}): {e}", core.id),
             );
         }
-        let (replies, handler_err) = match harvest_worker_state(&mut rt) {
-            Ok(v) => v,
-            Err(e) => {
-                break env(
-                    ErrorKind::Crashed,
-                    format!("worker {} reply harvest failed (seq={seq}): {e}", core.id),
-                );
-            }
-        };
-        if let Err(e) = script_exec(&mut rt, CLEAR_SCRIPT, CLEAR_STATE) {
-            break env(
-                ErrorKind::Crashed,
-                format!("worker state clear failed (seq={seq}): {e}"),
-            );
-        }
         if core.dead.load(Ordering::SeqCst) {
-            // dispatch 期间被 terminate：工单结果以死亡信封为准。
+            // dispatch 期间被 terminate：工单结果以死亡信封为准（complete 覆写，
+            // 与 Task 2 边界序等价——死亡优先于回包/handler 兜底）。
             core.slab.complete(seq, Err(dead_error(&core)));
-        } else {
-            // 回包路由：首条 → 工单结果，其余 → 接收缓冲（recv 满则丢弃）。
-            for (i, v) in replies.into_iter().enumerate() {
-                let payload = WorkPayload {
-                    json: v,
-                    bytes: None,
-                };
-                if i == 0 {
-                    core.slab.complete(seq, Ok(payload));
-                } else {
-                    let _ = core.recv.push(payload);
-                }
-            }
-            // handler 异常（driver 已 catch）或无回包（评审修复）：以 kind=handler
-            // 信封补完成，不悬挂 PostTicket。first-result-wins（评审 R1）——
-            // complete_if_pending 不覆写真实回包已写入的结果。
-            let msg = handler_err
-                .unwrap_or_else(|| "worker handler returned without postMessage".to_string());
-            core.slab
-                .complete_if_pending(seq, Err(env(ErrorKind::Handler, msg)));
         }
         core.busy.store(false, Ordering::SeqCst);
         *core.last_active.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
     };
     drain_after_kill(&mut rt).await;
     death
+}
+
+// ===== JS 面 ops（v0.1.149 P0 Task 3）：op 通道换装 =====
+//
+// 主 isolate（业务面）：op_work_new / op_work_post / op_work_recv / op_work_terminate。
+// worker isolate（投递面）：op_worker_msg_take / op_work_reply / op_work_done_boundary。
+// 路由判定权在 op_work_reply（首条 → slab.complete，后续 → recv.push，裁决 1）；
+// 边界兜底（无回包 / handler 抛错）在 op_work_done_boundary，一律返回错误信封
+// Value 而非抛（胶水按 ok 分流 reject，kind 不改名）。
+
+/// 单 worker isolate 最小堆限额（32MiB）：低于它连 boot 都难存活。显式
+/// heapLimitBytes 低于下限同步拒（文案冻结，进 api-manual）。
+pub const WORKER_HEAP_MIN: usize = 32 * 1024 * 1024;
+
+/// 主 isolate 的 JS Worker 句柄表（per-runtime，bridge_ext state 闭包注入空表）：
+/// js_handle → (worker_id, 缺省单笔预算 ms)。句柄自增分配，与 worker_id 解耦
+/// （不向 JS 泄漏 manager 内部计数）。
+#[derive(Default)]
+pub struct WorkerHandles {
+    next: u32,
+    map: HashMap<u32, (u64, Option<u64>)>,
+}
+
+/// worker isolate 的运行期面（worker_thread 在 entry 装载成功后 put 进 OpState；
+/// worker 循环 dispatch 前写 inbox/cur_seq）。路由数据面：slab/recv 直接句柄。
+struct WorkerRt {
+    slab: Arc<WorkSlab>,
+    recv: Arc<RecvBuffer>,
+    /// seq → 待投递载荷（op_worker_msg_take 取走）。
+    inbox: HashMap<u64, WorkPayload>,
+    /// 已走过首条路由的 seq（op_work_reply 维护；dispatch 期至多一个在途）。
+    replied: std::collections::HashSet<u64>,
+    cur_seq: Option<u64>,
+}
+
+/// op_worker_msg_take 的返回形状（bytes 经 ToJsBuffer 序列化为 Uint8Array——
+/// serde_v8 无 `Bytes` 命名类型，`ToJsBuffer` 即 deno_core 再导出的结构体内嵌
+/// buffer 序列化机制，单 op 返回 {message, bytes}）。
+#[derive(serde::Serialize)]
+struct WorkerMsgTake {
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bytes: Option<ToJsBuffer>,
+}
+
+fn take_err(msg: &str) -> WorkerMsgTake {
+    WorkerMsgTake {
+        ok: false,
+        error: Some(env(ErrorKind::Crashed, msg).to_js()),
+        message: None,
+        bytes: None,
+    }
+}
+
+/// op_work_post / op_work_recv 的返回形状：ok=true → reply；false → error 信封。
+#[derive(serde::Serialize)]
+struct WorkOpResult {
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reply: Option<ReplyMsg>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<Value>,
+}
+
+#[derive(serde::Serialize)]
+struct ReplyMsg {
+    message: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bytes: Option<ToJsBuffer>,
+}
+
+impl WorkOpResult {
+    fn ok(reply: Reply) -> Self {
+        Self {
+            ok: true,
+            reply: Some(ReplyMsg {
+                message: reply.json,
+                bytes: reply.bytes.map(ToJsBuffer::from),
+            }),
+            error: None,
+        }
+    }
+    fn err(envelope: ErrorEnvelope) -> Self {
+        Self {
+            ok: false,
+            reply: None,
+            error: Some(envelope.to_js()),
+        }
+    }
+}
+
+/// op_work_reply 的返回：ok=true = 已路由；false → error 信封（胶水 reject）。
+#[derive(serde::Serialize)]
+struct ReplyAck {
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<Value>,
+}
+
+fn ack_err(envelope: ErrorEnvelope) -> ReplyAck {
+    ReplyAck {
+        ok: false,
+        error: Some(envelope.to_js()),
+    }
+}
+
+/// PostError → 信封：Busy/Unknown 为门禁类；Dead/Overweight 自带完整信封。
+fn post_error_envelope(e: PostError) -> ErrorEnvelope {
+    match e {
+        PostError::Busy => env(ErrorKind::Busy, "worker busy"),
+        PostError::Unknown => env(ErrorKind::Crashed, "unknown worker"),
+        PostError::Dead(e) | PostError::Overweight(e) => e,
+    }
+}
+
+/// 句柄 → (manager, worker_id, 缺省预算)。主 isolate 侧三 op 共用的取数口。
+fn work_handle(
+    state: &Rc<RefCell<OpState>>,
+    handle: i64,
+) -> Result<(Arc<WorkerManager>, u64, Option<Duration>), ErrorEnvelope> {
+    let s = state.borrow();
+    let stable = s.borrow::<Arc<StableState>>();
+    let mgr = stable
+        .work
+        .clone()
+        .ok_or_else(|| env(ErrorKind::Crashed, "worker plane not configured"))?;
+    let wh = s.borrow::<RefCell<WorkerHandles>>();
+    let (wid, budget_ms) = wh
+        .borrow()
+        .map
+        .get(&((handle.clamp(0, u32::MAX as i64)) as u32))
+        .copied()
+        .ok_or_else(|| env(ErrorKind::Crashed, "unknown worker handle"))?;
+    Ok((mgr, wid, budget_ms.map(Duration::from_millis)))
+}
+
+/// base_dir = 当前模块目录：ReqState.module（run_module 注入的模块名）反向查
+/// 装配快照的 modules 表——键即模块目录绝对路径（既有语义，不发明新目录概念）。
+/// `import.meta.url` 不可用：handler 经 `__ojRun`（classic direct eval）执行，
+/// 非模块上下文；ModuleCtx 自身不携带目录，RequestInfo 亦无。
+fn module_base_dir(state: &OpState) -> Result<PathBuf, JsErrorBox> {
+    let rs = state.borrow::<ReqState>();
+    let name = rs.module.clone().ok_or_else(|| {
+        JsErrorBox::generic(
+            "worker spec requires module context (new Worker runs inside module handlers)",
+        )
+    })?;
+    let asm = rs
+        .assembly
+        .clone()
+        .ok_or_else(|| JsErrorBox::generic("worker spec: no assembly snapshot"))?;
+    asm.modules
+        .iter()
+        .find(|(_, ctx)| ctx.name == name)
+        .map(|(dir, _)| PathBuf::from(dir))
+        .ok_or_else(|| {
+            JsErrorBox::generic(format!(
+                "worker spec: module '{name}' not found in assembly"
+            ))
+        })
+}
+
+/// `new Worker(spec, opts?)`：堆限额链（显式值 ≥ 32MiB，缺省 = stable.js_heap_limit，
+/// 256MiB 生产缺省——显式值可高于缺省、不得低于下限）→ 模块目录反查 → spec 解析
+/// （无扩展名 .ts 优先 .js；带扩展名逐字）→ spawn。同步阻塞至 entry 装载回执
+/// （spawn 失败同步可见：EntryNotFound / EntryCrashed / 限额满）。
+#[op2]
+#[serde]
+pub fn op_work_new(
+    state: &mut OpState,
+    #[string] spec: String,
+    #[serde] opts: serde_json::Value,
+) -> Result<serde_json::Value, JsErrorBox> {
+    let stable = state.borrow::<Arc<StableState>>().clone();
+    let Some(mgr) = stable.work.clone() else {
+        return Err(JsErrorBox::generic("worker plane not configured"));
+    };
+    let heap = match opts.get("heapLimitBytes") {
+        None | Some(Value::Null) => stable.js_heap_limit,
+        Some(Value::Number(n)) => {
+            let v = n.as_u64().ok_or_else(|| {
+                JsErrorBox::generic("worker heapLimitBytes must be a non-negative integer")
+            })?;
+            if v < WORKER_HEAP_MIN as u64 {
+                return Err(JsErrorBox::generic(
+                    "worker heapLimitBytes below minimum (32MiB)",
+                ));
+            }
+            Some(v as usize)
+        }
+        Some(_) => {
+            return Err(JsErrorBox::generic(
+                "worker heapLimitBytes must be a number",
+            ));
+        }
+    };
+    let budget_ms = match opts.get("budgetMs") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => Some(n.as_u64().ok_or_else(|| {
+            JsErrorBox::generic("worker budgetMs must be a non-negative integer")
+        })?),
+        Some(_) => return Err(JsErrorBox::generic("worker budgetMs must be a number")),
+    };
+    let base_dir = module_base_dir(state)?;
+    let entry =
+        super::module_loader::resolve_worker_entry(stable.loader.as_deref(), &base_dir, &spec)
+            .map_err(JsErrorBox::generic)?;
+    let worker_id = mgr
+        .spawn(&entry, heap)
+        .map_err(|e| JsErrorBox::generic(e.to_string()))?;
+    let wh = state.borrow_mut::<RefCell<WorkerHandles>>();
+    let mut wh = wh.borrow_mut();
+    let h = wh.next;
+    wh.next += 1;
+    wh.map.insert(h, (worker_id, budget_ms));
+    Ok(serde_json::json!({ "id": h }))
+}
+
+/// `w.post(msg, opts?)`：门禁与 slab 记账同步（mgr.post），结果经 PostTicket
+/// future 拉取。返回 {ok,reply}/{ok:false,error}——错误信封由胶水 reject（kind
+/// 不改名），本 op 自身不抛。bytes 为空 buffer → None（载荷无附件）。
+/// T2 遗留登记（裁决 7）：循环引用对象在 serde_v8 反序列化层即失败，本 Rust 路径
+/// 不可达——bootstrap 胶水 post() 捕获该通道异常并显式映射 kind=crashed 信封
+/// （message 注明 `message not serializable (circular?)`）。
+#[op2]
+#[serde]
+pub async fn op_work_post(
+    state: Rc<RefCell<OpState>>,
+    #[number] handle: i64,
+    #[serde] msg: serde_json::Value,
+    #[buffer] bytes: JsBuffer,
+) -> WorkOpResult {
+    let (mgr, wid, budget) = match work_handle(&state, handle) {
+        Ok(v) => v,
+        Err(e) => return WorkOpResult::err(e),
+    };
+    let payload = WorkPayload {
+        json: msg,
+        bytes: (!bytes.is_empty()).then(|| bytes.to_vec()),
+    };
+    match mgr.post(wid, payload, budget) {
+        Err(e) => WorkOpResult::err(post_error_envelope(e)),
+        Ok(t) => match t.result().await {
+            Ok(reply) => WorkOpResult::ok(reply),
+            Err(e) => WorkOpResult::err(e),
+        },
+    }
+}
+
+/// `w.recv()`：取结果接收 ticket（后续回包队列）；worker 死亡 → 死亡信封 reject。
+#[op2]
+#[serde]
+pub async fn op_work_recv(state: Rc<RefCell<OpState>>, #[number] handle: i64) -> WorkOpResult {
+    let (mgr, wid, _) = match work_handle(&state, handle) {
+        Ok(v) => v,
+        Err(e) => return WorkOpResult::err(e),
+    };
+    match mgr.recv(wid) {
+        Err(e) => WorkOpResult::err(post_error_envelope(e)),
+        Ok(t) => match t.next().await {
+            Ok(reply) => WorkOpResult::ok(reply),
+            Err(e) => WorkOpResult::err(e),
+        },
+    }
+}
+
+/// `w.terminate()`：幂等停worker（死亡信封 + 置 dead + 归还名额 + Die 唤醒）。
+#[op2(fast)]
+pub fn op_work_terminate(state: &mut OpState, #[number] handle: i64) {
+    let stable = state.borrow::<Arc<StableState>>().clone();
+    let wh = state.borrow_mut::<RefCell<WorkerHandles>>();
+    let mut wh = wh.borrow_mut();
+    if let Some((wid, _)) = wh.map.remove(&((handle.clamp(0, u32::MAX as i64)) as u32))
+        && let Some(mgr) = stable.work.as_ref()
+    {
+        mgr.terminate(wid);
+    }
+}
+
+/// worker 投递口：worker 循环 dispatch 前已把 WorkPayload 入 inbox；此处取出并以
+/// {message, bytes} 交 dispatch 胶水（bytes 经 ToJsBuffer → Uint8Array）。
+#[op2]
+#[serde]
+pub fn op_worker_msg_take(state: &mut OpState, #[number] seq: i64) -> WorkerMsgTake {
+    let Some(w) = state.try_borrow_mut::<WorkerRt>() else {
+        return take_err("worker message take outside worker isolate");
+    };
+    match w.inbox.remove(&((seq.clamp(0, u32::MAX as i64)) as u64)) {
+        Some(p) => WorkerMsgTake {
+            ok: true,
+            error: None,
+            message: Some(p.json),
+            bytes: p.bytes.map(ToJsBuffer::from),
+        },
+        None => take_err(&format!("worker message seq {seq} not pending")),
+    }
+}
+
+/// worker 回包口（路由判定权在此，裁决 1）：该 seq 首条 → slab.complete（工单
+/// 结果），后续 → recv.push。错误（非 worker isolate / seq 缺失 / recv 超额）→
+/// 错误信封 Value（胶水 reject 给业务），不抛。
+#[op2]
+#[serde]
+pub fn op_work_reply(
+    state: &mut OpState,
+    #[serde] seq: serde_json::Value,
+    #[serde] message: serde_json::Value,
+    #[buffer] bytes: JsBuffer,
+) -> ReplyAck {
+    let Some(seq) = seq.as_u64() else {
+        return ack_err(env(
+            ErrorKind::Handler,
+            "postMessage outside worker message handling",
+        ));
+    };
+    let Some(w) = state.try_borrow_mut::<WorkerRt>() else {
+        return ack_err(env(
+            ErrorKind::Handler,
+            "postMessage outside worker message handling",
+        ));
+    };
+    let payload = WorkPayload {
+        json: message,
+        bytes: (!bytes.is_empty()).then(|| bytes.to_vec()),
+    };
+    if w.replied.insert(seq) {
+        w.slab.complete(seq, Ok(payload));
+        ReplyAck {
+            ok: true,
+            error: None,
+        }
+    } else {
+        match w.recv.push(payload) {
+            Ok(()) => ReplyAck {
+                ok: true,
+                error: None,
+            },
+            Err(b) => ack_err(env(
+                ErrorKind::Overweight,
+                format!("worker recv over budget (got={}, limit={})", b.got, b.limit),
+            )),
+        }
+    }
+}
+
+/// 消息边界兜底（dispatch 胶水在 onmessage settle 后调用）：无回包或 handler 抛错
+/// 时以 kind=handler 信封补完成（first-result-wins：真实回包已写入则不覆写——
+/// 评审 R1 语义原样保留）。非 worker isolate / 无在途 seq → no-op。
+#[op2]
+pub fn op_work_done_boundary(state: &mut OpState, #[string] err: Option<String>) {
+    let Some(w) = state.try_borrow_mut::<WorkerRt>() else {
+        return;
+    };
+    let Some(seq) = w.cur_seq else {
+        return;
+    };
+    if w.replied.contains(&seq) {
+        return;
+    }
+    let msg = err.unwrap_or_else(|| "worker handler returned without postMessage".to_string());
+    w.slab
+        .complete_if_pending(seq, Err(env(ErrorKind::Handler, msg)));
 }
 
 #[cfg(test)]

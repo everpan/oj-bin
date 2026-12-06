@@ -787,3 +787,36 @@ fn cjs_json_module_code_validates_and_wraps() {
     let e = json_module_code("{not json").unwrap_err();
     assert!(e.contains("invalid JSON module"), "{e}");
 }
+
+/// Worker entry spec 解析（v0.1.149 P0）：无扩展名 → `.ts` 优先 `.js`；
+/// 带扩展名 → 逐字存在性（缺文件 Err 含字面名，不静默探测其他后缀）。
+#[test]
+fn resolve_entry_candidates() {
+    let root = fx(&[
+        ("m/w.ts", "export const a = 1;\n"),
+        ("m/w.js", "export const b = 2;\n"),
+    ]);
+    let dir = root.join("m");
+    assert!(
+        resolve_worker_entry(None, &dir, "w")
+            .unwrap()
+            .ends_with("w.ts"),
+        "无扩展名时 .ts 应优先"
+    );
+    let root2 = fx(&[("m/w.js", "export const b = 2;\n")]);
+    let dir2 = root2.join("m");
+    assert!(
+        resolve_worker_entry(None, &dir2, "w")
+            .unwrap()
+            .ends_with("w.js"),
+        "只有 .js 时应命中 .js"
+    );
+    let err = resolve_worker_entry(None, &dir2, "w.ts").unwrap_err();
+    assert!(err.contains("w.ts"), "Err 应含字面名: {err}");
+    assert!(
+        !resolve_worker_entry(None, &dir2, "w")
+            .unwrap()
+            .ends_with("w.ts"),
+        ".js 缺失时不得静默探测"
+    );
+}

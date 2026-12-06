@@ -362,6 +362,9 @@ pub struct StableState {
     /// v0.1.54）。装配期已脱敏（config 只含段名/键名，值一律不出）——**注入即公开**，
     /// op 层不得附加任何值。
     pub oj_info: Arc<serde_json::Value>,
+    /// worker plane 管理器（v0.1.149 P0）：`new Worker` 的 spawn/post/recv/terminate
+    /// 数据面。None = 未配置（op 层 fail-closed）。
+    pub work: Option<Arc<work_pool::WorkerManager>>,
 }
 
 /// bridge 可选能力注入（构造期一次）。
@@ -485,6 +488,9 @@ pub struct Extras {
     /// ojInfo() 数据源（None = 空对象 {}，与 vars 同哲学：未注入 = 空表而非 None；
     /// 值在装配层已脱敏，此处只接固化 JSON）。
     pub oj_info: Option<Arc<serde_json::Value>>,
+    /// worker plane 管理器（v0.1.149 P0）。None = `new Worker` 抛
+    /// `worker plane not configured`（serve 路径接线在后续任务；probe/测试直接构造）。
+    pub work: Option<Arc<work_pool::WorkerManager>>,
 }
 
 /// ReqState：每请求可变状态（存在 OpState 中，checkout 时整体重置）。
@@ -779,6 +785,13 @@ deno_core::extension!(
         reload_bridge::op_server_reload_config,
         dispatch_bridge::op_dispatch,
         dispatch_bridge::op_dispatch_on_internal,
+        work_pool::op_work_new,
+        work_pool::op_work_post,
+        work_pool::op_work_recv,
+        work_pool::op_work_terminate,
+        work_pool::op_worker_msg_take,
+        work_pool::op_work_reply,
+        work_pool::op_work_done_boundary,
     ],
     esm_entry_point = "ext:bridge_ext/bootstrap.js",
     options = { stable: Arc<StableState> },
@@ -797,6 +810,10 @@ deno_core::extension!(
         // fs 轴（v0.1.53）：net 等轴恒放行（出站行为不变），read/write 收窄到
         // config `fs:` 段的 jail（未配置 = 双 deny，PermissionDenied）。
         state.put(fs::container_for(options.stable.fs.as_deref()));
+        // worker plane 的 JS 句柄表（per-runtime，v0.1.149 P0）：`new Worker` 分配
+        // js_handle → post/recv/terminate 按它路由 worker_id。RefCell：相关 op 均
+        // 同步完成（async op 只在借出后持 Arc future），池 runtime 是 !Send 的。
+        state.put(std::cell::RefCell::new(work_pool::WorkerHandles::default()));
     },
 );
 
@@ -1241,6 +1258,7 @@ impl Bridge {
             oj_info: extras
                 .oj_info
                 .unwrap_or_else(|| Arc::new(serde_json::json!({}))),
+            work: extras.work,
         });
         // mail 结果回调（HostContext.deliver，无状态 extern "C"）经进程级弱引用路由到本后端：
         // 存结果 + 本地扇出。未配置 mail 时不挂（上送被明确丢弃并告警）。

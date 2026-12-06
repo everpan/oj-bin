@@ -1939,6 +1939,8 @@ pub async fn assemble_backend(
                     generic_axes: Some(generic_axes.clone()),
                     // ojInfo() 数据源：与 StableState.oj_info 同一 Arc（`oj info` CLI 同源）。
                     oj_info: Some(oj_info.clone()),
+                    // worker plane：serve 侧接线在 v0.1.149 后续任务（None = new Worker 抛 not configured）。
+                    work: None,
                 },
             )
         }
@@ -2015,6 +2017,7 @@ pub async fn assemble_backend(
         dispatch: dispatch_slot.clone(),
         generic_axes, // 与 make_bridge 的 Extras.generic_axes 同一 Arc。
         oj_info,      // 与 make_bridge 的 Extras.oj_info 同一 Arc（ojInfo() 数据源）。
+        work: None,   // worker plane：serve 侧接线在 v0.1.149 后续任务。
     });
     Ok(Backend {
         stable,

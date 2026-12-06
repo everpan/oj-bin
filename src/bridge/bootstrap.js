@@ -198,6 +198,13 @@ import {
   op_server_reload_config,
   op_dispatch,
   op_dispatch_on_internal,
+  op_work_new,
+  op_work_post,
+  op_work_recv,
+  op_work_terminate,
+  op_worker_msg_take,
+  op_work_reply,
+  op_work_done_boundary,
 } from "ext:core/ops";
 
 // Outbound WHATWG WebSocket client (deno_websocket ext). Registered by
@@ -2066,4 +2073,110 @@ globalThis.sql = {
   // loader is called INSIDE parse: createLazyLoader returns a function; the
   // module namespace (and its .default.parse) exists only after the first call.
   parse: (sqlText, opts) => ojSqlLoad().default.parse(sqlText, opts),
+};
+
+// ----- worker plane (v0.1.149 P0): Worker class (business isolates) + dispatch
+// glue (worker isolates; bootstrap.js is loaded in every oj runtime, worker ones
+// included). Routing lives in Rust ops: op_work_reply completes the first reply
+// of a ticket seq into the slab and pushes later ones into the receive buffer;
+// op_work_done_boundary backfills no-reply / handler-error tickets at the
+// message boundary (first-result-wins). Errors travel as envelopes on the
+// {ok} channel -- ops never throw, the glue rejects with the envelope object
+// (kind names are frozen). `#[buffer]` ops only accept Uint8Array views, so
+// ArrayBuffer / other TypedArray views / DataView are wrapped here (same
+// shape as the crypto sha256 helpers).
+globalThis.__ojWorker = { seq: null, onmessage: null };
+// Predeclare the global `onmessage` slot: worker entries are strict-mode ESM,
+// bare `onmessage = ...` assignment only works when the property already exists.
+globalThis.onmessage = null;
+
+function ojWorkerBytes(b) {
+  if (b === undefined || b === null) return new Uint8Array(0);
+  if (b instanceof Uint8Array) return b;
+  if (b instanceof ArrayBuffer) return new Uint8Array(b);
+  if (ArrayBuffer.isView(b)) return new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+  throw new TypeError("worker bytes must be an ArrayBuffer or a TypedArray view");
+}
+
+// Same envelope object goes to onerror and to the rejection (contract: the
+// dead worker's envelope is delivered to both, unchanged).
+function ojWorkerFail(w, env) {
+  if (typeof w.onerror === "function") w.onerror(env);
+  throw env;
+}
+
+// bytes-carrying replies resolve as {message, bytes}; plain replies resolve as
+// the message itself (contract pinned by js_worker_roundtrip).
+function ojWorkerUnwrap(reply) {
+  return reply.bytes === null || reply.bytes === undefined
+    ? reply.message
+    : { message: reply.message, bytes: reply.bytes };
+}
+
+globalThis.Worker = class Worker {
+  constructor(spec, opts) {
+    const o = {};
+    if (opts && opts.heapLimitBytes !== undefined) o.heapLimitBytes = opts.heapLimitBytes;
+    if (opts && opts.budgetMs !== undefined) o.budgetMs = opts.budgetMs;
+    this.onerror = null;
+    this.id = op_work_new(String(spec), o).id;
+  }
+  async post(msg, opts) {
+    const bytes = ojWorkerBytes(opts && opts.bytes);
+    let r;
+    try {
+      r = await op_work_post(this.id, msg, bytes);
+    } catch (e) {
+      // op_work_post never throws by design; the only throw path is serde_v8
+      // failing to deserialize msg (circular reference) -- map it to the
+      // crashed envelope instead of a bare CoreError.
+      return ojWorkerFail(this, {
+        error: true,
+        kind: "crashed",
+        message: "message not serializable (circular?)",
+      });
+    }
+    if (!r.ok) return ojWorkerFail(this, r.error);
+    return ojWorkerUnwrap(r.reply);
+  }
+  async recv() {
+    const r = await op_work_recv(this.id);
+    if (!r.ok) return ojWorkerFail(this, r.error);
+    return ojWorkerUnwrap(r.reply);
+  }
+  terminate() {
+    op_work_terminate(this.id);
+  }
+};
+
+globalThis.postMessage = (message, bytes) => {
+  const r = op_work_reply(globalThis.__ojWorker.seq, message, ojWorkerBytes(bytes));
+  if (!r.ok) throw new Error(r.error.message);
+};
+
+globalThis.__ojWorkerDispatch = async (seq) => {
+  try {
+    const m = op_worker_msg_take(seq);
+    if (!m.ok) throw new Error(m.error ? m.error.message : "worker message take failed");
+    globalThis.__ojWorker.seq = seq;
+    const h =
+      typeof globalThis.__ojWorker.onmessage === "function"
+        ? globalThis.__ojWorker.onmessage
+        : globalThis.onmessage;
+    try {
+      if (typeof h !== "function") {
+        op_work_done_boundary("worker entry has no onmessage handler");
+        return;
+      }
+      // bytes arrives as a Uint8Array (ToJsBuffer); message is the JSON body.
+      await h({ message: m.message, bytes: m.bytes });
+      op_work_done_boundary(null);
+    } catch (e) {
+      // handler exceptions do not kill the isolate: backfill the ticket at the
+      // boundary with a kind=handler envelope (worker keeps serving).
+      op_work_done_boundary(String((e && e.message) || e));
+    }
+  } finally {
+    globalThis.__ojWorker.seq = null;
+  }
 };
