@@ -1366,11 +1366,6 @@ pub fn op_work_new(
             let v = n.as_u64().ok_or_else(|| {
                 JsErrorBox::generic("worker heapLimitBytes must be a non-negative integer")
             })?;
-            if v < WORKER_HEAP_MIN as u64 {
-                return Err(JsErrorBox::generic(
-                    "worker heapLimitBytes below minimum (32MiB)",
-                ));
-            }
             Some(v as usize)
         }
         Some(_) => {
@@ -1379,6 +1374,15 @@ pub fn op_work_new(
             ));
         }
     };
+    // 下限闸覆盖两条链（评审 R2 Minor）：显式值与缺省 stable.js_heap_limit 同守
+    // 32MiB——装配侧配了低于下限的缺省值同样拒绝（文案同一冻结字面）。
+    if let Some(h) = heap
+        && h < WORKER_HEAP_MIN
+    {
+        return Err(JsErrorBox::generic(
+            "worker heapLimitBytes below minimum (32MiB)",
+        ));
+    }
     let budget_ms = match opts.get("budgetMs") {
         None | Some(Value::Null) => None,
         Some(Value::Number(n)) => Some(n.as_u64().ok_or_else(|| {
@@ -1470,7 +1474,11 @@ pub fn op_worker_msg_take(state: &mut OpState, #[number] seq: i64) -> WorkerMsgT
     let Some(w) = state.try_borrow_mut::<WorkerRt>() else {
         return take_err("worker message take outside worker isolate");
     };
-    match w.inbox.remove(&((seq.clamp(0, u32::MAX as i64)) as u64)) {
+    // 全宽转换（与 op_work_reply 的 as_u64 同口径，不留钳窄）。
+    let Ok(seq) = u64::try_from(seq) else {
+        return take_err("worker message seq must be a non-negative integer");
+    };
+    match w.inbox.remove(&seq) {
         Some(p) => WorkerMsgTake {
             ok: true,
             error: None,
@@ -1530,21 +1538,29 @@ pub fn op_work_reply(
 
 /// 消息边界兜底（dispatch 胶水在 onmessage settle 后调用）：无回包或 handler 抛错
 /// 时以 kind=handler 信封补完成（first-result-wins：真实回包已写入则不覆写——
-/// 评审 R1 语义原样保留）。非 worker isolate / 无在途 seq → no-op。
+/// 评审 R1 语义原样保留）；随后回收本笔 seq 的 replied 位（评审 R2：否则持续
+/// 繁忙 worker 的 replied 集随消息数无界增长。boundary 后胶水 finally 已置
+/// JS `__ojWorker.seq = null`——任何迟到 postMessage 拿 null 被拒，prune 无
+/// 跨消息路由风险）并复位 cur_seq。非 worker isolate / 无在途 seq → no-op。
 #[op2]
 pub fn op_work_done_boundary(state: &mut OpState, #[string] err: Option<String>) {
     let Some(w) = state.try_borrow_mut::<WorkerRt>() else {
         return;
     };
-    let Some(seq) = w.cur_seq else {
+    boundary_settle(w, err);
+}
+
+/// boundary 的可测内核（评审 R2 钉子 `boundary_prunes_replied_slot`）。
+fn boundary_settle(w: &mut WorkerRt, err: Option<String>) {
+    let Some(seq) = w.cur_seq.take() else {
         return;
     };
-    if w.replied.contains(&seq) {
-        return;
+    let replied = w.replied.remove(&seq);
+    if !replied {
+        let msg = err.unwrap_or_else(|| "worker handler returned without postMessage".to_string());
+        w.slab
+            .complete_if_pending(seq, Err(env(ErrorKind::Handler, msg)));
     }
-    let msg = err.unwrap_or_else(|| "worker handler returned without postMessage".to_string());
-    w.slab
-        .complete_if_pending(seq, Err(env(ErrorKind::Handler, msg)));
 }
 
 #[cfg(test)]

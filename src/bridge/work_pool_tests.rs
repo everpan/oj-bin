@@ -769,3 +769,51 @@ async fn worker_heap_limit_floor_rejects() {
     );
     mgr.shutdown_join();
 }
+
+/// 评审 R2 钉子（Important）：boundary 回收本笔 seq 的 replied 位 + 复位 cur_seq
+/// ——否则持续繁忙 worker 的 replied 集随消息数无界增长。prune 后无回包补完成
+/// （kind=handler）与 first-result-wins（真实回包保留）不受影响。
+#[test]
+fn boundary_prunes_replied_slot() {
+    let mut w = WorkerRt {
+        slab: Arc::new(WorkSlab::with_cap(4096)),
+        recv: Arc::new(RecvBuffer::with_cap(4096)),
+        inbox: HashMap::new(),
+        replied: std::collections::HashSet::new(),
+        cur_seq: None,
+    };
+    // 64 笔消息周期：dispatch 置 cur_seq → 首条回包路由（等价插入代表
+    // op_work_reply 的 replied.insert + slab.complete）→ boundary 收口。
+    for seq in 0..64u64 {
+        w.cur_seq = Some(seq);
+        w.replied.insert(seq);
+        boundary_settle(&mut w, None);
+        assert!(w.replied.is_empty(), "第 {seq} 笔后 replied 应已回收");
+        assert_eq!(w.cur_seq, None, "第 {seq} 笔后 cur_seq 应复位");
+    }
+    // 无回包路径不受 prune 影响：pending seq 的 boundary 以 kind=handler 补完成。
+    let seq = w.slab.post(&bin_payload(10)).unwrap();
+    w.cur_seq = Some(seq);
+    boundary_settle(&mut w, None);
+    let err = w
+        .slab
+        .take(seq)
+        .expect("boundary 应回补完成")
+        .expect_err("无回包应 handler 信封");
+    assert_eq!(err.kind, ErrorKind::Handler);
+    assert_eq!(err.message, "worker handler returned without postMessage");
+    // 已回包再 boundary：first-result-wins（真实回包保留，handler 错误不覆写）。
+    let seq2 = w.slab.post(&bin_payload(10)).unwrap();
+    w.cur_seq = Some(seq2);
+    w.replied.insert(seq2);
+    w.slab
+        .complete(seq2, Ok(json_payload(serde_json::json!({ "ok": 1 }))));
+    boundary_settle(&mut w, None);
+    assert!(w.replied.is_empty(), "已回包 seq 同样应被 prune");
+    let reply = w
+        .slab
+        .take(seq2)
+        .expect("工单结果在")
+        .expect("真实回包应保留");
+    assert_eq!(reply.json, serde_json::json!({ "ok": 1 }));
+}

@@ -812,11 +812,7 @@ fn resolve_entry_candidates() {
         "只有 .js 时应命中 .js"
     );
     let err = resolve_worker_entry(None, &dir2, "w.ts").unwrap_err();
+    // 「不静默探测」由本 Err 分支钉死：dir2 里 w.js 存在——若解析器对缺失的
+    // "w.ts" 静默探测其他后缀，这里会 Ok(w.js) 而非 Err。
     assert!(err.contains("w.ts"), "Err 应含字面名: {err}");
-    assert!(
-        !resolve_worker_entry(None, &dir2, "w")
-            .unwrap()
-            .ends_with("w.ts"),
-        ".js 缺失时不得静默探测"
-    );
 }
