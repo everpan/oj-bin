@@ -26,12 +26,24 @@
   3=任一未豁免 skip（`--allow-missing <probe>` 豁免，clap 参数错误占 2）；`--format json` 时
   stdout 单行 `{"results":[{"probe","verdict","metrics","detail"}],"summary":{"pass","fail","skip"}}`。
   三探针全部裸跑（无 config/插件/后端，InMemory make，temp 目录合成输入）。
-- V8 worker isolate 通用执行体（REQ-U2）：`new Worker(spec, {heapLimitBytes, budgetMs})` 常驻
-  isolate 池（默认 maxWorkers=2，超限显式抛错）；JSON+ArrayBuffer 消息传递；per-isolate 堆上限
-  与任务级预算超时回收；崩溃隔离不触主进程。
-- 任务级看门狗预算（REQ-U6）：long 任务可声明 budget，分钟级转换不再被池级 5s 闸杀。
-- 自包含 ESM bundle 约定（REQ-U1）：`<root>/bundles/` 目录 + module_scan 排除 + probe-bundle
-  计时（loader 对单文件 ESM 的支持 v0.1.x 已具备，本版仅补约定与探针）。
+- V8 worker isolate 通用执行体（REQ-U2）：JS `new Worker(spec, {heapLimitBytes?, budgetMs?})`，
+  **拉取式消息**——`await w.post(msg, {budgetMs?, bytes?})` resolve 首条回报、`await w.recv()`
+  拉后续缓冲、`w.terminate()`、`w.onerror` 死亡通告（无推送回调）。每个 Worker = 独立 OS 线程 +
+  独立 isolate：per-isolate 堆上限（缺省 = `server.js_heap_limit_bytes`；<32MiB 拒绝，文案
+  `worker heapLimitBytes below minimum (32MiB)`）+ 任务级预算超时回收 + 崩溃隔离（worker 内
+  OOM/超时/panic 不触主进程，错误可取）。错误信封 `{error:true, kind, message, data?}`，
+  kind ∈ handler/budget/oom/crashed/terminated/overweight/busy。处理深度 1（在途再 post →
+  busy throw）。配置段 `work:`：`max_workers`（默认 2；超限 `worker limit reached (live=N,
+  max=M)`）、`budget_ms`（默认 30000）、`max_message_bytes`（128MiB）、`max_slab_bytes`
+  （256MiB）、`idle_ttl_secs`（300）。spec 不写扩展名（`.ts`/`.js` 双候选，dev/release 双形态
+  零改写；写了扩展名则逐字解析）；worker 代码钉死构造时刻，热重载后重建 = `new Worker`。
+  未配置 `work:` 面（如 oj exec 直连）时 `new Worker` 抛 `worker plane not configured`。
+- 任务级看门狗预算（REQ-U6）：任务文件 `export const budgetMs = <毫秒>` 声明预算（可选；缺省
+  仍池级 `tasks.pool.loop_body_timeout_ms`），只覆盖 loop_body 腿（teardown 保持池级帽值）；
+  分钟级长任务不再被池级 5s 闸杀。
+- 自包含 ESM bundle 约定（REQ-U1）：`bundles/` 目录在任务扫描与模块扫描全部遍历点整体排除
+  （REQ-U1 资产位，勿放业务模块）；probe-bundle 实测 3MB 级单文件 ESM 冷加载 17-35ms
+  （预算 <500ms，余量充足）。
 
 ## v0.1.148（2026-11-29）
 
