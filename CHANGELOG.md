@@ -21,8 +21,11 @@
 **engine worker 全量内置 P0（上游需求包 `oj-office/docs/18`，设计
 `docs/superpowers/specs/2026-12-06-engine-inruntime-design.md`）**：
 
-- `oj probe runtime` 能力探针子命令（REQ-U8）：probe-worker / probe-budget / probe-bundle 先行，
-  逐项 pass/fail/量测值，迁移各阶段可独立验证。
+- `oj probe runtime` 能力探针子命令（REQ-U8）：probe-bundle / probe-worker / probe-budget 先行，
+  逐项 pass/fail/量测值，迁移各阶段可独立验证。CI 契约冻结：退出码 0=全过 / 1=任一 fail /
+  3=任一未豁免 skip（`--allow-missing <probe>` 豁免，clap 参数错误占 2）；`--format json` 时
+  stdout 单行 `{"results":[{"probe","verdict","metrics","detail"}],"summary":{"pass","fail","skip"}}`。
+  三探针全部裸跑（无 config/插件/后端，InMemory make，temp 目录合成输入）。
 - V8 worker isolate 通用执行体（REQ-U2）：`new Worker(spec, {heapLimitBytes, budgetMs})` 常驻
   isolate 池（默认 maxWorkers=2，超限显式抛错）；JSON+ArrayBuffer 消息传递；per-isolate 堆上限
   与任务级预算超时回收；崩溃隔离不触主进程。

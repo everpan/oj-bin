@@ -245,6 +245,7 @@ pub enum Command {
     Migrate(MigrateArgs),
     SchemaDiff(SchemaDiffArgs),
     Exec(ExecArgs),
+    Probe(ProbeArgs),
     SecretKeygen(SecretKeygenArgs),
     SecretSeal(SecretSealArgs),
     SecretOpen(SecretOpenArgs),
@@ -303,6 +304,34 @@ pub struct ExecArgs {
     pub rabbit: Option<String>,
     pub log_file: Option<String>,
     pub args: Vec<String>,
+}
+
+/// `oj probe runtime [...]`（REQ-U8，v0.1.149 P0）：运行期能力探针，CI/发布门禁。
+/// 全部探针裸跑（无 config、无插件、无后端，InMemory make）。
+pub struct ProbeArgs {
+    /// 探针名（bundle|worker|budget）；空 = 全量三个（registry 顺序）。
+    pub probes: Vec<String>,
+    /// 输出格式：human（默认，人读行）/ json（stdout 单行，CI 消费；键名冻结）。
+    pub format: Option<String>,
+    /// skip 豁免名单：列出的探针 skip 不再触发退出码 3（未来 probe-channel/
+    /// probe-cdp 这类环境依赖探针用；P0 三探针全 pass 用不上）。
+    pub allow_missing: Vec<String>,
+}
+
+/// `oj probe <sub>`：现有仅 runtime（运行期能力探针）。
+#[derive(Debug, Subcommand)]
+pub enum ProbeCmd {
+    /// 跑运行期能力探针；退出码 0=全过 / 1=任一 fail / 3=任一未豁免 skip。
+    Runtime {
+        /// 探针名（bundle|worker|budget）；缺省 = 全量三个
+        probes: Vec<String>,
+        /// 输出格式：human（默认）/ json（stdout 单行）
+        #[arg(long)]
+        format: Option<String>,
+        /// skip 豁免名单（可重复）；列出的探针 skip 不触发退出码 3
+        #[arg(long = "allow-missing")]
+        allow_missing: Vec<String>,
+    },
 }
 
 /// oj：目录镜像路由的 JS 服务与构建 CLI。
@@ -501,6 +530,11 @@ enum Commands {
     Secret {
         #[command(subcommand)]
         command: SecretCmd,
+    },
+    /// 运行期能力探针（REQ-U8）：bundle/worker/budget，CI 门禁用
+    Probe {
+        #[command(subcommand)]
+        command: ProbeCmd,
     },
     /// 直接执行 ts/js 脚本（注入后端全局；file / -e / --repl 三选一，缺省进 REPL）。
     #[command(group(clap::ArgGroup::new("exec_src").multiple(false)))]
@@ -867,6 +901,18 @@ fn to_command(cli: Cli) -> Command {
         Commands::Secret {
             command: SecretCmd::Open { key, config, value },
         } => Command::SecretOpen(SecretOpenArgs { key, config, value }),
+        Commands::Probe {
+            command:
+                ProbeCmd::Runtime {
+                    probes,
+                    format,
+                    allow_missing,
+                },
+        } => Command::Probe(ProbeArgs {
+            probes,
+            format,
+            allow_missing,
+        }),
         Commands::Exec {
             file,
             code,

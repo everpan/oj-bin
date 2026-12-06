@@ -26,6 +26,7 @@ pub mod migrate_cmd;
 pub mod mount_fetch;
 pub mod openapi_cmd;
 pub mod pack;
+pub mod probe_cmd;
 pub mod schema;
 pub mod secret_cmd;
 pub mod seed;

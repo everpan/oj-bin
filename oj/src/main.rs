@@ -92,6 +92,15 @@ pub async fn run_command(cmd: Command) -> i32 {
                 1
             }
         },
+        // probe 的 Err = 用法错（未知探针名 / 非法 --format）→ exit 2（clap 参数
+        // 错误语义，与契约退出码 0/1/3 错开；探针自身的 fail 走 Ok(1)）。
+        Command::Probe(a) => match oj::probe_cmd::run(a) {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!("oj probe: {e}");
+                2
+            }
+        },
         Command::OpenApi(a) => match oj::openapi_cmd::run(&a).await {
             Ok(code) => code,
             Err(e) => {

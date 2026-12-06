@@ -513,3 +513,34 @@ fn fixture_and_schema_diff_map_config_dir() {
         (Some("c.yaml"), None)
     );
 }
+
+#[test]
+fn probe_runtime_parse_names_format_and_allow_missing() {
+    // `probe runtime --format json worker`：子命令 + 具名探针 + json 格式。
+    let Command::Probe(a) = cmd(&["probe", "runtime", "--format", "json", "worker"]) else {
+        panic!()
+    };
+    assert_eq!(a.probes, ["worker"]);
+    assert_eq!(a.format.as_deref(), Some("json"));
+    assert!(a.allow_missing.is_empty());
+    // allow-missing 可重复；探针名多个。
+    let Command::Probe(a) = cmd(&[
+        "probe",
+        "runtime",
+        "budget",
+        "--allow-missing",
+        "channel",
+        "--allow-missing",
+        "cdp",
+    ]) else {
+        panic!()
+    };
+    assert_eq!(a.probes, ["budget"]);
+    assert_eq!(a.allow_missing, ["channel", "cdp"]);
+    // 无名 = 全量三探针（probes 空，runner 展开 registry）。
+    let Command::Probe(a) = cmd(&["probe", "runtime"]) else {
+        panic!()
+    };
+    assert!(a.probes.is_empty());
+    assert_eq!(a.format.as_deref(), None);
+}
