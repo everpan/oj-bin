@@ -74,7 +74,8 @@ impl ProbeOutcome {
 }
 
 /// 探针本体：同步裸跑（内部自建 current_thread runtime / 自管线程），不依赖
-/// config；腿内 assert 只作挂死护栏（deadline 到点即 panic，CI 视为用例失败）。
+/// config；腿内 assert 只作挂死护栏——panic 经 off_runtime 收敛为 fail verdict，
+/// 绝不外抛契约外退码。
 pub type ProbeFn = fn() -> ProbeOutcome;
 
 /// 探针注册表（顺序即全量运行的呈现顺序）。
@@ -233,13 +234,33 @@ async fn within_5s<F: std::future::Future>(fut: F) -> F::Output {
 /// 探针体跑在专用 OS 线程上：main 是 `#[tokio::main]`，run_command 在 runtime
 /// worker 线程分发，探针内部自建 runtime + block_on 会被「Cannot start a runtime
 /// from within a runtime」拒——线程隔离（与 exec_cmd 的 oj-exec 线程同型）。
-fn off_runtime<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
-    std::thread::Builder::new()
+/// 线程内 panic（含腿内 deadline assert / post 挂死护栏）在此收敛为 Err → fail
+/// verdict，绝不外抛为契约外退码（exit 101）。
+fn off_runtime<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+    let h = std::thread::Builder::new()
         .name("oj-probe".into())
         .spawn(f)
-        .expect("spawn probe thread")
-        .join()
-        .expect("probe thread panicked")
+        .map_err(|e| format!("spawn probe thread: {e}"))?;
+    // join 的 Err 即线程 panic 的 payload（catch_unwind 语义由 std 线程边界内建）。
+    h.join().map_err(|payload| {
+        let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = payload.downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "non-string payload".to_string()
+        };
+        format!("probe panicked: {msg}")
+    })
+}
+
+/// temp 目录清理守卫（含 unwind 路径）：作用域结束 / panic 均尽力 remove_dir_all。
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// InMemory Bridge 工厂（裸跑核心：无 config/插件/后端）。
@@ -275,19 +296,19 @@ fn loader_make(root: PathBuf, ts: bool) -> BridgeMake {
 fn probe_bundle() -> ProbeOutcome {
     let r = off_runtime(|| {
         let tmp = probe_dir("bundle");
+        let _g = TempDirGuard(tmp.clone());
         let file = tmp.join("bundle.js");
-        let r = bundle_leg(&tmp, &file);
-        let _ = std::fs::remove_dir_all(&tmp);
-        r
+        bundle_leg(&tmp, &file)
     });
     match r {
-        Ok((bytes, cold_ms)) => ProbeOutcome::pass(
+        Err(e) => ProbeOutcome::fail(serde_json::json!({}), e),
+        Ok(Ok((bytes, cold_ms))) => ProbeOutcome::pass(
             serde_json::json!({ "bytes": bytes, "cold_load_ms": cold_ms }),
             format!(
                 "≥3MB 单文件 ESM import 断言 boom()===42（cold_load_ms={cold_ms}，耗时只记不判）"
             ),
         ),
-        Err((bytes, e)) => ProbeOutcome::fail(serde_json::json!({ "bytes": bytes }), e),
+        Ok(Err((bytes, e))) => ProbeOutcome::fail(serde_json::json!({ "bytes": bytes }), e),
     }
 }
 
@@ -334,9 +355,10 @@ fn bundle_leg(root: &std::path::Path, file: &std::path::Path) -> Result<(u64, u6
 fn probe_worker() -> ProbeOutcome {
     let r = off_runtime(|| {
         let tmp = probe_dir("worker");
+        let _g = TempDirGuard(tmp.clone());
         let echo = tmp.join("echo.js");
         let hang = tmp.join("hang.js");
-        let r = (|| -> Result<(Vec<&'static str>, u64, usize), String> {
+        (|| -> Result<(Vec<&'static str>, u64, usize), String> {
             std::fs::write(
                 &echo,
                 "globalThis.onmessage = (e) => { postMessage({ echo: e.message.x }); };\n",
@@ -441,15 +463,13 @@ fn probe_worker() -> ProbeOutcome {
             small.shutdown_join();
             drop(rt);
             Ok(legs)
-        })();
-        let _ = std::fs::remove_dir_all(&tmp);
-        r
+        })()
     });
     let (failed, budget_ms, live_after) = match r {
-        Ok(v) => v,
-        Err(e) => {
-            return ProbeOutcome::fail(serde_json::json!({}), e);
-        }
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => return ProbeOutcome::fail(serde_json::json!({}), e),
+        // off_runtime Err = 探针线程 panic（挂死护栏 assert 等）→ fail verdict。
+        Err(e) => return ProbeOutcome::fail(serde_json::json!({}), e),
     };
     let legs_passed = 4 - failed.len();
     let metrics = serde_json::json!({
@@ -472,8 +492,9 @@ fn probe_worker() -> ProbeOutcome {
 fn probe_budget() -> ProbeOutcome {
     let r = off_runtime(|| {
         let tmp = probe_dir("budget");
+        let _g = TempDirGuard(tmp.clone());
         let task = tmp.join("tasks").join("task_hang.js");
-        let r = (|| -> Result<u64, String> {
+        (|| -> Result<u64, String> {
             std::fs::create_dir_all(task.parent().expect("parent"))
                 .map_err(|e| format!("mkdir tasks: {e}"))?;
             std::fs::write(
@@ -521,16 +542,15 @@ fn probe_budget() -> ProbeOutcome {
             }
             pool.shutdown_and_join();
             out
-        })();
-        let _ = std::fs::remove_dir_all(&tmp);
-        r
+        })()
     });
     match r {
-        Ok(killed_within_ms) => ProbeOutcome::pass(
+        Ok(Ok(killed_within_ms)) => ProbeOutcome::pass(
             serde_json::json!({ "budget_ms": 100, "killed_within_ms": killed_within_ms }),
             "100ms 任务级预算杀掉死等 loop_body（注册表 Failed 含 timeout (100ms)）",
         ),
-        Err(e) => ProbeOutcome::fail(serde_json::json!({ "budget_ms": 100 }), e),
+        Ok(Err(e)) => ProbeOutcome::fail(serde_json::json!({ "budget_ms": 100 }), e),
+        Err(e) => ProbeOutcome::fail(serde_json::json!({}), e),
     }
 }
 

@@ -38,6 +38,47 @@ fn t_skip() -> ProbeOutcome {
     out_skip()
 }
 
+/// 必然 panic 的假探针（走真探针同款 off_runtime 隔离）：panic → fail verdict，
+/// runner 走完不外抛。
+fn t_panic() -> ProbeOutcome {
+    let o = off_runtime(|| panic!("boom-in-probe"));
+    match o {
+        Err(e) => ProbeOutcome::fail(serde_json::json!({}), e),
+        Ok(()) => ProbeOutcome::pass(serde_json::json!({}), "unreachable"),
+    }
+}
+
+/// 退出码总映射（契约逐字）：全 pass → 0；任一 fail → 1；skip 未豁免 → 3；
+/// skip 被 allow-missing 豁免 → 0。
+#[test]
+fn exit_code_mapping() {
+    let defs = [("a", t_pass as ProbeFn), ("b", t_fail), ("c", t_skip)];
+    assert_eq!(run_defs(&defs, &["a".to_string()], &[], "json").0, 0);
+    assert_eq!(run_defs(&defs, &["b".to_string()], &[], "json").0, 1);
+    assert_eq!(run_defs(&defs, &["c".to_string()], &[], "json").0, 3);
+    assert_eq!(
+        run_defs(&defs, &["c".to_string()], &["c".to_string()], "json").0,
+        0
+    );
+}
+
+/// 探针线程 panic（含腿内 deadline assert）→ fail verdict + detail 带 panic 摘要，
+/// runner 走完后续探针，退码落在契约内（1）。
+#[test]
+fn probe_panic_maps_to_fail_verdict() {
+    let defs = [("a", t_panic as ProbeFn), ("b", t_pass)];
+    let (code, out) = run_defs(&defs, &[], &[], "json");
+    assert_eq!(code, 1);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["results"][0]["verdict"], "fail");
+    let detail = v["results"][0]["detail"].as_str().unwrap();
+    assert!(!detail.is_empty());
+    assert!(detail.contains("boom-in-probe"), "{detail}");
+    assert_eq!(v["results"][1]["verdict"], "pass", "runner 应走完后续探针");
+    assert_eq!(v["summary"]["fail"], 1);
+    assert_eq!(v["summary"]["pass"], 1);
+}
+
 /// 退出码映射：全 pass → 0。
 #[test]
 fn exit_code_all_pass_zero() {
