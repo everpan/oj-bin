@@ -16,6 +16,20 @@
 
 详见 `docs/devkit/README.md`「版本同步要求」。
 
+## v0.1.149（未发布）
+
+**engine worker 全量内置 P0（上游需求包 `oj-office/docs/18`，设计
+`docs/superpowers/specs/2026-12-06-engine-inruntime-design.md`）**：
+
+- `oj probe runtime` 能力探针子命令（REQ-U8）：probe-worker / probe-budget / probe-bundle 先行，
+  逐项 pass/fail/量测值，迁移各阶段可独立验证。
+- V8 worker isolate 通用执行体（REQ-U2）：`new Worker(spec, {heapLimitBytes, budgetMs})` 常驻
+  isolate 池（默认 maxWorkers=2，超限显式抛错）；JSON+ArrayBuffer 消息传递；per-isolate 堆上限
+  与任务级预算超时回收；崩溃隔离不触主进程。
+- 任务级看门狗预算（REQ-U6）：long 任务可声明 budget，分钟级转换不再被池级 5s 闸杀。
+- 自包含 ESM bundle 约定（REQ-U1）：`<root>/bundles/` 目录 + module_scan 排除 + probe-bundle
+  计时（loader 对单文件 ESM 的支持 v0.1.x 已具备，本版仅补约定与探针）。
+
 ## v0.1.148（2026-11-29）
 
 **上游 REQ-G/REQ-H**（下游需求包 `oj-s3-browser/docs/upstream/`）+ 评审修复轮二遗留
