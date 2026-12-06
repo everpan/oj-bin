@@ -265,6 +265,13 @@ fn spawn_worker(mgr: &WorkerManager, entry: &Path) -> u64 {
     mgr.spawn(entry, None).expect("worker spawn")
 }
 
+/// 统一 5s 上界（brief deadline 纪律，评审 R1）：结果不落定要 fail 而非挂死。
+async fn within_5s<F: std::future::Future>(fut: F) -> F::Output {
+    tokio::time::timeout(Duration::from_secs(5), fut)
+        .await
+        .expect("future did not settle within 5s")
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn spawn_reply_roundtrip() {
     let mgr = WorkerManager::new(make_bridge(), work_limits(2000, 60_000, 1 << 20, 2));
@@ -273,7 +280,7 @@ async fn spawn_reply_roundtrip() {
     let ticket = mgr
         .post(id, json_payload(serde_json::json!({ "x": 1 })), None)
         .expect("post");
-    let reply = ticket.result().await.expect("reply");
+    let reply = within_5s(ticket.result()).await.expect("reply");
     assert_eq!(reply.json, serde_json::json!({ "echo": 1 }));
     mgr.shutdown_join();
 }
@@ -297,7 +304,7 @@ async fn post_twice_before_settle_is_busy() {
         ),
         "在途再 post 应 Busy"
     );
-    let reply = t1.result().await.expect("first reply");
+    let reply = within_5s(t1.result()).await.expect("first reply");
     assert_eq!(reply.json, serde_json::json!({ "echo": 1 }));
     mgr.shutdown_join();
 }
@@ -313,7 +320,9 @@ async fn budget_kill_yields_kind_budget_and_frees_slot() {
     let ticket = mgr
         .post(id, json_payload(serde_json::json!({ "x": 1 })), None)
         .expect("post");
-    let err = ticket.result().await.expect_err("budget kill 应回错误信封");
+    let err = within_5s(ticket.result())
+        .await
+        .expect_err("budget kill 应回错误信封");
     assert_eq!(
         err.kind,
         ErrorKind::Budget,
@@ -362,8 +371,7 @@ async fn terminate_rejects_inflight_with_kind_terminated() {
         .post(id, json_payload(serde_json::json!({ "x": 1 })), None)
         .expect("post");
     mgr.terminate(id);
-    let err = ticket
-        .result()
+    let err = within_5s(ticket.result())
         .await
         .expect_err("terminate 应回错误信封给在途工单");
     assert_eq!(err.kind, ErrorKind::Terminated, "{err:?}");
@@ -398,7 +406,7 @@ async fn overweight_rejected_at_post() {
     let ticket = mgr
         .post(id, json_payload(serde_json::json!({ "x": 7 })), None)
         .expect("post after overweight reject");
-    let reply = ticket.result().await.expect("reply");
+    let reply = within_5s(ticket.result()).await.expect("reply");
     assert_eq!(reply.json, serde_json::json!({ "echo": 7 }));
     mgr.shutdown_join();
 }
@@ -436,7 +444,7 @@ async fn sweep_generation_keeps_current_kills_old() {
     let ticket = mgr
         .post(cur, json_payload(serde_json::json!({ "x": 9 })), None)
         .expect("post to current-generation worker");
-    let reply = ticket.result().await.expect("reply");
+    let reply = within_5s(ticket.result()).await.expect("reply");
     assert_eq!(reply.json, serde_json::json!({ "echo": 9 }));
     mgr.shutdown_join();
 }
@@ -452,8 +460,7 @@ async fn no_reply_at_boundary_yields_handler_error() {
     let ticket = mgr
         .post(id, json_payload(serde_json::json!({ "x": 1 })), None)
         .expect("post");
-    let err = ticket
-        .result()
+    let err = within_5s(ticket.result())
         .await
         .expect_err("无回包应落 handler 错误信封");
     assert_eq!(err.kind, ErrorKind::Handler, "{err:?}");
@@ -463,7 +470,7 @@ async fn no_reply_at_boundary_yields_handler_error() {
     let t2 = mgr
         .post(id, json_payload(serde_json::json!({ "x": 2 })), None)
         .expect("second post 应成功（busy 已释放）");
-    let err2 = t2.result().await.expect_err("第二条同样无回包");
+    let err2 = within_5s(t2.result()).await.expect_err("第二条同样无回包");
     assert_eq!(err2.kind, ErrorKind::Handler, "{err2:?}");
     mgr.shutdown_join();
 }
@@ -492,21 +499,81 @@ async fn recv_cap_overflow_drops_excess() {
     let ticket = mgr
         .post(id, json_payload(serde_json::json!({ "x": 0 })), None)
         .expect("post");
-    let reply = ticket.result().await.expect("首条回包进工单");
+    let reply = within_5s(ticket.result()).await.expect("首条回包进工单");
     assert_eq!(reply.json, serde_json::json!({ "i": 0 }));
     let t1 = mgr.recv(id).expect("recv ticket #1");
     assert_eq!(
-        t1.next().await.expect("recv #1").json,
+        within_5s(t1.next()).await.expect("recv #1").json,
         serde_json::json!({ "i": 1 })
     );
     let t2 = mgr.recv(id).expect("recv ticket #2");
     assert_eq!(
-        t2.next().await.expect("recv #2").json,
+        within_5s(t2.next()).await.expect("recv #2").json,
         serde_json::json!({ "i": 2 })
     );
     // 超 cap 的 #3：200ms 有界等待内不再出现（丢弃，不 panic 不悬挂）。
     let t3 = mgr.recv(id).expect("recv ticket #3");
     let drained = tokio::time::timeout(Duration::from_millis(200), t3.next()).await;
     assert!(drained.is_err(), "超 cap 回包应被丢弃，实际 {drained:?}");
+    mgr.shutdown_join();
+}
+
+/// 评审 R1 钉子：post 后不调 result() 直接弃置 ticket → Drop 守卫 mark_cancel
+/// 同步归还记账。无守卫时「completed-never-taken」槽位滞留字节，post2 必 Overweight——
+/// 测试据此判别（cap=16，两条 7B 工单必超）。
+#[tokio::test(flavor = "current_thread")]
+async fn dropped_ticket_releases_inflight_budget() {
+    let mgr = WorkerManager::new(
+        make_bridge(),
+        WorkLimits {
+            max_workers: 2,
+            budget: Duration::from_millis(2000),
+            max_message_bytes: 1 << 20,
+            max_slab_bytes: 16,
+            idle_ttl: Duration::from_secs(60),
+            default_heap: None,
+        },
+    );
+    let entry = write_entry(ECHO_ENTRY);
+    let id = spawn_worker(&mgr, &entry);
+    let t1 = mgr
+        .post(id, json_payload(serde_json::json!({ "x": 1 })), None)
+        .expect("post #1");
+    drop(t1); // 弃置：不调 result() —— mark_cancel 同步归还记账
+    // post2 可能撞上首条在途的 busy：有界重试；Overweight = 守卫未归还记账，判负。
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let t2 = loop {
+        match mgr.post(id, json_payload(serde_json::json!({ "x": 2 })), None) {
+            Ok(t) => break t,
+            Err(PostError::Busy) => {}
+            Err(e) => panic!("弃置守卫应归还记账，post2 被拒: {e:?}"),
+        }
+        assert!(Instant::now() < deadline, "post2 never accepted within 5s");
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    let reply = within_5s(t2.result()).await.expect("post2 reply");
+    assert_eq!(reply.json, serde_json::json!({ "echo": 2 }));
+    mgr.shutdown_join();
+}
+
+/// 评审 R1 钉子：回包与 handler 异常共存 → first-result-wins，真实回包保留、
+/// 错误丢弃；错误不杀 isolate，worker 可续收。
+#[tokio::test(flavor = "current_thread")]
+async fn reply_wins_over_handler_error() {
+    let mgr = WorkerManager::new(make_bridge(), work_limits(2000, 60_000, 1 << 20, 2));
+    let entry = write_entry(
+        "onmessage = (e) => { postMessage({echo: e.message.x}); throw new Error(\"boom\"); };",
+    );
+    let id = spawn_worker(&mgr, &entry);
+    let ticket = mgr
+        .post(id, json_payload(serde_json::json!({ "x": 3 })), None)
+        .expect("post");
+    let reply = within_5s(ticket.result()).await.expect("真实回包应保留");
+    assert_eq!(reply.json, serde_json::json!({ "echo": 3 }));
+    let t2 = mgr
+        .post(id, json_payload(serde_json::json!({ "x": 4 })), None)
+        .expect("second post");
+    let reply2 = within_5s(t2.result()).await.expect("post2 reply");
+    assert_eq!(reply2.json, serde_json::json!({ "echo": 4 }));
     mgr.shutdown_join();
 }

@@ -640,11 +640,18 @@ impl WorkerManager {
         if core.dead.load(Ordering::SeqCst) {
             return Err(PostError::Dead(dead_error(core)));
         }
-        if core.busy.load(Ordering::SeqCst) {
+        // busy 门禁原语级成立（评审 R1）：CAS false→true，输家即 Busy——「处理中
+        // 再 post → Busy」不依赖任何 check-then-act 窗口。
+        if core
+            .busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
             return Err(PostError::Busy);
         }
         let len = payload_len(&payload);
         if len > self.limits.max_message_bytes {
+            core.busy.store(false, Ordering::SeqCst);
             return Err(PostError::Overweight(env(
                 ErrorKind::Overweight,
                 format!(
@@ -654,12 +661,12 @@ impl WorkerManager {
             )));
         }
         let seq = core.slab.post(&payload).map_err(|b| {
+            core.busy.store(false, Ordering::SeqCst);
             PostError::Overweight(env(
                 ErrorKind::Overweight,
                 format!("worker slab over budget (got={}, limit={})", b.got, b.limit),
             ))
         })?;
-        core.busy.store(true, Ordering::SeqCst);
         *core.last_active.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
         if core
             .tx
@@ -679,8 +686,7 @@ impl WorkerManager {
             )));
         }
         Ok(PostTicket {
-            slab: core.slab.clone(),
-            seq,
+            inner: Some((core.slab.clone(), seq)),
         })
     }
 
@@ -806,16 +812,27 @@ impl Drop for WorkerManager {
 // ===== 拉取式结果 ticket（无 waker 轮询退避，Drop = mark_cancel）=====
 
 /// post 的结果句柄：`result(self)` 消费 ticket 返回 future；future 持 (slab Arc, seq)，
-/// **future 的 Drop 执行 mark_cancel**（FfiGuard 语义）；ticket 自身无 Drop。
+/// **future 的 Drop 执行 mark_cancel**（FfiGuard 语义）。ticket 自身 Drop = 弃置守卫
+/// （评审 R1）：不调 result() 直接丢弃 → mark_cancel 归还记账——防「completed-never-
+/// taken 槽位」滞留字节。双层守卫不冲突：result() 经 inner.take() 拆弹，ticket Drop
+/// 随即 no-op；mark_cancel 对已完成/已取走槽位也是无害 no-op。
 pub struct PostTicket {
-    slab: Arc<WorkSlab>,
-    seq: u64,
+    /// Some((slab, seq)) = 未消费；result() 消费后置 None（Drop 不再取消）。
+    inner: Option<(Arc<WorkSlab>, u64)>,
+}
+
+impl Drop for PostTicket {
+    fn drop(&mut self) {
+        if let Some((slab, seq)) = self.inner.take() {
+            slab.mark_cancel(seq);
+        }
+    }
 }
 
 impl std::fmt::Debug for PostTicket {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PostTicket")
-            .field("seq", &self.seq)
+            .field("seq", &self.inner.as_ref().map(|(_, seq)| seq))
             .finish()
     }
 }
@@ -832,11 +849,12 @@ impl Drop for PostGuard {
 }
 
 impl PostTicket {
-    pub fn result(self) -> impl Future<Output = Result<Reply, ErrorEnvelope>> {
-        let guard = PostGuard {
-            slab: self.slab,
-            seq: self.seq,
-        };
+    pub fn result(mut self) -> impl Future<Output = Result<Reply, ErrorEnvelope>> {
+        let (slab, seq) = self
+            .inner
+            .take()
+            .expect("PostTicket::result on consumed ticket");
+        let guard = PostGuard { slab, seq };
         async move {
             let mut polls: u32 = 0;
             loop {
@@ -932,6 +950,8 @@ fn finalize_death(core: &Arc<WorkerCore>, live: &AtomicUsize, env_: ErrorEnvelop
     if !core.dead.swap(true, Ordering::SeqCst) {
         live.fetch_sub(1, Ordering::SeqCst);
     }
+    // 退出路径契约（评审 R1）：busy 一律还原 false（dead 门禁先行，此处为语义完备）。
+    core.busy.store(false, Ordering::SeqCst);
     if !core.finalized.swap(true, Ordering::SeqCst) {
         let snapshot = dead_error(core);
         core.slab.broadcast_dead(snapshot);
@@ -1079,7 +1099,10 @@ async fn worker_main(
     // 4) driver 装载（常量代码，无需武装）。
     let drv_spec = match deno_core::ModuleSpecifier::parse(WORKER_DRIVER_SPEC) {
         Ok(s) => s,
-        Err(e) => return env(ErrorKind::Crashed, format!("worker driver spec: {e}")),
+        Err(e) => {
+            drain_after_kill(&mut rt).await;
+            return env(ErrorKind::Crashed, format!("worker driver spec: {e}"));
+        }
     };
     {
         let loaded: Result<(), deno_core::error::CoreError> = async {
@@ -1103,6 +1126,7 @@ async fn worker_main(
     let src = match transpile::cached_transpile(&entry) {
         Ok(s) => s,
         Err(e) => {
+            drain_after_kill(&mut rt).await;
             let msg = format!("worker entry compile: {e}");
             let _ = report.send(Err(msg.clone()));
             return env(ErrorKind::Crashed, msg);
@@ -1111,6 +1135,7 @@ async fn worker_main(
     let spec = match versioned_specifier(&entry) {
         Ok(s) => s,
         Err(e) => {
+            drain_after_kill(&mut rt).await;
             let msg = format!("worker entry spec: {e}");
             let _ = report.send(Err(msg.clone()));
             return env(ErrorKind::Crashed, msg);
@@ -1148,6 +1173,7 @@ async fn worker_main(
     }
     // spawn 调用者已放弃（超时/丢弃）→ 不再上岗。
     if report.send(Ok(())).is_err() {
+        drain_after_kill(&mut rt).await;
         return env(
             ErrorKind::Terminated,
             "worker startup abandoned (spawn caller gone)",
@@ -1234,21 +1260,13 @@ async fn worker_main(
                     let _ = core.recv.push(payload);
                 }
             }
-            // handler 异常（driver 已 catch）：信封 kind=handler，worker 存活。
-            if let Some(m) = handler_err {
-                core.slab.complete(seq, Err(env(ErrorKind::Handler, m)));
-            } else {
-                // 消息边界兜底（评审修复）：handler 正常返回但无回包 → 工单以
-                // kind=handler 拒绝，不悬挂 PostTicket；complete_if_pending 不覆写
-                // 回包已写入的真实结果。
-                core.slab.complete_if_pending(
-                    seq,
-                    Err(env(
-                        ErrorKind::Handler,
-                        "worker handler returned without postMessage",
-                    )),
-                );
-            }
+            // handler 异常（driver 已 catch）或无回包（评审修复）：以 kind=handler
+            // 信封补完成，不悬挂 PostTicket。first-result-wins（评审 R1）——
+            // complete_if_pending 不覆写真实回包已写入的结果。
+            let msg = handler_err
+                .unwrap_or_else(|| "worker handler returned without postMessage".to_string());
+            core.slab
+                .complete_if_pending(seq, Err(env(ErrorKind::Handler, msg)));
         }
         core.busy.store(false, Ordering::SeqCst);
         *core.last_active.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
