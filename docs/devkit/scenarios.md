@@ -5558,3 +5558,113 @@ async function uploadPart(key: string, uploadId: string, partNumber: number, chu
 要点：① 是部署配置（零代码、字节不过宿主），② 是运行时兜底（字节过宿主，吞吐受宿主
 网卡约束）；key 全程用**原始逻辑 key**（中文/`%` 直接写，v0.1.148 起全 API 统一口径，
 勿 `encodeURIComponent`）；代理体积上限同直传路由 `server.blob_upload_max_bytes`。
+
+## 场景 86：`oj probe runtime` 接入 CI 的配方（v0.1.149，REQ-U8）
+
+发布/升级流水线里加一道机器可判的能力门禁：探针**裸跑**（无 config、无插件、无后端），
+CI 容器里直接可跑，不需要业务工程目录。
+
+```yaml
+# GitHub Actions / 任意 CI 同形
+- name: oj runtime capability gate
+  run: |
+    ./bin/oj probe runtime --format json > probe.json
+    code=$?
+    # 退码契约（冻结，直接分流，勿解析 stdout 文案）：
+    #   0 = 全过 ｜ 1 = 任一 fail ｜ 3 = 任一未豁免 skip ｜ 2 = 用法错（clap/未知探针名/非法 --format）
+    case $code in
+      0) echo "gate pass" ;;
+      1) echo "gate FAIL";  cat probe.json; exit 1 ;;
+      3) echo "gate SKIP（未豁免）"; cat probe.json; exit 1 ;;
+      *) echo "usage error"; exit 1 ;;
+    esac
+```
+
+JSON 消费（**只按 `verdict` 分流**——`probe`/`verdict`/`metrics`/`detail` 四个键名冻结，
+`metrics` 内键随探针演进，勿做等值断言）：
+
+```js
+// Node 侧消费 probe.json
+const line = require("fs").readFileSync("probe.json", "utf8");
+const { results, summary } = JSON.parse(line);        // stdout 单行
+for (const r of results) {
+  if (r.probe === "worker" && r.verdict !== "pass") {
+    // verdict ∈ pass|fail|skip（字面量冻结）；detail 是人读一句话
+    console.error(`worker probe ${r.verdict}: ${r.detail}`);
+  }
+}
+if (summary.fail > 0 || summary.skip > 0) process.exit(1);
+```
+
+**常见坑**：
+
+- 退码 3 别当成功放行——skip = 该机器上结论未知（未来环境依赖探针先例：缺 Chrome 即
+  skip，勿假绿）；确要豁免某探针显式 `--allow-missing <probe>`，别改脚本吞退码。
+- `--format json` 时诊断走 stderr、stdout 只有一行——按行解析前别把日志混进 stdout。
+- 探针名没有 `probe-` 前缀：是 `oj probe runtime bundle`（设计文档里的 probe-bundle 是
+  内部名），未知名直接退码 2。
+
+## 场景 87：worker 转换任务模式骨架（`post`/`recv`/预算/按 kind 重试，v0.1.149 P0）
+
+**当前可用范围（P0 披露，必读）**：Worker 面**未接线 serve/exec**——本骨架是 P0 冻结的
+目标契约形状（接线落地即按此生效），经 `oj probe runtime worker` 验证；现在在生产
+handler 里 `new Worker` 会抛 `worker plane not configured`。CI 验收先用场景 86。
+
+主侧消费骨架（转换类作业：单笔工单、按 kind 分流重试）：
+
+```ts
+// 每个常驻消费形态占一个 max_workers 名额（默认 2）——容量按形态数规划
+const w = new Worker("./convert-worker", {
+  heapLimitBytes: 256 * 1024 * 1024,   // 缺省 = server.js_heap_limit_bytes；下限 32MiB
+  budgetMs: 30_000,                    // 缺省预算；单笔可覆盖（见 post）
+});
+
+async function convertOne(doc: { blobKey: string }) {
+  try {
+    // resolve = worker 首条回报：纯 JSON 回消息本体，带字节回 {message, bytes}
+    const r = await w.post({ op: "convert", blobKey: doc.blobKey }, {
+      budgetMs: 60_000,                          // 本笔预算覆盖（非法值回落缺省）
+      bytes: chunkPayload,                        // 大载荷走 bytes 通道（Uint8Array/ArrayBuffer）
+    });
+    return r;
+  } catch (e) {
+    // 错误信封 {error:true, kind, message, data?}——kind 是唯一判别字段
+    switch (e.kind) {
+      case "handler":                            // worker 存活，可重试
+        return retryOnce(doc);
+      case "busy":                               // 上一笔未落定（并发 post 撞闸）
+        await boundedBackoff();                  // 有界重试，或消费方自己排队（框架不排队）
+        return convertOne(doc);
+      case "overweight":                         // 载荷/回包超 max_message_bytes 或缓冲超 max_slab_bytes
+        throw new Error(`payload too large: ${doc.blobKey}`);   // 分块或调大闸
+      case "budget": case "oom": case "crashed": // isolate 已毒化——须重建
+      case "terminated":
+        throw e;                                 // 上层 new Worker 重建（唯一入口，不自动补员）
+    }
+  }
+}
+w.onerror = (e) => { /* 只收死亡类 oom/crashed/terminated；重建决策点 */ };
+// 多条回报形态：post resolve 首条，后续 await w.recv() 逐条拉（worker 同一次处理内多次 postMessage）
+```
+
+worker 侧骨架：
+
+```ts
+// src/<module>/convert-worker.ts —— spec 不写扩展名（.ts/.js 双候选）
+onmessage = async (e) => {                 // e = { message, bytes? }
+  const out = await doConvert(e.message, e.bytes);
+  postMessage({ ok: true, blobKey: out.key });   // 首条 → resolve 主侧 post()
+};
+// 注意：postMessage 只能在处理期内调；异常直接抛（宿主落 kind=handler，worker 存活）
+```
+
+**常见坑**：
+
+- spec 别写扩展名（`"./convert-worker"`）——写了在 release/dist 形态逐字解析必 404。
+- worker 代码钉死构造时刻：改代码生效 = 重建 `new Worker`（热重载不波及已存 worker）。
+- Map/Set/Date 别塞进消息（诚实版结构化克隆：JSON + bytes 双通道，其余不承诺）；无
+  transferable（拷贝语义）。
+- worker 里 db/kv/blob 是**系统作用域**（不继承 handler 租户）——归属 id 进消息参数，
+  结果落 blob key，勿在 worker 里做按租户的数据操作。
+- `w.terminate()` 即时收敛（在途工单落 kind=terminated）；terminate 后同句柄 post/recv
+  报 terminated（非 crashed）。

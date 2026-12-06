@@ -488,6 +488,13 @@ oj（only-js）是一个低代码后端框架：你用 JS/TS 写 handler，框�
 | deleteBatch 里有 key 明明不存在却 ok:true | 删除是**幂等**的（与 `blob.del` 一致）——不存在 = 成功；靠 `ok:false` 判断「删除前是否存在」不成立，用 `metadata`（v0.1.147） |
 | 中文/`%` key 写入后 list 拿到却读不到/删不掉 | v0.1.147 及之前 s3 后端 put/list 面与签名面编码口径分裂；**v0.1.148 起全部 blob API 统一用原始逻辑 key**——直接写中文/空格/`%`，勿自行 `encodeURIComponent`；旧双重编码物理对象不会被新口径解析到，重传即可（v0.1.148） |
 | 浏览器分片直传被 CSP / CORS / http 强制升级拦截 | 二选一：① 配 `server.content_security_policy.connect_src_append` 放行存储源（`upgrade_insecure_requests: false` 去升级指令）；② 改打同源代理 `PUT {base}/blob/{key}/part?uploadId=&partNumber=`（宿主预签并转发，回 `{etag}`；local 后端 501）（v0.1.148） |
+| `new Worker("./x.ts")` 写了扩展名，dev 好使 release 404 | worker spec **别写扩展名**：`new Worker("./convert-worker")`——loader 按 `.ts`→`.js` 候选探测，dev/release 双形态零改写；写了扩展名则**逐字解析**（`oj build` 只改写 import 语句 specifier、不改字符串字面量），release/dist 形态下 `"./x.ts"` 必 404（v0.1.149） |
+| 改了 worker 代码没生效 | worker 代码**钉死构造时刻**（`?v=<mtime>` 快照）：dev 热重载不波及已存 worker——重建 = **`new Worker`**（唯一入口，不自动补员）；`work:` 的 `idle_ttl_secs` 只回收空闲者，不等它救（v0.1.149） |
+| `w.post` 第二笔撞 busy，`try { w.post(...) }` 却抓不到 | busy 是 **Promise reject（异步）不是同步 throw**——必须 `await` + catch。处理深度 1：上一笔未落定再 post 即 busy，「见回包立刻下一笔」的串行消费不撞，两笔并发 post 必有一笔撞；按 kind=busy 有界重试或消费方自己排队（框架不排队）（v0.1.149） |
+| handler 抛错/超时了 `w.onerror` 却没触发 | onerror **只收死亡类**（oom/crashed/terminated）；handler/busy/overweight 走 post/recv 的 reject（信封 `{error:true,kind,message,data?}`，按 kind 分流：handler 可重试、budget/oom/crashed/terminated 须重建）（v0.1.149） |
+| 大 ArrayBuffer 过通道被拒 kind=overweight | 通道字节**双闸双向**：单条消息（载荷**与回包**同闸）超 `work.max_message_bytes`（默认 128MiB）、回报缓冲在途总字节超 `work.max_slab_bytes`（默认 256MiB）都落 overweight——分块走 `bytes`（Uint8Array/ArrayBuffer）或调大闸（v0.1.149） |
+| CI 里 `oj probe runtime` 退码非 0 不知道哪来的 | 退码契约冻结：**0=全过 / 1=任一 fail / 3=任一未豁免 skip / 2=用法错**（clap 参数错误、未知探针名、非法 `--format`）——CI 门禁直接按退码分流，勿解析 stdout 文案；`--format json` 单行、只按 `verdict` 分流（metrics 键不冻结）；skip 要放行须显式 `--allow-missing <probe>`（v0.1.149） |
+| 在生产 handler 里调 `new Worker` 报 `worker plane not configured` | **P0 披露**：Worker 面当前未接线 serve/exec——v0.1.149 只交付契约形状（经 `oj probe runtime worker` 与单测验证），`oj serve`/`oj exec` 里 `new Worker` 现抛该错、`work:` 配置段已解析未消费；别在生产 handler 里调，等装配接线落地（v0.1.149） |
 | blob 全部细节（配置/动态注册/分片/预签名/错误码表/MinIO 配方） | 已收敛进独立单册 `blob-guide.md`（随 devkit 发布）——本表只留高频陷阱，逐 API 语义以其为准（v0.1.147） |
 
 ## 手册

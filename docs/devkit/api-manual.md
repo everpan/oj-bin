@@ -1111,6 +1111,7 @@ const n = await db.exec("update user set name = ? where id = ?", ["b", 1]);
 | `Mail(key)` / `mail` | 邮件投递（`smtp:` 段 + `oj-mail` 插件启用）：`send / sendSync / enqueue / result / sendRaw`，见下「mail」 |
 | `axis(name)` | 泛型插件轴调用面（v0.1.54）：`axis("cache").get("k")`；未知轴抛错并列出可用轴名，见下「axis(name)」 |
 | `predict.run(opts)` | 预测执行合规网关（v0.1.145，REQ-PREDICT；`predict:` 段 + 预测引擎插件启用）：宿主侧三闸（dataScope 白名单 fail-closed / consent 静态授权表 / 引擎在位 + 有界超时 + ticket 回显契约），引擎轴装配期**收编**出 `axis()` 公开面——只可经网关触达；PREDICT_AUDIT/PREDICT_DENY 全程审计（零凭据、无 PQL 原文），见下「predict.run」 |
+| `new Worker(spec, opts?)` | **worker isolate 执行体**（v0.1.149 P0）：独立 OS 线程 + 独立 isolate 承载重计算/可能崩溃/超时的作业，拉取式消息（`post` resolve 首条回报 / `recv` 拉缓冲 / `terminate` / `onerror` 死亡类），错误信封按 `kind` 分流。**P0 披露：serve/exec 未接线**——当前 `new Worker` 抛 `worker plane not configured`，仅探针/测试可用，见下「Worker」 |
 | `LDAP(key)` / `ldap` | LDAP 目录查询与鉴证（`ldap:` 段 + oj-ldap 插件启用）。**v0.1.54 起 oj-ldap 迁移泛型轴**：JS 调用面为 `axis("ldap").bind/search/search_paged/whoami/compare`（见下「ldap」与「axis(name)」）；类型化 `ldap`/`LDAP` 全局为遗留双轨面 |
 | `Kafka(name)` / `RabbitMQ(name)` | 命名 MQ 客户端（`kafkas:`/`rabbits:` 段；未配置的名 → `undefined`；消费方法仅任务上下文，见下「命名 MQ 客户端与长任务」） |
 | `tasks.stopping() / tasks.sleep(ms)` | 长任务上下文：停机信号 + 等待原语（见下「命名 MQ 客户端与长任务」） |
@@ -2710,6 +2711,114 @@ cron 文件是**脚本式**的：到点整模块跑一次（顶层 await 即执�
 （`tasks.event_log.path`，超 `max_mb` 轮转 `.jsonl.1`）+ 1000 条环形缓冲；
 `logs` 端点从环形缓冲读。仅内存，无 MQ 后端接入（入 backlog）。
 
+### Worker —— worker isolate 执行体（v0.1.149 P0；serve/exec 未接线）
+
+> 何时读我：要把重计算/可能崩溃/可能超时的 JS 作业挪出请求 isolate（格式转换、渲染、
+> 大文件解析类作业），或要接 `oj probe runtime` 做 CI 门禁。设计依据见仓库
+> `docs/superpowers/specs/2026-12-06-engine-inruntime-design.md` §5.1/§5.9。
+
+**P0 交付面披露（必读）**：本版交付面为**探针与测试可用**——`WorkerManager` Rust API 与
+JS 面（`Worker` 类与错误信封）经 `oj probe runtime worker` 与单测验证；serve/exec 的
+`work:` 装配接线在后续任务——**当前 `oj serve` / `oj exec` 里 `new Worker` 抛
+`worker plane not configured`**，配置段 `work:` 已解析、未消费。本章描述的是 P0 冻结的
+目标契约形状（装配接线落地即按此生效），**不要在生产 handler 里调 `new Worker`**。
+
+一个 Worker = 一个常驻 isolate：独立 OS 线程 + 独立 `JsRuntime`（全套 bootstrap 全局与
+独立模块 loader）。per-isolate 堆上限 + 任务级预算超时回收 + 崩溃隔离——worker 内
+OOM/超时/panic 不触主进程，错误可取。
+
+**构造与消息面（拉取式）**：
+
+```ts
+const w = new Worker("./convert-worker", { heapLimitBytes: 256 * 1024 * 1024, budgetMs: 30_000 });
+const first = await w.post({ op: "convert", args: ["a.docx"] }); // resolve = worker 首条回报
+const next = await w.recv();                                     // 拉后续缓冲回报（无则挂起）
+w.onerror = (e) => { /* 死亡通告：kind ∈ oom/crashed/terminated */ };
+w.terminate();                                                   // 显式回收（即时收敛）
+```
+
+| 成员 | 签名 | 说明 |
+|---|---|---|
+| `constructor` | `new Worker(spec, {heapLimitBytes?, budgetMs?})` | spec 为**项目内本地路径、不写扩展名**（见下）；`heapLimitBytes` 缺省 = `server.js_heap_limit_bytes`，显式值（或该缺省值）< 32MiB 同步拒绝；`budgetMs` 为该 Worker 的缺省任务预算，缺省 = `work.budget_ms`（30s）。构造同步阻塞至 entry 装载回执（spawn 失败同步可见） |
+| `post` | `await w.post(msg, {budgetMs?, bytes?})` | 投递工单，resolve **首条回报**：纯 JSON 回报 resolve 为消息本体；带字节回报 resolve 为 `{message, bytes}`（bytes 是 Uint8Array）。`bytes` 传 ArrayBuffer/TypedArray 视图；`budgetMs` 只覆盖本笔工单预算（非法值回落 Worker 缺省）。**永不同步 throw**——门禁失败（busy/overweight/死亡）一律以错误信封 **reject** |
+| `recv` | `await w.recv()` | 拉取后续缓冲回报（无则挂起；worker 死亡则以信封 reject）。**无推送回调**——回报缓冲在 slab，主 isolate 是池化的（请求间隙归还池闲置），只能在当前已 checkout 的 isolate 内拉取消费 |
+| `onerror` | `w.onerror = (e) => {}` | **只收死亡类**（oom/crashed/terminated）；同一信封同时 reject 在途 post/recv。handler/busy/overweight 类**不经 onerror**，只走 reject/throw |
+| `terminate` | `w.terminate()` | 即时收敛：忙者（在跑脚本）跨线程 terminate 在跑 isolate、不等预算边界，在途工单落 kind=terminated；空闲者走唤醒收敛。terminate 后同句柄 post/recv 报 kind=terminated（非 crashed） |
+
+**spec 不写扩展名**：`new Worker("./convert-worker")`——loader 按 `.ts` → `.js` 候选序列
+探测（dev 命中 `.ts` 走转译、release 命中 `.js`），dev/release 双形态零改写；**写了扩展名
+则逐字解析**——release/dist 形态下 `"./x.ts"` 字面量必 404（`oj build` 只改写 import 语句
+specifier，不改字符串字面量）。解析锚点 = 调用方模块文件所在目录；仅限本地项目内路径
+（不接受 URL / 远程 mounts 形态）。worker 内相对/`#` 别名/裸导入沿用同一 loader 规则。
+
+**worker 侧形状**（worker 模块与主侧同一 bootstrap 全局；`db`/`kv`/`blob`/`log`/`crypto` 等
+非请求态全局可用）：
+
+```ts
+// convert-worker.ts
+onmessage = async (e) => {        // e = { message, bytes? }
+  const reply = await doConvert(e.message);
+  postMessage(reply);             // 首条 → resolve 主侧 post()；后续 → 进 recv() 缓冲
+};
+```
+
+- `postMessage(msg, bytes?)` 只能在 onmessage **处理期内**调用；处理期外报
+  `postMessage outside worker message handling`（抛出的 Error 带 `.kind` / `.envelope`，
+  可按 kind 分流，不必解析 message 字符串）。
+- onmessage 正常返回但没调 `postMessage` → 工单以 kind=handler（message =
+  `worker handler returned without postMessage`）落定；onmessage 抛异常同样落
+  kind=handler（message = 异常文本）——两者都**不杀 isolate**，worker 继续接单。
+- worker 内请求态全局（`http.user` / `finish` / `json.redirect` 等）为**抛错桩**
+  （`no request context in worker`），不做 undefined 静默。
+
+**错误信封与七 kind**：`{error:true, kind, message, data?}`——**kind 是唯一判别字段**
+（文案可演进、kind 不可改名）：业务靠 kind 区分「可重试」（handler）与「须重建」
+（budget/oom/crashed/terminated）：
+
+| kind | 触发 | 消费方处置 |
+|---|---|---|
+| `handler` | onmessage 抛异常 / 正常返回但未 postMessage | 可重试：worker 存活，直接再 post |
+| `budget` | 本笔工单超预算（`budgetMs` / `work.budget_ms`）到点回收 | 须重建：isolate 已毒化丢弃，名额即释 |
+| `oom` | 超过 `heapLimitBytes` 堆上限回收 | 须重建；调大堆或把大载荷改走 bytes 分块 |
+| `crashed` | 线程 panic / 消息不可序列化（循环引用）等 | 须重建；检查消息可 JSON 化 |
+| `terminated` | `w.terminate()`（含 terminate 后再 post/recv） | 重建 = `new Worker`（唯一入口，不自动补员） |
+| `overweight` | 消息/回包超 `max_message_bytes` 或缓冲超 `max_slab_bytes` | 分块（bytes 通道）或调大闸 |
+| `busy` | 上一笔工单未落定再 post（处理深度 1） | 有界重试或消费方自己排队 |
+
+busy 的实际行为务必分清：`w.post` **从不同步 throw**，busy 以 **Promise reject（异步）**
+上抛——「收到回包立刻 post 下一笔」的串行消费不会撞 busy；两笔并发 post（不等上一笔
+落定）必有一笔 busy。失败好过排队：批量排队由消费方承担，框架不排队。
+
+**配置 `work:` 段**（五个键；**P0 已解析、未消费**——serve/exec 装配接线落地前不生效）：
+
+```yaml
+work:
+  max_workers: 2            # 进程级 Worker 并发上限；超限报 worker limit reached (live=N, max=M)
+  budget_ms: 30000          # Worker 缺省任务预算（ms），w.post 可逐笔覆盖
+  max_message_bytes: 134217728   # 128MiB：单条消息字节上限（双向，见下）
+  max_slab_bytes: 268435456      # 256MiB：在途回报缓冲总字节预算
+  idle_ttl_secs: 300        # 空闲 Worker 回收 TTL
+```
+
+`max_message_bytes` 语义**双向**：工单载荷与回包同闸——回包超限时首条以 kind=overweight
+完成工单（消费方 reject 可见）、后续回包向 worker 侧 postMessage 抛 kind 信封。
+`max_message_bytes`/`max_slab_bytes` 是通道字节闸（ArrayBuffer backing store 不进堆上限
+账本，这是 heap guard 盲区的显式防线）。
+
+**限制清单（P0 冻结）**：
+
+- **诚实版结构化克隆**：JSON 走 serde_v8、`ArrayBuffer`/`Uint8Array` 走字节通道；
+  **Map/Set/Date 不承诺**（勿塞进消息）、无 transferable（字节通道是拷贝语义）。
+- **处理深度 1**：每 worker 串行邮箱，无并发工单；在途再 post → busy reject。
+- **worker 代码钉死构造时刻**（`?v=<mtime>` 快照）：dev 热重载不波及已存 worker——
+  改了 worker 代码要生效 = **重建 `new Worker`**。
+- **worker 内嵌套 `new Worker`** P0 不支持。
+- **worker 后端 = 系统作用域**：db/kv/blob 等全局与 task worker/cron 同级（非请求执行体
+  既有口径），**不继承创建者 handler 的租户上下文**——按用户隔离留在作业平面（归属 id 进
+  消息参数/结果走 blob key），勿在 worker 里做按租户的数据操作。
+- **可用范围（P0 披露）**：仅探针与测试可用——serve/exec 未接线，`new Worker` 现抛
+  `worker plane not configured`（§13 限制表）。
+
 ## 7. 响应信封与错误码
 
 > 何时读我：设计错误返回或排查非 200 时。
@@ -3993,6 +4102,52 @@ stderr，stdout 保持纯净）；`console.debug`/`warn`/`error` 与 `log.*`（z
 扩展名**（`import "./util.ts"`）；`import "../x"` 上跳出项目根即被拒。脚本放项目外
 （如 `/tmp/foo.ts`）则连 `./util.ts` 都导不了（解析上界 = 项目根）。
 
+### `oj probe runtime` —— 运行期能力探针（v0.1.149，REQ-U8；CI/发布门禁）
+
+不起服务、不读 config、不装插件：在当前机器上跑运行期能力探针，逐项给出
+pass/fail/skip 与量测值。给迁移/升级/发布流水线当机器可判的验收门禁用（探针结果可直接
+进 release notes）。
+
+```bash
+./bin/oj probe runtime                          # 全量三探针（registry 顺序）
+./bin/oj probe runtime bundle worker budget     # 指名跑（无 probe- 前缀）
+./bin/oj probe runtime --format json            # stdout 单行 JSON（CI 消费）
+./bin/oj probe runtime --allow-missing worker   # 豁免 worker 的 skip（不触发退码 3）
+```
+
+| 探针 | 内容 |
+|---|---|
+| `bundle` | 合成 3MB 级单文件自包含 ESM 冷加载（import 成功 + 计时） |
+| `worker` | worker isolate 三腿：死循环不影响主 loop / 超预算回收且错误可取 / OOM 回收且池可继续 |
+| `budget` | 任务级看门狗预算：长预算任务不被池级闸杀、超预算落 Failed |
+
+三探针全部**裸跑**（无 config、无插件、无后端，InMemory make，temp 目录合成输入，
+跑完尽力清理）——CI 里直接可用，不需要业务工程目录。
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `<probes>...` | 全量三个 | 探针名（`bundle`\|`worker`\|`budget`）；未知名报错（exit 2） |
+| `--format human\|json` | `human` | human = 逐行 `probe: verdict detail metrics` + summary 行；json = stdout **单行**（诊断走 stderr） |
+| `--allow-missing <probe>` | 无 | 可重复：列出的探针 skip 不再触发退出码 3（给未来环境依赖探针留的豁免口；P0 三探针裸跑用不上） |
+
+**退出码契约（冻结，CI 按它分流，勿解析 stdout 文案）**：
+
+| 退码 | 语义 |
+|---|---|
+| `0` | 全部 pass |
+| `1` | 任一探针 fail |
+| `2` | clap 参数错误 / 未知探针名 / 非法 `--format`（用法错，与探针结论错开） |
+| `3` | 任一探针 skip 且未被 `--allow-missing` 豁免 |
+
+`--format json` 的 stdout 单行 schema（**键名冻结**：`probe`/`verdict`/`metrics`/`detail`；
+`metrics` 内键随探针演进——**消费者只按 `verdict` 分流**，勿对 metrics 键做等值断言）：
+
+```json
+{"results":[{"probe":"worker","verdict":"pass","metrics":{...},"detail":"..."}],"summary":{"pass":3,"fail":0,"skip":0}}
+```
+
+CI 消费配方（只按 verdict 分流）见 `scenarios.md` 场景 86。
+
 ## 12. 运维要点
 
 > 何时读我：服务跑起来之后的证书/日志/排障/升级。
@@ -4236,6 +4391,15 @@ await db.query("select id from account where id = " + id, []);   // 禁止
 | `db.ddlDiff` 反向 DDL（U-14，v0.1.109；v0.1.112 加 rename/schema 定向；v0.1.113 REQ-09 剩余收口） | `{objectType:"table", name, from, to}` → `{diff, statements, warnings}`：结构化四维 diff（columns/constraints/indexes/foreignKeys × added/removed/changed）+ 有序可重放 statements（DROP：FK→约束→索引→列 → 列变更 → ADD → 约束/索引 → FK 最后；`from=null` → CREATE TABLE 主键内联）。**纯渲染零 DB I/O**，执行走 `db.exec` + `allow_ddl`。**缺省维度 = 不参与 diff；空数组 = DROP 全量**（省略 `indexes` 绝不生成 DROP INDEX 全家桶）。注入防线：标识符方言引号+翻倍（NUL/控制字符拒，不复用 charset 白名单）；verbatim 片段（nativeType/default/definition）拒含 `;`。方言差：pg 改类型 `USING col::type`；mysql 位置差 `AFTER`/`FIRST`（pg 无列位置 DDL → 忽略）；identity 翻转出 changed（field=`identity`）+ PG ADD/DROP IDENTITY（identity 为 pg-only，mysql 参数错误）；同名 changed 约束/索引/FK 先 DROP 再 ADD；mysql 约束 DROP 按类型（pk→DROP PRIMARY KEY / uq→DROP INDEX / ck→DROP CHECK）；建表路径 diff 同 alter 形状（四维 added/removed/changed）；列维度任一端缺省 = 不参与（不产全量 ADD/DROP COLUMN）；不生成序列对象。**列改名（REQ-13，v0.1.112）**：`to.columns[].previousName` 产单条 `RENAME COLUMN`（PG/MySQL 8.0+，改名不动数据，索引/约束成员自动跟随）——六类边界报错（from 找不到/一对多/目标冲突/占用旧名/两列互换/同名列跳过），`diff.columns.renamed` 恒在（含 `from`/`to`）；**不填 `previousName` 的同型一删一增 = 疑似改名 → `warnings`**（数据会按删+增丢失，告警不静默；多列场景按 removed 列聚类——一列一条，列名给出全部同型新增候选）；列定义比较时 definition 里的旧列名做词边界替换（窄窗：字符串字面量撞列名可能漏发 DDL）。**schema 定向（REQ-09-2）**：可选 `schema` 段 → 表引用渲染 `"schema"."name"` / `` `schema`.`name` ``（NUL/控制字符拒，报错点名 schema；diff 输出键仍裸名）。**建表保真（REQ-09 §4.2，v0.1.113）**：`to` 顶层 `partitionBy`（文本原样拼 `)` 后，两方言）+ `options`（仅 MySQL，`engine`/`charset`/`collate`/`comment` 固定序，comment 单引号翻倍；PG 出现 → 参数错误；非对象/非字符串值/NUL 同参数错误，不静默忽略）；与 `catalog("ddl")` 互为逆运算。**分区/表选项变更（§4.3）**：`from != null` 有差异 → `OJ_DB_UNSUPPORTED`（`capability="ddl_diff_partition"`/`"ddl_diff_table_options"`）。**非表对象（§4.4）**：`objectType` 扩 `"view"\|"index"\|"sequence"\|"routine"\|"trigger"`——view 支持 create/definition 文本 diff（PG `CREATE OR REPLACE VIEW`、MySQL `ALTER VIEW`，挂 `diff.definition`）/drop；其余四型 create（`definition` 原样）+ drop（MySQL index drop 需 `from.table`；routine drop 需 `from.type`+`from.args` 签名——MySQL 分支裸 `DROP FUNCTION/PROCEDURE name`（签名是 PG 专属语法）；MySQL 无序列，sequence 在任何路径都参数错误）；`definition`/`partitionBy` 是**语句体**——含 `;`/换行合法（拒 NUL/限 64 KiB），与列 default 等**嵌入片段**的 `;` 拒绝不同档。**表改名（§4.1）**：spec 顶层 `previousName` → `ALTER TABLE old RENAME TO new` 恒首条（RENAME TO 目标恒裸名，schema 段只限定旧引用；`diff.renamed` 恒在与 diff.columns 平级）。**table 的 `to:null` 参数错误**（不产 DROP TABLE）。**限制**：MySQL 分区 DDL 不受 prepared 协议支持——`db.exec` 重放含分区的建表语句会 1064，走迁移/raw 通道。create 路径不渲染 `FIRST`/`AFTER`（位置由声明序决定）。sqlite/未知方言 → `OJ_DB_UNSUPPORTED`（`capability="ddl_diff"`）；版本错位探 `typeof db.ddlDiff === "function"`。MySQL DDL 隐式提交（Tx 臂断事务，同 explain 表口径）。见 `db-guide.md` §3.3 |
 | `mgmt` 管理面（v0.1.100，M1 宿主面） | 缺省 disabled（`mgmt.*` 报 `mgmt is disabled…`）；`mgmt.axes` 收编的轴从 `axis()` 公开面消失（旁路封堵）；未声明 op → 结构化 `OJ_DB_UNSUPPORTED`（`e.data.capability` = op 名）；register 探活失败即拒；双档 allow（read/write，缺省 fail-closed，enabled 时 allow 全缺拒启）。**readOnly 是插件自报、宿主不可验证**（connector 须第一方）。mongo 真 connector（M2）未交付。见 `db-guide.md` §11.8 |
 | `predict` 预测网关边界（v0.1.145，REQ-PREDICT） | 引擎缺席报 `OJ_PREDICT_ENGINE`（能力缺席不静默降级）；`predict.axis` 收编出 `axis()`（`axis("predict")` 报 `unknown generic axis 'predict'`，`ojInfo().generic_axes` 不含）——引擎只可经 `predict.run` 三闸触达；**grants 是部署期静态治理**（config + `not_after_ms` unix 毫秒，过期 fail-closed；改授权须重启），非交互式 consent；**dataScope 是声明式**——校验「声明 ⊆ 白名单」不解析 PQL 验证取数一致（引擎契约自律）；超时是放弃等待非取消（外部引擎自备服务端超时）；审计 detail 零凭据、PQL 只出 sha256 前 12 hex。引擎契约与合规边界见 `docs/plugins/predict.md` |
+| Worker 执行体 P0 可用范围（v0.1.149） | 本版交付面为**探针与测试可用**：`WorkerManager` Rust API + JS 面（`Worker` 类与错误信封）经 `oj probe runtime worker` 与单测验证；serve/exec 的 `work:` 装配接线在后续任务——当前 `oj serve` / `oj exec` 内 `new Worker` 抛 `worker plane not configured`，配置段 `work:` 已解析、未消费。下方 Worker 各行为 P0 冻结的目标契约，接线后即按此生效；勿在生产 handler 里调 `new Worker` |
+| Worker 消息模型限制（v0.1.149 P0 契约） | 诚实版结构化克隆：JSON 走 serde_v8、`ArrayBuffer`/`Uint8Array` 走字节通道——**Map/Set/Date 不承诺**、无 transferable（拷贝语义）；处理深度 1（在途再 post → busy reject）；worker 代码**钉死构造时刻**（dev 热重载不生效，重建 = `new Worker`）；worker 内嵌套 `new Worker` P0 不支持；worker 后端全局（db/kv/blob…）运行于**系统作用域**、不继承创建者租户；请求态全局（`http.user`/`finish`…）为抛错桩。spec 不写扩展名（写了在 release/dist 形态逐字解析必 404） |
+| `new Worker` 报 `worker plane not configured`（v0.1.149 P0） | 该进程未装配 worker 平面——当前版本 serve/exec 均未接线（P0 披露），只有探针/测试直接构造 WorkerManager；等装配接线落地后此错消失 |
+| `new Worker` 报 `worker limit reached (live=N, max=M)` | 进程级并发上限 `work.max_workers`（默认 2）已满——显式失败好过排队，排队语义由消费方承担；先 `terminate()` 释放名额或调大配置。崩溃/超时的 worker 死亡即释放名额，重建唯一入口 = `new Worker`（不自动补员） |
+| `new Worker` 报 `worker heapLimitBytes below minimum (32MiB)` | per-isolate 堆下限 32MiB（与主 isolate 同纪律）；缺省 = `server.js_heap_limit_bytes`，装配侧配了低于下限的缺省值同样拒绝（同一文案）。不做上限钳制（信任部署者意图），钳的只是误配置 |
+| `w.post` reject `kind:"busy"` | 处理深度 1：上一笔工单未落定再 post 即 busy。**实际行为是 Promise reject（异步），不是同步 throw**——try/catch 抓不到，要 `await` + catch；两笔并发 post 必有一笔 busy，消费方按 kind 有界重试或自己排队 |
+| `w.post`/`w.recv` reject 或 worker 侧 `postMessage` throw `kind:"overweight"` | 通道字节双闸：单条消息（**载荷与回包双向同闸**）超 `work.max_message_bytes`（默认 128MiB），或回报缓冲在途总字节超 `work.max_slab_bytes`（默认 256MiB）——同归 overweight 语义。回包超限：首条以 kind=overweight 完成工单（消费方 reject 可见）、后续回包向 worker 侧 postMessage 抛带 `.kind`/`.envelope` 的 Error。大载荷分块走 `bytes` |
+| 工单以 `kind:"handler"` 落定，message = `worker handler returned without postMessage` | worker 的 onmessage 正常返回但没调 `postMessage`——工单按 handler 错误收口（worker 存活可继续接单，可重试）；onmessage 抛异常同样落 kind=handler（message = 异常文本），不杀 isolate |
+| worker 侧 `postMessage` 报 `postMessage outside worker message handling` | `postMessage` 只能在 onmessage **处理期内**回报（首条完成工单、同一次处理内的后续回报进 `recv()` 缓冲）；处理期外（异步回调迟到等）一律拒。异步产出先存闭包变量，回到处理期再 post，或改多条回报让消费方 `recv()` 拉 |
 | `http.file(i)` 对流式大文件报错（v0.1.38） | > `max_upload` 的 multipart 文件由服务端流式落 blob（字节不进 handler）——报错文案指路 `files[i].key`/`.url`；小文件行为不变 |
 | `bus` 缺省进程内，跨实例不互通 | 需要跨实例广播配 `broker.kind` |
 | `kv.cas/setNX/getSet/lock` 在内存 KV（未配 `redis.default`）下**进程本地**（v0.1.138） | 内存 KV 的原子原语与锁只在**本进程内**互斥——多实例部署下 `kv.lock` 会**各自成功**（假单飞）。需要跨实例协调（锁/单飞/序号去重）必须配 `redis.default`；用「锁是本地」的内存 KV 跑多实例压实类任务是数据损坏级错误 |
