@@ -2098,10 +2098,15 @@ function ojWorkerBytes(b) {
   throw new TypeError("worker bytes must be an ArrayBuffer or a TypedArray view");
 }
 
+// onerror only takes death classes (oom/crashed/terminated, frozen spec): gate
+// classes (handler/busy/overweight) travel as rejections/throws only, they are
+// not worker deaths and must not fire the death callback.
+const OJ_WORKER_DEATH_KINDS = { oom: true, crashed: true, terminated: true };
+
 // Same envelope object goes to onerror and to the rejection (contract: the
 // dead worker's envelope is delivered to both, unchanged).
 function ojWorkerFail(w, env) {
-  if (typeof w.onerror === "function") w.onerror(env);
+  if (OJ_WORKER_DEATH_KINDS[env.kind] && typeof w.onerror === "function") w.onerror(env);
   throw env;
 }
 
@@ -2123,9 +2128,14 @@ globalThis.Worker = class Worker {
   }
   async post(msg, opts) {
     const bytes = ojWorkerBytes(opts && opts.bytes);
+    // per-post budgetMs overrides the constructor-level budget for this ticket
+    // only (null = fall back to the handle default); invalid values use the
+    // default (op_work_post never throws by contract).
+    const b = opts && opts.budgetMs;
+    const budgetMs = typeof b === "number" && b >= 0 ? b : null;
     let r;
     try {
-      r = await op_work_post(this.id, msg, bytes);
+      r = await op_work_post(this.id, msg, bytes, budgetMs);
     } catch (e) {
       // op_work_post never throws by design; the only throw path is serde_v8
       // failing to deserialize msg (circular reference) -- map it to the
@@ -2151,7 +2161,14 @@ globalThis.Worker = class Worker {
 
 globalThis.postMessage = (message, bytes) => {
   const r = op_work_reply(globalThis.__ojWorker.seq, message, ojWorkerBytes(bytes));
-  if (!r.ok) throw new Error(r.error.message);
+  if (!r.ok) {
+    // Keep the envelope shape on the thrown error so worker code can branch on
+    // kind (e.g. overweight vs handler) instead of parsing message strings.
+    const e = new Error(r.error.message);
+    e.kind = r.error.kind;
+    e.envelope = r.error;
+    throw e;
+  }
 };
 
 globalThis.__ojWorkerDispatch = async (seq) => {

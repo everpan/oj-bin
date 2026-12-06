@@ -21,11 +21,16 @@
 **engine worker 全量内置 P0（上游需求包 `oj-office/docs/18`，设计
 `docs/superpowers/specs/2026-12-06-engine-inruntime-design.md`）**：
 
-- `oj probe runtime` 能力探针子命令（REQ-U8）：probe-bundle / probe-worker / probe-budget 先行，
-  逐项 pass/fail/量测值，迁移各阶段可独立验证。CI 契约冻结：退出码 0=全过 / 1=任一 fail /
+- `oj probe runtime` 能力探针子命令（REQ-U8）：探针名 `bundle` / `worker` / `budget`
+  （无 `probe-` 前缀，实际 CLI 为 `oj probe runtime bundle` 等），逐项 pass/fail/量测值，
+  迁移各阶段可独立验证。CI 契约冻结：退出码 0=全过 / 1=任一 fail /
   3=任一未豁免 skip（`--allow-missing <probe>` 豁免，clap 参数错误占 2）；`--format json` 时
   stdout 单行 `{"results":[{"probe","verdict","metrics","detail"}],"summary":{"pass","fail","skip"}}`。
   三探针全部裸跑（无 config/插件/后端，InMemory make，temp 目录合成输入）。
+- **P0 交付面披露**：本版交付面为**探针与测试可用**——`WorkerManager` Rust API + JS 面
+  （`Worker` 类与错误信封）经探针与单测验证；serve/exec 的 `work:` 装配接线在后续任务，
+  当前 `oj serve` / `oj exec` 内 `new Worker` 抛 `worker plane not configured`（下方 API
+  描述为 P0 冻结的目标形状，配置段 `work:` 在装配接线落地前不生效）。
 - V8 worker isolate 通用执行体（REQ-U2）：JS `new Worker(spec, {heapLimitBytes?, budgetMs?})`，
   **拉取式消息**——`await w.post(msg, {budgetMs?, bytes?})` resolve 首条回报、`await w.recv()`
   拉后续缓冲、`w.terminate()`、`w.onerror` 死亡通告（无推送回调）。每个 Worker = 独立 OS 线程 +
@@ -35,7 +40,15 @@
   kind ∈ handler/budget/oom/crashed/terminated/overweight/busy。处理深度 1（在途再 post →
   busy throw）。配置段 `work:`：`max_workers`（默认 2；超限 `worker limit reached (live=N,
   max=M)`）、`budget_ms`（默认 30000）、`max_message_bytes`（128MiB）、`max_slab_bytes`
-  （256MiB）、`idle_ttl_secs`（300）。spec 不写扩展名（`.ts`/`.js` 双候选，dev/release 双形态
+  （256MiB）、`idle_ttl_secs`（300）。`max_message_bytes` 语义**双向**（工单载荷与回包同
+  闸；回包超限首条以 kind=overweight 完成工单、后续回包向 worker 侧 postMessage 抛
+  kind 信封）。per-post 预算：`w.post(msg, {budgetMs: N})` 覆盖该笔工单预算（非法值回落
+  `budget_ms` 缺省）；`w.terminate()` 即时收敛——忙者（在跑脚本）跨线程 terminate 在跑
+  isolate，不等预算边界，在途工单落 kind=terminated，空闲者维持 Die 唤醒；terminate 后
+  同句柄 post/recv 报 kind=terminated（非 crashed）。`w.onerror` 只收死亡类
+  （oom/crashed/terminated）；handler/busy/overweight 类只经 reject/throw 上抛。worker 侧
+  `postMessage` 错误抛带 `.kind` / `.envelope` 的 Error（可按 kind 分流）。spec 不写扩展名
+  （`.ts`/`.js` 双候选，dev/release 双形态
   零改写；写了扩展名则逐字解析）；worker 代码钉死构造时刻，热重载后重建 = `new Worker`。
   未配置 `work:` 面（如 oj exec 直连）时 `new Worker` 抛 `worker plane not configured`。
 - 任务级看门狗预算（REQ-U6）：任务文件 `export const budgetMs = <毫秒>` 声明预算（可选；缺省

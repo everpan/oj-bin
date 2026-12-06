@@ -61,8 +61,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # serde_yaml 0.9 已 deprecated 但功能完备；
 serde_yaml = "0.9"
-# Worker slab（v0.1.149 P0）：tokio 传递依赖已在树（Cargo.lock 0.4.12），显式声明零新增 crate。
-slab = "0.4"
 sea-query = "1.0"
 sha2 = "0.10"
 # md5Hex（v0.1.75）：与 sha2 同属 RustCrypto digest 0.10 家族，共享 generic-array 底座。

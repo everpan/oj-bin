@@ -3,6 +3,7 @@
 
 use deno_core::{JsBuffer, JsRuntime, OpState, PollEventLoopOptions, ToJsBuffer, op2};
 use deno_error::JsErrorBox;
+use futures::FutureExt;
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -450,6 +451,10 @@ struct WorkerCore {
     /// 看门狗：worker 启动即 take 走（watchdog 生命周期 = worker 生命周期），
     /// exit 时 drop → 看门狗线程 join，不残留。
     kill: Mutex<Option<Arc<super::runtime::KillSwitch>>>,
+    /// 在跑 isolate 的跨线程句柄（终审#4）：worker 线程启动时入库，退出路径
+    /// （含 unwind，经 `IsolateGate`）**先于 isolate 析构**清槽。manager 对忙者
+    /// terminate 时在锁内取用——绝不打在已析构 isolate 上（SIGSEGV 纪律）。
+    isolate: Mutex<Option<deno_core::v8::IsolateHandle>>,
     tx: tokio::sync::mpsc::UnboundedSender<Inbound>,
     slab: Arc<WorkSlab>,
     recv: Arc<RecvBuffer>,
@@ -461,6 +466,17 @@ struct WorkerEntry {
     core: Arc<WorkerCore>,
     /// join 收口句柄（仅 shutdown_join 取用；terminate 不 join）。
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+/// isolate 句柄出闸守卫（终审#4）：manager 侧 `terminate_execution` 的句柄只在
+/// isolate 存活期间可用。Drop 清槽且**先于 rt 析构**——守卫声明在 rt 之后，作用域
+/// 退出按声明逆序析构（含 unwind 路径），清槽永远赶在 isolate 析构之前。
+struct IsolateGate<'a>(&'a WorkerCore);
+
+impl Drop for IsolateGate<'_> {
+    fn drop(&mut self) {
+        *self.0.isolate.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
 }
 
 /// worker isolate 管理器：每 worker = 独立 OS 线程 + own current_thread tokio runtime
@@ -493,6 +509,14 @@ impl WorkerManager {
     /// 存活（含启动中）worker 数。
     pub fn live(&self) -> usize {
         self.live.load(Ordering::SeqCst)
+    }
+
+    /// worker 是否在处理工单（诊断/测试观测口；未知 id = false）。
+    pub fn busy(&self, id: u64) -> bool {
+        let workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+        workers
+            .get(&id)
+            .is_some_and(|e| e.core.busy.load(Ordering::SeqCst))
     }
 
     /// 当前换代计数。
@@ -535,6 +559,7 @@ impl WorkerManager {
             finalized: AtomicBool::new(false),
             death: Arc::new(Mutex::new(None)),
             kill: Mutex::new(Some(super::runtime::KillSwitch::spawn())),
+            isolate: Mutex::new(None),
             tx,
             slab: Arc::new(WorkSlab::with_cap(self.limits.max_slab_bytes)),
             recv: Arc::new(RecvBuffer::with_cap(self.limits.max_slab_bytes)),
@@ -695,6 +720,18 @@ impl WorkerManager {
         }
         if !core.dead.swap(true, Ordering::SeqCst) {
             self.live.fetch_sub(1, Ordering::SeqCst);
+        }
+        // 忙者即时收敛（终审#4）：跨线程 terminate 在跑 isolate——pdfium 等全局堆
+        // 状态不得等到预算边界（缺省 30s）才收敛，且名额已先行归还。worker 线程的
+        // 既死亡 funnel（dispatch 中止 → 1s 有界兜底轮 → broadcast/close）天然接住
+        // 后续收敛。空闲者无在跑脚本，维持 Die 唤醒路径。
+        // 句柄在锁内取用：与 worker 退出路径的清槽（IsolateGate，先于 isolate 析构，
+        // 含 unwind）互斥——绝不打在已析构 isolate 上（KillSwitch Drop 清槽同理由）。
+        if core.busy.load(Ordering::SeqCst) {
+            let slot = core.isolate.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(h) = slot.as_ref() {
+                h.terminate_execution();
+            }
         }
         let _ = core.tx.send(Inbound::Die);
     }
@@ -1009,11 +1046,17 @@ async fn worker_main(
     // 2) isolate：堆限额 spawn(None) 显式参 → limits.default_heap → stable 缺省。
     let heap = heap_limit.or(limits.default_heap).or(stable.js_heap_limit);
     let mut rt = super::runtime::spawn_runtime(&stable, false, heap);
+    // 声明在 rt 之后 → 逆序 drop 时先清 manager 侧句柄再析构 isolate（终审#4）。
+    let _isolate_gate = IsolateGate(&core);
     let kill = {
         let mut slot = core.kill.lock().unwrap_or_else(|e| e.into_inner());
         slot.take().expect("worker kill present exactly once")
     };
     let handle = rt.v8_isolate().thread_safe_handle();
+    {
+        let mut slot = core.isolate.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = Some(handle.clone());
+    }
 
     // 3) boot（stable.boot Some → boot_runtime，BOOT_TIMEOUT 自臂）。
     if let Some(spec) = stable.boot.clone() {
@@ -1105,6 +1148,9 @@ async fn worker_main(
             inbox: HashMap::new(),
             replied: std::collections::HashSet::new(),
             cur_seq: None,
+            // 回包方向 overweight 闸（终审#2）：max_message_bytes 语义双向（WorkCfg
+            // 注释已如此声明），worker isolate 需要自己的入口口径。
+            max_message_bytes: limits.max_message_bytes,
         });
     }
 
@@ -1144,12 +1190,28 @@ async fn worker_main(
             w.cur_seq = Some(seq);
         }
         kill.arm(handle.clone(), budget);
-        let dispatched: Result<(), deno_core::error::CoreError> = async {
-            rt.execute_script(MSG_SCRIPT, format!("globalThis.__ojWorkerDispatch({seq});"))?;
-            rt.run_event_loop(PollEventLoopOptions::default()).await?;
-            Ok(())
+        // 内层 catch_unwind（终审#6，spec §5.1「一切 terminate/OOM/panic 丢弃路径先跑
+        // 有界兜底轮」）：包住 dispatch 全程——execute_script 同步段 + run_event_loop
+        // 异步轮询期（future 由外层 block_on poll，panic 在 CatchUnwind 的 poll 内被截）。
+        // panic → 先对 rt 跑 1s 有界兜底轮再丢弃 runtime，而非 unwind 中裸 drop
+        // JsRuntime；外层 catch_unwind（worker_thread）降级为最后防线（dispatch 之外：
+        // boot / entry 装载 / 消息循环自身的非预期 panic）。
+        // Rust panic 无法从 JS dispatch 内触达（ops 一律以 Result 收敛，serde_v8 失败
+        // 也是 Err）——本防线因此无独立触发测试，覆盖面以此注释为准。
+        let dispatched: Result<Result<(), deno_core::error::CoreError>, String> =
+            std::panic::AssertUnwindSafe(async {
+                rt.execute_script(MSG_SCRIPT, format!("globalThis.__ojWorkerDispatch({seq});"))?;
+                rt.run_event_loop(PollEventLoopOptions::default()).await?;
+                Ok(())
+            })
+            .catch_unwind()
+            .await
+            .map_err(|p| format!("worker dispatch panicked: {}", panic_msg(&*p)));
+        if let Err(msg) = dispatched {
+            drain_after_kill(&mut rt).await;
+            break env(ErrorKind::Crashed, msg);
         }
-        .await;
+        let dispatched = dispatched.unwrap();
         let fired = kill.disarm();
         if fired {
             break env(
@@ -1195,7 +1257,8 @@ pub const WORKER_HEAP_MIN: usize = 32 * 1024 * 1024;
 
 /// 主 isolate 的 JS Worker 句柄表（per-runtime，bridge_ext state 闭包注入空表）：
 /// js_handle → (worker_id, 缺省单笔预算 ms)。句柄自增分配，与 worker_id 解耦
-/// （不向 JS 泄漏 manager 内部计数）。
+/// （不向 JS 泄漏 manager 内部计数）。条目保留至 runtime 丢弃：terminate 不删表
+/// （终审 Minor#5）——同句柄后续 post/recv 经 manager dead 门禁落 kind=terminated。
 #[derive(Default)]
 pub struct WorkerHandles {
     next: u32,
@@ -1212,6 +1275,8 @@ struct WorkerRt {
     /// 已走过首条路由的 seq（op_work_reply 维护；dispatch 期至多一个在途）。
     replied: std::collections::HashSet<u64>,
     cur_seq: Option<u64>,
+    /// 单条消息（载荷或回包）字节上限（WorkLimits.max_message_bytes 注入）。
+    max_message_bytes: u64,
 }
 
 /// op_worker_msg_take 的返回形状（bytes 经 ToJsBuffer 序列化为 Uint8Array——
@@ -1418,16 +1483,22 @@ pub async fn op_work_post(
     #[number] handle: i64,
     #[serde] msg: serde_json::Value,
     #[buffer] bytes: JsBuffer,
+    #[bigint] budget_ms: Option<i64>,
 ) -> WorkOpResult {
     let (mgr, wid, budget) = match work_handle(&state, handle) {
         Ok(v) => v,
         Err(e) => return WorkOpResult::err(e),
     };
+    // per-post budgetMs（终审#1）：post opts 覆盖句柄表的构造期预算。非法值（负数/
+    // 溢出）按缺省处理——本 op 不抛的既有口径，与 new Worker 的显式校验不同面。
+    let per_post = budget_ms
+        .and_then(|ms| u64::try_from(ms).ok())
+        .map(Duration::from_millis);
     let payload = WorkPayload {
         json: msg,
         bytes: (!bytes.is_empty()).then(|| bytes.to_vec()),
     };
-    match mgr.post(wid, payload, budget) {
+    match mgr.post(wid, payload, per_post.or(budget)) {
         Err(e) => WorkOpResult::err(post_error_envelope(e)),
         Ok(t) => match t.result().await {
             Ok(reply) => WorkOpResult::ok(reply),
@@ -1453,16 +1524,20 @@ pub async fn op_work_recv(state: Rc<RefCell<OpState>>, #[number] handle: i64) ->
     }
 }
 
-/// `w.terminate()`：幂等停worker（死亡信封 + 置 dead + 归还名额 + Die 唤醒）。
+/// `w.terminate()`：幂等停worker（死亡信封 + 置 dead + 归还名额 + 忙者即时
+/// terminate + Die 唤醒）。句柄条目**保留**不删（终审 Minor#5）：terminate 后同
+/// 句柄 post/recv 查到 worker_id → manager dead 门禁 → Dead(死亡信封
+/// kind=terminated)。此前删表使后续调用落 kind=crashed "unknown worker handle"，
+/// 语义错（worker 并非 crashed）。
 #[op2(fast)]
 pub fn op_work_terminate(state: &mut OpState, #[number] handle: i64) {
     let stable = state.borrow::<Arc<StableState>>().clone();
     let wh = state.borrow_mut::<RefCell<WorkerHandles>>();
-    let mut wh = wh.borrow_mut();
-    if let Some((wid, _)) = wh.map.remove(&((handle.clamp(0, u32::MAX as i64)) as u32))
+    let wh = wh.borrow_mut();
+    if let Some((wid, _)) = wh.map.get(&((handle.clamp(0, u32::MAX as i64)) as u32))
         && let Some(mgr) = stable.work.as_ref()
     {
-        mgr.terminate(wid);
+        mgr.terminate(*wid);
     }
 }
 
@@ -1517,11 +1592,43 @@ pub fn op_work_reply(
         bytes: (!bytes.is_empty()).then(|| bytes.to_vec()),
     };
     if w.replied.insert(seq) {
-        w.slab.complete(seq, Ok(payload));
-        ReplyAck {
-            ok: true,
-            error: None,
+        // 回包方向 overweight 闸（终审#2）：首条超限 → 工单以 kind=overweight 完成
+        //（调用方 post 落 Err）；ack 仍 ok=true——工单结果已定，不必再激 boundary
+        // 的 handler 兜底路径。
+        if payload_len(&payload) > w.max_message_bytes {
+            w.slab.complete(
+                seq,
+                Err(env(
+                    ErrorKind::Overweight,
+                    format!(
+                        "worker reply overweight (got={}, limit={})",
+                        payload_len(&payload),
+                        w.max_message_bytes
+                    ),
+                )),
+            );
+            ReplyAck {
+                ok: true,
+                error: None,
+            }
+        } else {
+            w.slab.complete(seq, Ok(payload));
+            ReplyAck {
+                ok: true,
+                error: None,
+            }
         }
+    } else if payload_len(&payload) > w.max_message_bytes {
+        // 后续回包超限同拒（终审#2）：ack_err 信封给 worker 侧胶水（postMessage 按
+        // kind 抛错），不再送入 recv。
+        ack_err(env(
+            ErrorKind::Overweight,
+            format!(
+                "worker reply overweight (got={}, limit={})",
+                payload_len(&payload),
+                w.max_message_bytes
+            ),
+        ))
     } else {
         match w.recv.push(payload) {
             Ok(()) => ReplyAck {

@@ -781,6 +781,7 @@ fn boundary_prunes_replied_slot() {
         inbox: HashMap::new(),
         replied: std::collections::HashSet::new(),
         cur_seq: None,
+        max_message_bytes: u64::MAX,
     };
     // 64 笔消息周期：dispatch 置 cur_seq → 首条回包路由（等价插入代表
     // op_work_reply 的 replied.insert + slab.complete）→ boundary 收口。
@@ -816,4 +817,202 @@ fn boundary_prunes_replied_slot() {
         .expect("工单结果在")
         .expect("真实回包应保留");
     assert_eq!(reply.json, serde_json::json!({ "ok": 1 }));
+}
+
+// ===== 终审修复波（v0.1.149 P0 review-fix）=====
+
+/// 终审#1：per-post budgetMs 覆盖 manager 缺省预算——post(Some(150ms)) 打死循环
+/// worker，kind=budget 且在缺省 60s 预算之前落定（deadline 断言，不钉精确值）。
+#[tokio::test(flavor = "current_thread")]
+async fn per_post_budget_overrides_manager_default() {
+    let mgr = WorkerManager::new(make_bridge(), work_limits(60_000, 60_000, 1 << 20, 1));
+    let entry = write_entry("onmessage = () => { while (true) {} };");
+    let id = spawn_worker(&mgr, &entry);
+    let t0 = Instant::now();
+    let ticket = mgr
+        .post(
+            id,
+            json_payload(serde_json::json!({ "x": 1 })),
+            Some(Duration::from_millis(150)),
+        )
+        .expect("post");
+    let err = within_5s(ticket.result())
+        .await
+        .expect_err("per-post budget 应杀死循环");
+    assert_eq!(err.kind, ErrorKind::Budget, "{err:?}");
+    assert!(
+        t0.elapsed() < Duration::from_secs(4),
+        "应按 150ms 量级落定而非缺省 60s 预算，实测 {:?}",
+        t0.elapsed()
+    );
+    poll_until(|| mgr.live() == 0, "slot freed after per-post budget kill");
+    mgr.shutdown_join();
+}
+
+/// 终审#4：忙者（在跑死循环）terminate 即时收敛——不等待预算边界（缺省 60s），
+/// 在途 ticket 落 kind=terminated，名额即时归还。
+#[tokio::test(flavor = "current_thread")]
+async fn terminate_busy_worker_kills_inflight_immediately() {
+    let mgr = WorkerManager::new(make_bridge(), work_limits(60_000, 60_000, 1 << 20, 1));
+    let entry = write_entry("onmessage = () => { while (true) {} };");
+    let id = spawn_worker(&mgr, &entry);
+    let t0 = Instant::now();
+    let ticket = mgr
+        .post(id, json_payload(serde_json::json!({ "x": 1 })), None)
+        .expect("post");
+    poll_until(|| mgr.busy(id), "dispatch in flight");
+    mgr.terminate(id);
+    let err = within_5s(ticket.result())
+        .await
+        .expect_err("忙者 terminate 应回死亡信封给在途工单");
+    assert_eq!(err.kind, ErrorKind::Terminated, "{err:?}");
+    assert!(
+        t0.elapsed() < Duration::from_secs(4),
+        "terminate 应即时收敛（不等 60s 预算边界），实测 {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(mgr.live(), 0, "名额已归还");
+    mgr.shutdown_join();
+}
+
+/// 终审#2 回包方向 overweight 闸（首条）：回包超 max_message_bytes → 工单以
+/// kind=overweight 完成（post 落 Err），worker 存活可续收。
+#[tokio::test(flavor = "current_thread")]
+async fn reply_overweight_first_rejected_at_post() {
+    let mgr = WorkerManager::new(make_bridge(), work_limits(2000, 60_000, 64, 2));
+    // 回包 {"h":"<70 chars>"} = 77 字节 > 64。
+    let entry = write_entry(
+        "onmessage = () => { postMessage({h:\"0123456789012345678901234567890123456789012345678901234567890123456789\"}); };",
+    );
+    let id = spawn_worker(&mgr, &entry);
+    let ticket = mgr
+        .post(id, json_payload(serde_json::json!({ "x": 0 })), None)
+        .expect("入站载荷 6 字节应在闸内");
+    let err = within_5s(ticket.result())
+        .await
+        .expect_err("回包超限应落 overweight");
+    assert_eq!(err.kind, ErrorKind::Overweight, "{err:?}");
+    assert!(err.message.contains("worker reply overweight"), "{err:?}");
+    // worker 存活：第二条同样走完（不 crash 不悬挂）。
+    let t2 = mgr
+        .post(id, json_payload(serde_json::json!({ "x": 1 })), None)
+        .expect("second post");
+    let err2 = within_5s(t2.result()).await.expect_err("第二条同超限");
+    assert_eq!(err2.kind, ErrorKind::Overweight);
+    mgr.shutdown_join();
+}
+
+/// 终审#2（后续分支）+ Minor#4：首条回包进工单、第二条回包超限 → worker 侧
+/// postMessage 抛带 kind 的错误（胶水保形状）→ worker 捕获后回 {caught: kind} 进
+/// recv——caught 值即 #2 后续分支与 #8 错误保 kind 的联合证明。
+#[tokio::test(flavor = "current_thread")]
+async fn reply_overweight_subsequent_throws_with_kind() {
+    let mgr = WorkerManager::new(make_bridge(), work_limits(2000, 60_000, 64, 2));
+    let entry = write_entry(
+        r#"onmessage = () => { postMessage({ok:1}); try { postMessage({h:"0123456789012345678901234567890123456789012345678901234567890123456789"}); } catch (err) { postMessage({caught: err.kind}); } };"#,
+    );
+    let id = spawn_worker(&mgr, &entry);
+    let ticket = mgr
+        .post(id, json_payload(serde_json::json!({ "x": 0 })), None)
+        .expect("post");
+    let reply = within_5s(ticket.result()).await.expect("首条回包应进工单");
+    assert_eq!(reply.json, serde_json::json!({ "ok": 1 }));
+    let t1 = mgr.recv(id).expect("recv ticket");
+    let second = within_5s(t1.next()).await.expect("caught 回包应进 recv");
+    assert_eq!(
+        second.json,
+        serde_json::json!({ "caught": "overweight" }),
+        "postMessage 错误应保 kind（终审 Minor#4）: {:?}",
+        second.json
+    );
+    mgr.shutdown_join();
+}
+
+/// 终审#1（JS 面）：w.post(msg, {budgetMs:150}) 经 op_work_post 覆盖构造期预算——
+/// manager 缺省 5000ms，kill 须在 3000ms 内落定 kind=budget（不钉精确值）。
+#[tokio::test(flavor = "current_thread")]
+async fn js_worker_post_budget_ms_overrides() {
+    let dir = work_module_fx(
+        r#"export default { get: async () => {
+            const w = new Worker("./w");
+            const t0 = Date.now();
+            try { await w.post({ x: 1 }, { budgetMs: 150 }); json.ok("no-reject"); }
+            catch (e) { json.ok({ kind: e.kind, ms: Date.now() - t0 }); }
+        } };"#,
+        Some("onmessage = () => { while (true) {} };\n"),
+    );
+    let mgr = WorkerManager::new(make_bridge(), work_limits(5000, 60_000, 1 << 20, 2));
+    let b = work_bridge(&dir, Some(mgr.clone()));
+    let data = work_run(&b, &dir.join("api.js"), "get").await;
+    assert_eq!(data["kind"], "budget", "per-post 预算应生效: {data}");
+    assert!(
+        data["ms"].as_u64().is_some_and(|ms| ms < 3000),
+        "应在 150ms 量级落定而非缺省 5000ms，实测 {}ms",
+        data["ms"]
+    );
+    mgr.shutdown_join();
+}
+
+/// 终审#5：onerror 只收死亡类——busy 门禁错误不触发（且 kind 保形状上抛），
+/// terminated（忙者即时收敛路径）触发。
+#[tokio::test(flavor = "current_thread")]
+async fn js_worker_onerror_death_whitelist() {
+    let dir = work_module_fx(
+        r#"export default { get: async () => {
+            const out = { onerrorBusy: false, busyKind: null, deadKind: null, onerrorDead: false };
+            const w = new Worker("./w");
+            const p1 = w.post({ x: 1 });
+            w.onerror = () => { out.onerrorBusy = true; };
+            try { await w.post({ x: 2 }); } catch (e) { out.busyKind = e.kind; }
+            await p1;
+            w.onerror = () => { out.onerrorDead = true; };
+            const p3 = w.post({ x: 3 });
+            w.terminate();
+            try { await p3; } catch (e) { out.deadKind = e.kind; }
+            json.ok(out);
+        } };"#,
+        Some(
+            "onmessage = async (e) => { const t0 = Date.now(); while (Date.now() - t0 < 150) { await 0; } postMessage({echo: e.message.x}); };\n",
+        ),
+    );
+    let mgr = WorkerManager::new(make_bridge(), work_limits(2000, 60_000, 1 << 20, 2));
+    let b = work_bridge(&dir, Some(mgr.clone()));
+    let data = work_run(&b, &dir.join("api.js"), "get").await;
+    assert_eq!(data["busyKind"], "busy", "在途再 post 应 busy: {data}");
+    assert_eq!(
+        data["onerrorBusy"], false,
+        "busy 门禁类不得触发 onerror（终审#5）: {data}"
+    );
+    assert_eq!(
+        data["deadKind"], "terminated",
+        "terminate 应回 kind=terminated（终审#4 忙者即时收敛）: {data}"
+    );
+    assert_eq!(
+        data["onerrorDead"], true,
+        "terminated 死亡类应触发 onerror: {data}"
+    );
+    mgr.shutdown_join();
+}
+
+/// 终审 Minor#5：terminate 后同句柄 post 报 kind=terminated（不再 crashed
+/// "unknown worker handle"——句柄条目保留，死亡信封经 manager dead 门禁取真值）。
+#[tokio::test(flavor = "current_thread")]
+async fn js_post_after_terminate_reports_terminated() {
+    let dir = work_module_fx(
+        r#"export default { get: async () => {
+            const w = new Worker("./w");
+            w.terminate();
+            try { await w.post({ x: 1 }); json.ok("no-reject"); }
+            catch (e) { json.ok({ kind: e.kind }); }
+        } };"#,
+        Some(ECHO_ENTRY),
+    );
+    let mgr = WorkerManager::new(make_bridge(), work_limits(2000, 60_000, 1 << 20, 2));
+    let b = work_bridge(&dir, Some(mgr.clone()));
+    let data = work_run(&b, &dir.join("api.js"), "get").await;
+    assert_eq!(
+        data["kind"], "terminated",
+        "terminate 后同句柄 post 应 terminated 而非 crashed: {data}"
+    );
+    mgr.shutdown_join();
 }
