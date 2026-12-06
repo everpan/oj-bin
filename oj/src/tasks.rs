@@ -71,6 +71,35 @@ fn walk_ts_js(dir: &Path, out: &mut Vec<std::path::PathBuf>) -> std::io::Result<
     Ok(())
 }
 
+/// 任务级看门狗预算（REQ-U6）：识别 `export const budgetMs = <非负整数字面量>`
+/// （等号两侧空白任意，容忍行尾 `;` 与 `//` 注释）。字符串值/负数/非数字/缺失
+/// → None——声明面是可选约定，静默忽略。行级声明扫描（同 import_scan.rs 先例：
+/// 不做泛用 TS 解析）。
+pub fn extract_budget_ms(src: &str) -> Option<u64> {
+    for line in src.lines() {
+        let Some(rest) = line.trim().strip_prefix("export const budgetMs") else {
+            continue;
+        };
+        let Some(rest) = rest.trim_start().strip_prefix('=') else {
+            continue;
+        };
+        let lit = rest
+            .split("//")
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .trim_end_matches(';')
+            .trim();
+        if !lit.is_empty()
+            && lit.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(ms) = lit.parse::<u64>()
+        {
+            return Some(ms);
+        }
+    }
+    None
+}
+
 /// 单任务线程句柄。
 pub struct TaskHandle {
     pub name: String,
@@ -326,7 +355,11 @@ pub fn assemble_tasking(
     // 3) 池化任务先入注册表，再解析 crontab.yaml（tasks.dir 相对；行级错误 fail-fast
     //    带行号；与池化任务同名的 cron 行拒启）。
     for (name, path) in pooled {
-        registry.upsert(TaskEntry::long(name, path));
+        // 任务级预算（REQ-U6）：读任务源码的 budgetMs 声明（可选，静默忽略）。
+        let budget = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|src| extract_budget_ms(&src));
+        registry.upsert(TaskEntry::long(name, path).with_budget(budget));
     }
     let mut cron_count = 0usize;
     let tasks_dir = root.join(&cfg.dir);
@@ -569,6 +602,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// BDD（REQ-U6）：budgetMs 声明面——`export const budgetMs = <非负整数>` 命中
+    /// （等号两侧空白任意、容忍行尾 `;` 与 `//` 注释）；缺失/字符串值/负数/非数字
+    /// → None（可选约定，静默忽略）；注释里长得像声明的文本不算。
+    #[test]
+    fn given_budget_ms_declaration_when_extracted_then_hit_or_none() {
+        assert_eq!(
+            extract_budget_ms("export const budgetMs = 180000;\n"),
+            Some(180_000)
+        );
+        assert_eq!(extract_budget_ms("export const budgetMs=5"), Some(5));
+        assert_eq!(
+            extract_budget_ms("export const budgetMs =  42  // watch\n"),
+            Some(42)
+        );
+        // 缺失
+        assert_eq!(extract_budget_ms("export const x = 1;\n"), None);
+        assert_eq!(extract_budget_ms(""), None);
+        // 字符串值 / 负数 / 非数字 → None
+        assert_eq!(
+            extract_budget_ms("export const budgetMs = \"180000\";\n"),
+            None
+        );
+        assert_eq!(extract_budget_ms("export const budgetMs = -5;\n"), None);
+        assert_eq!(extract_budget_ms("export const budgetMs = true;\n"), None);
+        // 注释行不算声明
+        assert_eq!(extract_budget_ms("// export const budgetMs = 5\n"), None);
+    }
+
     /// BDD：同名双写（task_x + x_task）→ Err。
     #[test]
     fn given_both_prefix_and_suffix_same_name_when_scan_then_err_conflict() {
@@ -769,7 +830,8 @@ mod tests {
         std::fs::create_dir_all(&pool_dir).unwrap();
         std::fs::write(
             pool_dir.join("task_counter.ts"),
-            "export async function setup() { await kv.set(\"up\", \"1\"); }\n\
+            "export const budgetMs = 5000;\n\
+             export async function setup() { await kv.set(\"up\", \"1\"); }\n\
              export async function loop_body() {\n\
                const n = Number((await kv.get(\"n\")) ?? \"0\");\n\
                await kv.set(\"n\", String(n + 1));\n\
@@ -842,6 +904,12 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(kv.get("up").await.unwrap().as_deref(), Some("1"));
+        // REQ-U6：装配读取任务源码的 budgetMs 声明入注册表。
+        assert_eq!(
+            pool.registry.get("counter").unwrap().budget_ms,
+            Some(5_000),
+            "assemble_tasking must carry the task's budgetMs declaration"
+        );
         // stop：desired=false → Worker teardown → 状态 Stopped + kv.down = 1。
         pool.registry.set_enabled("counter", false);
         let deadline = Instant::now() + Duration::from_secs(10);

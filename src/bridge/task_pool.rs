@@ -189,6 +189,9 @@ pub struct TaskEntry {
     pub finished_at: Option<SystemTime>,
     /// 重载请求（Worker 消费：teardown → 重连）。
     pub reload_pending: bool,
+    /// 任务级看门狗预算（REQ-U6）：Some(ms) = loop_body 用它替代池级 timeout；
+    /// teardown 仍用池级（spec §5.2 作用域冻结）。
+    pub budget_ms: Option<u64>,
 }
 
 impl TaskEntry {
@@ -204,7 +207,14 @@ impl TaskEntry {
             started_at: None,
             finished_at: None,
             reload_pending: false,
+            budget_ms: None,
         }
+    }
+
+    /// 任务级预算（REQ-U6）：链在 long/cron 之后装配。
+    pub fn with_budget(mut self, ms: Option<u64>) -> Self {
+        self.budget_ms = ms;
+        self
     }
 
     pub fn cron(name: impl Into<String>, path: PathBuf, expr: CronExpr) -> Self {
@@ -253,16 +263,18 @@ impl TaskRegistry {
             .cloned()
     }
 
-    /// worker 对齐循环的轻量快照（perf F15）：只取循环消费的 (want, status, path)。
-    /// 循环每 5ms 对每个 assigned 任务跑一轮，此前每轮全量 clone TaskEntry
-    /// （name/path/cron/时间戳/last_error），实际只读 enabled 与 status 两字段。
-    pub fn snapshot(&self, name: &str) -> Option<(bool, TaskStatus, PathBuf)> {
+    /// worker 对齐循环的轻量快照（perf F15）：只取循环消费的
+    /// (want, status, path, budget_ms)。循环每 5ms 对每个 assigned 任务跑一轮，
+    /// 此前每轮全量 clone TaskEntry（name/path/cron/时间戳/last_error），实际只读
+    /// enabled 与 status 两字段。
+    pub fn snapshot(&self, name: &str) -> Option<(bool, TaskStatus, PathBuf, Option<u64>)> {
         let g = self.map.lock().unwrap_or_else(|e| e.into_inner());
         let e = g.get(name)?;
         Some((
             e.enabled && !matches!(e.status, TaskStatus::Failed),
             e.status,
             e.path.clone(),
+            e.budget_ms,
         ))
     }
 
@@ -729,7 +741,7 @@ impl TaskPool {
             // 2) long 任务对齐 + 轮转。
             let mut idle = true;
             for name in &assigned {
-                let (want, status, path) = match self.registry.snapshot(name) {
+                let (want, status, path, budget_ms) = match self.registry.snapshot(name) {
                     Some(v) => v,
                     None => continue,
                 };
@@ -774,7 +786,9 @@ impl TaskPool {
                 if want && connected {
                     idle = false;
                     let mut sess = sessions.remove(name).expect("connected");
-                    match sess.fire("loop_body", self.timeout).await {
+                    // 任务级预算只覆盖 loop_body；teardown 仍走池级 timeout（spec §5.2）。
+                    let budget = budget_ms.map_or(self.timeout, Duration::from_millis);
+                    match sess.fire("loop_body", budget).await {
                         Ok(()) => {
                             self.registry.bump_run(name);
                             sessions.insert(name.clone(), sess);
@@ -814,10 +828,7 @@ impl TaskPool {
                             self.registry.set_status(
                                 name,
                                 TaskStatus::Failed,
-                                Some(format!(
-                                    "loop_body timeout ({}ms)",
-                                    self.timeout.as_millis()
-                                )),
+                                Some(format!("loop_body timeout ({}ms)", budget.as_millis())),
                             );
                             self.registry.log.record(
                                 "tasks.execution",

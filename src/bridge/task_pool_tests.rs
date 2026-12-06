@@ -159,6 +159,71 @@ fn given_worker_panic_when_respawn_then_live_recovered() {
     assert_eq!(pool.live_workers(), 0, "join 后 Worker 全部退出");
 }
 
+/// REQ-U6：snapshot 携带任务级预算——三元组改四元组（消费点由编译强制更新）；
+/// 未声明预算的条目为 None。
+#[test]
+fn snapshot_carries_budget() {
+    let reg = TaskRegistry::new(TaskEventLog::memory_only());
+    let p = PathBuf::from("/t/task_x.ts");
+    reg.upsert(TaskEntry::long("x", p.clone()));
+    assert_eq!(
+        reg.snapshot("x"),
+        Some((true, TaskStatus::Pending, p.clone(), None))
+    );
+    reg.upsert(TaskEntry::long("y", p.clone()).with_budget(Some(100)));
+    assert_eq!(
+        reg.snapshot("y"),
+        Some((true, TaskStatus::Pending, p, Some(100)))
+    );
+    assert!(reg.snapshot("nope").is_none());
+}
+
+/// REQ-U6：entry 预算覆盖池级 timeout——loop_body 永挂，entry budget 100ms
+/// （池 timeout 5s）→ 5s deadline 内注册表 Failed 且 last_error 含实际预算毫秒数。
+#[test]
+fn budget_overrides_pool_timeout() {
+    let d = bridge_dir("budget");
+    let pool_dir = d.join("tasks");
+    std::fs::create_dir_all(&pool_dir).unwrap();
+    // 忙循环而非 `await new Promise(()=>{})`：后者「永不到达」会让 deno_core
+    // 直接排空事件循环（见 mod_tests.rs:2335 先例），看门狗 terminate 无从落地。
+    std::fs::write(
+        pool_dir.join("task_hang.ts"),
+        "export async function loop_body() { for (;;) {} }\n",
+    )
+    .unwrap();
+    let pool = TaskPool::new(
+        1,
+        Duration::from_secs(5),
+        Duration::from_millis(5),
+        test_bridge(&d),
+        TaskRegistry::new(TaskEventLog::memory_only()),
+        Arc::new(AtomicBool::new(true)),
+    );
+    pool.registry
+        .upsert(TaskEntry::long("hang", pool_dir.join("task_hang.ts")).with_budget(Some(100)));
+    pool.spawn();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match pool
+            .registry
+            .get("hang")
+            .map(|e| (e.status, e.last_error.clone()))
+        {
+            Some((TaskStatus::Failed, Some(err))) => {
+                assert!(err.contains("timeout (100ms)"), "{err}");
+                break;
+            }
+            other => assert!(
+                Instant::now() < deadline,
+                "budget did not trip the watchdog: {other:?}"
+            ),
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    pool.shutdown_and_join();
+}
+
 /// 停机拒绝钉：stopping 置位后 run_once 返回明确错误，且不触碰任务状态
 /// （不得误标 Running/Failed）。
 #[tokio::test(flavor = "current_thread")]
