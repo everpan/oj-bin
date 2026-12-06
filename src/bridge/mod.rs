@@ -134,9 +134,10 @@ pub use plugin_loader::PluginInfo;
 /// 构造器 LIMIT 配置（`db_query:` 段；v0.1.20）——config 与装配层都要用。
 pub use query::QueryLimits;
 pub use registry::{ColumnType, SchemaRegistry};
-// boot_runtime 供 oj 的 test 运行时复用（`oj test` 不走 RuntimePool，直接建 JsRuntime）。
+// boot_runtime / spawn_runtime 供池外入口（oj test 运行时 / worker 线程）复用。
 pub use runtime::{
     BOOT_TIMEOUT, boot_runtime, heap_create_params, heap_guard_fired, install_heap_limit_callback,
+    spawn_runtime,
 };
 
 use std::collections::HashMap;
@@ -1262,10 +1263,16 @@ impl Bridge {
         self.handlers = handlers;
     }
 
-    /// StableState 句柄（测试内省用；生产装配侧持 Backend::stable 单源）。
+    /// StableState 句柄（worker plane 的线程内取源入口：worker 线程 `(make)()` 得
+    /// Bridge → `stable()` 取共享状态 → drop Bridge；生产装配侧持 Backend::stable 单源）。
+    pub fn stable(&self) -> Arc<StableState> {
+        self.pool.stable().clone()
+    }
+
+    /// StableState 句柄（测试内省用；委托 `stable`）。
     #[cfg(test)]
     pub(crate) fn stable_for_test(&self) -> Arc<StableState> {
-        self.pool.stable().clone()
+        self.stable()
     }
 
     /// 取 inspector 句柄（若以 inspect=true 构造且已有 checkout 的 runtime 持有时可用）。

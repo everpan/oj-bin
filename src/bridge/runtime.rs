@@ -107,35 +107,10 @@ impl RuntimePool {
     }
 
     /// 新建一个 runtime（模块加载器取 StableState.loader，单一事实来源；
-    /// devserver 旧路径 None → 不配）。
+    /// devserver 旧路径 None → 不配）。堆限额取 `stable.js_heap_limit`——薄封装，
+    /// 主体在自由函数 `spawn_runtime`（worker 线程等池外入口按参指定限额）。
     fn spawn(stable: &Arc<StableState>, inspect: bool) -> JsRuntime {
-        let module_loader = stable.loader.clone().map(|inner| {
-            Rc::new(OjModuleLoader {
-                inner,
-                module_index: stable.module_index.clone(),
-            }) as Rc<dyn ModuleLoader>
-        });
-        // PR-4：Some(limit) = create_params.heap_limits + near-heap-limit 回调；
-        // 超限 terminate → fired 标志置位 → checkin 丢弃（不回池）。
-        let create_params = stable.js_heap_limit.map(heap_create_params);
-        let mut rt = JsRuntime::new(RuntimeOptions {
-            extensions: {
-                let mut extensions = ws_client_extensions();
-                extensions.push(bridge_ext_init(stable.clone()));
-                // deno_* 扩展以构建机绝对路径声明 JS；进 runtime 前统一换为内嵌源码，
-                // 否则在非构建机上 JsRuntime 初始化即 ENOENT。
-                patch_fs_loaded_sources(&mut extensions);
-                extensions
-            },
-            inspector: inspect,
-            module_loader,
-            create_params,
-            ..Default::default()
-        });
-        if let Some(limit) = stable.js_heap_limit {
-            install_heap_limit_callback(&mut rt, limit);
-        }
-        rt
+        spawn_runtime(stable, inspect, stable.js_heap_limit)
     }
 
     /// 借出一个 runtime（优先复用空闲，否则新建并执行 ext_boot）。
@@ -225,6 +200,44 @@ pub async fn run_to_completion(
     rt.execute_script(name, source)?;
     rt.run_event_loop(PollEventLoopOptions::default()).await?;
     Ok(())
+}
+
+/// 新建一个 JsRuntime（v0.1.149 worker plane：从 RuntimePool::spawn 抽出的主体，行为逐字不变）。
+/// 模块加载器取 StableState.loader；`heap_limit` = per-isolate 堆限额（Some = create_params
+/// heap_limits + near-heap-limit 回调，超限 terminate → fired 标志置位）。
+/// 池路径传 `stable.js_heap_limit`；worker 线程按参传显式限额（None = 不限额）。
+pub fn spawn_runtime(
+    stable: &Arc<StableState>,
+    inspect: bool,
+    heap_limit: Option<usize>,
+) -> JsRuntime {
+    let module_loader = stable.loader.clone().map(|inner| {
+        Rc::new(OjModuleLoader {
+            inner,
+            module_index: stable.module_index.clone(),
+        }) as Rc<dyn ModuleLoader>
+    });
+    // PR-4：Some(limit) = create_params.heap_limits + near-heap-limit 回调；
+    // 超限 terminate → fired 标志置位 → checkin 丢弃（不回池）。
+    let create_params = heap_limit.map(heap_create_params);
+    let mut rt = JsRuntime::new(RuntimeOptions {
+        extensions: {
+            let mut extensions = ws_client_extensions();
+            extensions.push(bridge_ext_init(stable.clone()));
+            // deno_* 扩展以构建机绝对路径声明 JS；进 runtime 前统一换为内嵌源码，
+            // 否则在非构建机上 JsRuntime 初始化即 ENOENT。
+            patch_fs_loaded_sources(&mut extensions);
+            extensions
+        },
+        inspector: inspect,
+        module_loader,
+        create_params,
+        ..Default::default()
+    });
+    if let Some(limit) = heap_limit {
+        install_heap_limit_callback(&mut rt, limit);
+    }
+    rt
 }
 
 /// 执行 ext_boot 模块一次：以 side module 加载 `await import("<spec>")` 并驱动 event loop。

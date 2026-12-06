@@ -1,10 +1,17 @@
 //! Worker isolate 数据平面（P0）：载荷/错误信封冻结形状 + slab 字节预算 + 接收缓冲。
 //! 纯 Rust 无 V8；WorkerManager（Task 2）与 JS ops（Task 3）只消费本模块签名。
 
+use deno_core::{JsRuntime, PollEventLoopOptions};
 use serde_json::Value;
-use slab::Slab;
-use std::collections::VecDeque;
-use std::sync::{Mutex, MutexGuard};
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use super::Bridge;
+use super::module_loader::versioned_specifier;
+use super::transpile;
 
 /// 工单载荷：JSON 主体 + 可选二进制附件（worker 入参与回包同形）。
 #[derive(Debug, Clone, PartialEq)]
@@ -95,13 +102,17 @@ struct Slot {
 struct SlabInner {
     /// Σ slot.bytes（在账字节）；post/mark_cancel/take 三处维护。
     in_flight: u64,
-    slots: Slab<Slot>,
+    /// seq → 条目。单调 seq 稀疏无界，Slab 的 vacant 槽复用模型不适用，用 map。
+    slots: HashMap<u64, Slot>,
 }
 
-/// 工单 slab：seq（= slab 键）→ 条目，in-flight 字节全局受 cap 约束。
+/// 工单 slab：seq → 条目，in-flight 字节全局受 cap 约束。
 /// post 预算判定先于 seq 分配（拒绝即零痕迹）；取消的条目迟到 complete 不复活。
+/// seq 由全局 `AtomicU64` 计数器分配（v0.1.149 P0 裁决：跨 take/cancel 周期严格
+/// 递增不复用——复用会让迟到的 slab.complete 写进新工单的条目）。
 pub struct WorkSlab {
     cap_bytes: u64,
+    seq_counter: AtomicU64,
     inner: Mutex<SlabInner>,
 }
 
@@ -109,6 +120,7 @@ impl WorkSlab {
     pub fn with_cap(cap_bytes: u64) -> Self {
         Self {
             cap_bytes,
+            seq_counter: AtomicU64::new(0),
             inner: Mutex::new(SlabInner::default()),
         }
     }
@@ -130,18 +142,39 @@ impl WorkSlab {
         }
         // 预算通过才分配 seq——拒绝路径零痕迹。
         inner.in_flight = got;
-        let seq = inner.slots.insert(Slot {
-            bytes: len,
-            cancelled: false,
-            result: None,
-        });
-        Ok(seq as u64)
+        let seq = self.seq_counter.fetch_add(1, Ordering::Relaxed);
+        inner.slots.insert(
+            seq,
+            Slot {
+                bytes: len,
+                cancelled: false,
+                result: None,
+            },
+        );
+        Ok(seq)
+    }
+
+    /// 死亡广播（v0.1.149 P0 裁决新增）：对所有未完成、未取消的条目 complete
+    /// 死亡信封——已完成的条目不动（不覆盖真实结果），已取消的经 complete 收殓。
+    pub fn broadcast_dead(&self, env: ErrorEnvelope) {
+        let pending: Vec<u64> = {
+            let inner = self.lock();
+            inner
+                .slots
+                .iter()
+                .filter(|(_, s)| s.result.is_none())
+                .map(|(seq, _)| *seq)
+                .collect()
+        };
+        for seq in pending {
+            self.complete(seq, Err(env.clone()));
+        }
     }
 
     /// 置取消位并归还记账字节；条目残骸由 complete/take 顺路收殓。
     pub fn mark_cancel(&self, seq: u64) {
         let mut inner = self.lock();
-        let released = inner.slots.get_mut(seq as usize).map(|slot| {
+        let released = inner.slots.get_mut(&seq).map(|slot| {
             slot.cancelled = true;
             std::mem::take(&mut slot.bytes)
         });
@@ -153,9 +186,9 @@ impl WorkSlab {
     pub fn complete(&self, seq: u64, result: Result<Reply, ErrorEnvelope>) {
         let mut inner = self.lock();
         // 已取消（收殓残骸）/ 已取走（条目不在）= no-op。
-        if let Some(slot) = inner.slots.get_mut(seq as usize) {
+        if let Some(slot) = inner.slots.get_mut(&seq) {
             if slot.cancelled {
-                inner.slots.remove(seq as usize);
+                inner.slots.remove(&seq);
             } else {
                 slot.result = Some(result);
             }
@@ -164,8 +197,7 @@ impl WorkSlab {
 
     pub fn take(&self, seq: u64) -> Option<Result<Reply, ErrorEnvelope>> {
         let mut inner = self.lock();
-        let idx = seq as usize;
-        let slot = inner.slots.get_mut(idx)?;
+        let slot = inner.slots.get_mut(&seq)?;
         let done = slot.result.take();
         if done.is_none() && !slot.cancelled {
             // 未完成：条目留位（complete 仍可写入），不消费。
@@ -173,14 +205,14 @@ impl WorkSlab {
         }
         let bytes = std::mem::take(&mut slot.bytes);
         inner.in_flight -= bytes;
-        inner.slots.remove(idx);
+        inner.slots.remove(&seq);
         done
     }
 
     pub fn poll_done(&self, seq: u64) -> bool {
         self.lock()
             .slots
-            .get(seq as usize)
+            .get(&seq)
             .is_some_and(|s| s.result.is_some())
     }
 
@@ -244,6 +276,12 @@ impl RecvBuffer {
         Some(r)
     }
 
+    /// 终态观测（v0.1.149 P0 裁决新增）：RecvTicket::next 依赖它区分
+    /// 「空但开放（继续等）」与「closed（返回死亡信封）」。
+    pub fn is_closed(&self) -> bool {
+        self.lock().closed
+    }
+
     pub fn close(&self) {
         let mut inner = self.lock();
         // 离场即弃：take 此后恒 None，滞留结果不留账。
@@ -251,6 +289,941 @@ impl RecvBuffer {
         inner.q.clear();
         inner.bytes = 0;
     }
+}
+
+// ===== 控制面（v0.1.149 P0 Task 2）：WorkerManager + worker 线程 =====
+
+/// worker driver JS（**纯 ASCII**——与 bootstrap.js 同款门禁，非 ASCII 会触发
+/// "Extension code must be 7-bit ASCII"）。职责：
+/// - 预声明 `globalThis.onmessage = null`：entry 是 strict-mode ESM，裸标识符赋值
+///   `onmessage = ...` 只有在该全局属性已存在时才合法（否则 ReferenceError）。
+/// - `__ojWorkerReceive(msg)`：宿主直注 JSON 字面量参数后调用的投递口——读
+///   `globalThis.onmessage`（可 await），handler 异常不杀死 isolate，改记
+///   `__ojWorker.error` 由宿主读回（信封 kind=handler，worker 存活）。
+/// - `postMessage(m)`：JS 回包口，入 replies 数组按序交宿主路由（首条 → 工单，
+///   其余 → RecvBuffer）。bytes 通道本任务不实现（Task 3 换 op 通道时实现）。
+const WORKER_DRIVER_JS: &str = r#"
+globalThis.__ojWorker = { replies: [], error: null };
+globalThis.onmessage = null;
+globalThis.postMessage = (m) => { globalThis.__ojWorker.replies.push(m); };
+globalThis.__ojWorkerReceive = async (msg) => {
+  if (typeof globalThis.onmessage !== "function") {
+    globalThis.__ojWorker.error = "worker entry has no onmessage handler";
+    return;
+  }
+  try {
+    await globalThis.onmessage(msg);
+  } catch (e) {
+    globalThis.__ojWorker.error = String((e && e.message) || e);
+  }
+};
+"#;
+
+/// driver 模块 spec（固定字面量；每 isolate 独立 module map，不与业务模块冲突，
+/// 同 boot_runtime 的 `file:///oj/ext_boot.js` 范式）。
+const WORKER_DRIVER_SPEC: &str = "file:///oj/worker_driver.js";
+
+/// 投递/读取脚本名（execute_script 的 name 参数，仅诊断用）。
+const MSG_SCRIPT: &str = "oj_worker_msg.js";
+const CLEAR_SCRIPT: &str = "oj_worker_clear.js";
+const REPLIES_SCRIPT: &str = "oj_worker_replies.js";
+const ERROR_SCRIPT: &str = "oj_worker_error.js";
+
+/// 回包读回脚本：宿主只取一个字符串（数组 JSON），无需任何 v8 scope 之外的值通道。
+const READ_REPLIES: &str = "JSON.stringify(globalThis.__ojWorker.replies)";
+const READ_ERROR: &str = "JSON.stringify(globalThis.__ojWorker.error)";
+const CLEAR_STATE: &str = "globalThis.__ojWorker.replies = []; globalThis.__ojWorker.error = null;";
+
+/// ticket 轮询的 yield 预算与退避（照抄 ffi.rs await_ffi：前 64 轮 yield_now，
+/// 之后 500µs 睡眠——快操作零延迟，慢操作不烧核）。
+const TICKET_SPIN_BUDGET: u32 = 64;
+const TICKET_BACKOFF: Duration = Duration::from_micros(500);
+
+/// 看门狗 terminate 后的兜底 event loop 窗口（SIGSEGV 纪律，run_task 同款；
+/// 未轮询完 event loop 的 isolate 析构有 V8 句柄错误前科）。
+const DRAIN_WINDOW: Duration = Duration::from_secs(1);
+
+/// spawn 等待 entry 装载回执的上界：装载自臂 budget + boot 自臂 2s + 余量。
+/// 正常启动毫秒级；超界只在病态 entry 上发生（线程侧 funnel 保证名额最终归还）。
+fn startup_wait(budget: Duration) -> Duration {
+    budget + super::runtime::BOOT_TIMEOUT + Duration::from_secs(5)
+}
+
+/// Bridge 工厂：worker 线程内调用 `(make)()` 得 Bridge → `stable()` 取共享状态 →
+/// 即刻 drop Bridge（池与看门狗随之释放）。工厂本体 Send+Sync，产物 Bridge 不跨线程。
+pub type BridgeMake = Arc<dyn Fn() -> Bridge + Send + Sync>;
+
+/// worker plane 的预算面（config `work:` 段 → 运行期参数）。
+#[derive(Debug, Clone)]
+pub struct WorkLimits {
+    /// worker isolate 并发上限。
+    pub max_workers: usize,
+    /// 单笔工单看门狗（post 未指定 budget 时的缺省；entry 装载期亦用此自臂）。
+    pub budget: Duration,
+    /// 单条消息（载荷或回包）字节上限。
+    pub max_message_bytes: u64,
+    /// 全部 in-flight 工单字节总上限（slab 记账口径）。
+    pub max_slab_bytes: u64,
+    /// 空 worker 退役时长。
+    pub idle_ttl: Duration,
+    /// spawn 显式 heap_limit=None 时的兜底堆上限（装配期注入；仍 None → 回落
+    /// `stable.js_heap_limit`，再 None → 不限额）。
+    pub default_heap: Option<usize>,
+}
+
+impl WorkLimits {
+    pub fn from_cfg(cfg: &crate::config::WorkCfg, default_heap: Option<usize>) -> Self {
+        Self {
+            max_workers: cfg.max_workers,
+            budget: Duration::from_millis(cfg.budget_ms),
+            max_message_bytes: cfg.max_message_bytes,
+            max_slab_bytes: cfg.max_slab_bytes,
+            idle_ttl: Duration::from_secs(cfg.idle_ttl_secs),
+            default_heap,
+        }
+    }
+}
+
+/// spawn 失败（同步可见：entry 缺失 / entry 装载崩溃）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpawnError {
+    EntryNotFound(String),
+    EntryCrashed(String),
+}
+
+impl std::fmt::Display for SpawnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::EntryNotFound(m) => write!(f, "worker entry not found: {m}"),
+            Self::EntryCrashed(m) => write!(f, "worker entry crashed: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for SpawnError {}
+
+/// post/recv 拒绝（Busy/Unknown 为纯门禁；Dead/Overweight 带完整信封）。
+#[derive(Debug, Clone, PartialEq)]
+pub enum PostError {
+    Busy,
+    Dead(ErrorEnvelope),
+    Unknown,
+    Overweight(ErrorEnvelope),
+}
+
+impl std::fmt::Display for PostError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Busy => write!(f, "worker busy"),
+            Self::Dead(e) => write!(f, "worker dead: {} ({})", e.kind.as_str(), e.message),
+            Self::Unknown => write!(f, "unknown worker"),
+            Self::Overweight(e) => {
+                write!(
+                    f,
+                    "worker message overweight: {} ({})",
+                    e.kind.as_str(),
+                    e.message
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for PostError {}
+
+/// 投递给 worker 循环的入站消息（tokio mpsc；worker 自身 runtime 上 await）。
+enum Inbound {
+    /// 工单：slab 已记账的 seq + JSON 主体 + 本笔看门狗预算。
+    Msg {
+        seq: u64,
+        json: Value,
+        budget: Duration,
+    },
+    /// 停机（manager terminate / shutdown / Drop）：唤醒停靠在 recv 的 worker。
+    Die,
+}
+
+/// worker 共享核心：线程体与 manager 两侧共持（字段级别均无 await 跨锁）。
+struct WorkerCore {
+    id: u64,
+    /// spawn 时的 manager 换代计数（`sweep_generation` 只杀小于该值的旧代）。
+    generation: u64,
+    busy: AtomicBool,
+    dead: AtomicBool,
+    /// 消息边界 terminate 标记（sweep_generation 对忙者置位；dispatch 回到边界自查）。
+    retire: AtomicBool,
+    /// 死亡收殓一次性闸（broadcast_dead + recv.close 只跑一遍）。
+    finalized: AtomicBool,
+    /// 死亡信封（first-writer-wins：terminate 先写则 worker 死亡时沿用）。
+    death: Arc<Mutex<Option<ErrorEnvelope>>>,
+    /// 看门狗：worker 启动即 take 走（watchdog 生命周期 = worker 生命周期），
+    /// exit 时 drop → 看门狗线程 join，不残留。
+    kill: Mutex<Option<Arc<super::runtime::KillSwitch>>>,
+    tx: tokio::sync::mpsc::UnboundedSender<Inbound>,
+    slab: Arc<WorkSlab>,
+    recv: Arc<RecvBuffer>,
+    /// 最近活动时刻（post 与 dispatch 完成各更新一次；sweep_idle 依据）。
+    last_active: Mutex<Instant>,
+}
+
+struct WorkerEntry {
+    core: Arc<WorkerCore>,
+    /// join 收口句柄（仅 shutdown_join 取用；terminate 不 join）。
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+/// worker isolate 管理器：每 worker = 独立 OS 线程 + own current_thread tokio runtime
+/// + own JsRuntime（从 StableState 派生）。Send+Sync；主侧拉取式投递（post → mpsc）。
+pub struct WorkerManager {
+    make: BridgeMake,
+    limits: WorkLimits,
+    workers: Mutex<HashMap<u64, WorkerEntry>>,
+    next_id: AtomicU64,
+    /// 换代计数（1 起；`bump_generation` 递增，新 spawn 记当前值）。
+    generation: AtomicU64,
+    /// 存活名额（含启动中预留；与 dead 的 false→true 翻转严格一增一减成对）。
+    live: Arc<AtomicUsize>,
+}
+
+impl WorkerManager {
+    /// 构造。**不持 StableState**——worker 线程内 `(make)()` 得 Bridge → `stable()`
+    /// 取，再 drop Bridge，避免 Extras 装配鸡生蛋。
+    pub fn new(make: BridgeMake, limits: WorkLimits) -> Arc<Self> {
+        Arc::new(Self {
+            make,
+            limits,
+            workers: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
+            generation: AtomicU64::new(1),
+            live: Arc::new(AtomicUsize::new(0)),
+        })
+    }
+
+    /// 存活（含启动中）worker 数。
+    pub fn live(&self) -> usize {
+        self.live.load(Ordering::SeqCst)
+    }
+
+    /// 当前换代计数。
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    /// 递增换代计数（此后新 spawn 记新值；旧代由 `sweep_generation` 清扫）。
+    pub fn bump_generation(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// 拉起一个 worker（独立线程）。entry 装载结果经线程内回执通道**同步可见**：
+    /// 装载错 → `EntryCrashed`；缺文件 → `EntryNotFound`；超 `max_workers` →
+    /// `EntryCrashed("worker limit reached (live=N, max=M)")`（文案 spec 冻结）。
+    pub fn spawn(&self, entry: &Path, heap_limit: Option<usize>) -> Result<u64, SpawnError> {
+        if !entry.exists() {
+            return Err(SpawnError::EntryNotFound(entry.display().to_string()));
+        }
+        let (report_tx, report_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let mut workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+        let live_now = self.live.load(Ordering::SeqCst);
+        if live_now >= self.limits.max_workers {
+            return Err(SpawnError::EntryCrashed(format!(
+                "worker limit reached (live={live_now}, max={})",
+                self.limits.max_workers
+            )));
+        }
+        // 名额即预留：与「dead 的 false→true 翻转」侧的减严格成对（spawn 失败回执 /
+        // terminate / 线程死亡三路都以同一种 guarded swap 归还）。
+        self.live.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let core = Arc::new(WorkerCore {
+            id,
+            generation: self.generation.load(Ordering::SeqCst),
+            busy: AtomicBool::new(false),
+            dead: AtomicBool::new(false),
+            retire: AtomicBool::new(false),
+            finalized: AtomicBool::new(false),
+            death: Arc::new(Mutex::new(None)),
+            kill: Mutex::new(Some(super::runtime::KillSwitch::spawn())),
+            tx,
+            slab: Arc::new(WorkSlab::with_cap(self.limits.max_slab_bytes)),
+            recv: Arc::new(RecvBuffer::with_cap(self.limits.max_slab_bytes)),
+            last_active: Mutex::new(Instant::now()),
+        });
+        let thread = std::thread::Builder::new()
+            .name(format!("oj-worker-{id}"))
+            .spawn({
+                let make = self.make.clone();
+                let limits = self.limits.clone();
+                let live = self.live.clone();
+                let core = core.clone();
+                let entry = entry.to_path_buf();
+                move || worker_thread(make, limits, entry, heap_limit, core, rx, report_tx, live)
+            })
+            .map_err(|e| {
+                self.live.fetch_sub(1, Ordering::SeqCst);
+                SpawnError::EntryCrashed(format!("thread spawn: {e}"))
+            })?;
+        // 先入册再等回执：回执 Err 时经 mark_spawn_failed 置死（此后 post → Dead）。
+        workers.insert(
+            id,
+            WorkerEntry {
+                core,
+                thread: Mutex::new(Some(thread)),
+            },
+        );
+        drop(workers);
+        match report_rx.recv_timeout(startup_wait(self.limits.budget)) {
+            Ok(Ok(())) => Ok(id),
+            Ok(Err(msg)) => {
+                self.mark_spawn_failed(id, env(ErrorKind::Crashed, msg.clone()));
+                Err(SpawnError::EntryCrashed(msg))
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                Err(SpawnError::EntryCrashed("worker startup timed out".into()))
+            }
+            // 线程已自葬（funnel 已翻转 dead 并归还名额），无需回补。
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(SpawnError::EntryCrashed(
+                "worker exited during startup".into(),
+            )),
+        }
+    }
+
+    /// 回执 Err（装载失败）：置死 + 归还名额（与线程 funnel 同款 guarded swap）。
+    fn mark_spawn_failed(&self, id: u64, env_: ErrorEnvelope) {
+        let core = {
+            let workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+            workers.get(&id).map(|e| e.core.clone())
+        };
+        let Some(core) = core else { return };
+        {
+            let mut slot = core.death.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                *slot = Some(env_);
+            }
+        }
+        if !core.dead.swap(true, Ordering::SeqCst) {
+            self.live.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// 投递工单。门禁序：dead → Dead / busy → Busy / 消息超限 → Overweight /
+    /// slab 满 → Overweight（spec：slab 满与消息超限同归 overweight 语义）。
+    /// busy 先置位再入队（杜绝「worker 先清位、post 后置位」的丢位竞态）。
+    pub fn post(
+        &self,
+        id: u64,
+        payload: WorkPayload,
+        budget: Option<Duration>,
+    ) -> Result<PostTicket, PostError> {
+        let workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+        let core = &workers.get(&id).ok_or(PostError::Unknown)?.core;
+        if core.dead.load(Ordering::SeqCst) {
+            return Err(PostError::Dead(dead_error(core)));
+        }
+        if core.busy.load(Ordering::SeqCst) {
+            return Err(PostError::Busy);
+        }
+        let len = payload_len(&payload);
+        if len > self.limits.max_message_bytes {
+            return Err(PostError::Overweight(env(
+                ErrorKind::Overweight,
+                format!(
+                    "worker message overweight (got={len}, limit={})",
+                    self.limits.max_message_bytes
+                ),
+            )));
+        }
+        let seq = core.slab.post(&payload).map_err(|b| {
+            PostError::Overweight(env(
+                ErrorKind::Overweight,
+                format!("worker slab over budget (got={}, limit={})", b.got, b.limit),
+            ))
+        })?;
+        core.busy.store(true, Ordering::SeqCst);
+        *core.last_active.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        if core
+            .tx
+            .send(Inbound::Msg {
+                seq,
+                json: payload.json,
+                budget: budget.unwrap_or(self.limits.budget),
+            })
+            .is_err()
+        {
+            // 接收端已 drop = worker 线程已亡而 dead 未及置位（回执竞争窗口）；收殓。
+            core.slab.mark_cancel(seq);
+            core.busy.store(false, Ordering::SeqCst);
+            return Err(PostError::Dead(env(
+                ErrorKind::Terminated,
+                "worker terminated",
+            )));
+        }
+        Ok(PostTicket {
+            slab: core.slab.clone(),
+            seq,
+        })
+    }
+
+    /// 取结果接收 ticket（worker 死亡 → Dead）。
+    pub fn recv(&self, id: u64) -> Result<RecvTicket, PostError> {
+        let workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+        let core = &workers.get(&id).ok_or(PostError::Unknown)?.core;
+        if core.dead.load(Ordering::SeqCst) {
+            return Err(PostError::Dead(dead_error(core)));
+        }
+        Ok(RecvTicket {
+            recv: core.recv.clone(),
+            death: core.death.clone(),
+        })
+    }
+
+    /// 停掉一个 worker（幂等）：填死亡信封（first-writer-wins）+ 置 dead +
+    /// 归还名额 + 投 Die 唤醒停靠。**不 join**（join 收口在 shutdown_join）。
+    pub fn terminate(&self, id: u64) {
+        let core = {
+            let workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+            workers.get(&id).map(|e| e.core.clone())
+        };
+        let Some(core) = core else { return };
+        self.terminate_core(&core);
+    }
+
+    fn terminate_core(&self, core: &Arc<WorkerCore>) {
+        {
+            let mut slot = core.death.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                *slot = Some(env(ErrorKind::Terminated, "worker terminated"));
+            }
+        }
+        if !core.dead.swap(true, Ordering::SeqCst) {
+            self.live.fetch_sub(1, Ordering::SeqCst);
+        }
+        let _ = core.tx.send(Inbound::Die);
+    }
+
+    /// 退役空闲超 `idle_ttl` 的非忙 worker（与 worker 自身 inbound timeout 自尽
+    /// 幂等——谁先到谁做，double-terminate 无害）。
+    pub fn sweep_idle(&self) {
+        let now = Instant::now();
+        let victims: Vec<Arc<WorkerCore>> = {
+            let workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+            workers
+                .values()
+                .filter(|e| {
+                    let c = &e.core;
+                    !c.dead.load(Ordering::SeqCst)
+                        && !c.busy.load(Ordering::SeqCst)
+                        && now.duration_since(
+                            *c.last_active.lock().unwrap_or_else(|e| e.into_inner()),
+                        ) > self.limits.idle_ttl
+                })
+                .map(|e| e.core.clone())
+                .collect()
+        };
+        for c in victims {
+            self.terminate_core(&c);
+        }
+    }
+
+    /// 换代清扫：generation < 目标值的 worker——空闲即 terminate；忙者标记
+    /// 「消息边界 terminate」（dispatch 回到边界自葬）。
+    /// 参数名避开 edition 2024 保留字 `gen`。
+    pub fn sweep_generation(&self, target_gen: u64) {
+        let (idle, busy): (Vec<Arc<WorkerCore>>, Vec<Arc<WorkerCore>>) = {
+            let workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+            workers
+                .values()
+                .filter(|e| e.core.generation < target_gen && !e.core.dead.load(Ordering::SeqCst))
+                .map(|e| e.core.clone())
+                .partition(|c| !c.busy.load(Ordering::SeqCst))
+        };
+        for c in idle {
+            self.terminate_core(&c);
+        }
+        for c in busy {
+            c.retire.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// 停机（置死 + Die 唤醒），不 join。
+    fn shutdown(&self) {
+        let cores: Vec<Arc<WorkerCore>> = {
+            let workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+            workers.values().map(|e| e.core.clone()).collect()
+        };
+        for c in cores {
+            if !c.dead.load(Ordering::SeqCst) {
+                self.terminate_core(&c);
+            }
+        }
+    }
+
+    /// 停机 + join 全部 worker 线程（测试/卸载收场防泄漏；阻塞调用）。
+    pub fn shutdown_join(&self) {
+        self.shutdown();
+        let handles: Vec<std::thread::JoinHandle<()>> = {
+            let mut workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::new();
+            for e in workers.values_mut() {
+                if let Some(h) = e.thread.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                    out.push(h);
+                }
+            }
+            out
+        };
+        for h in handles {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for WorkerManager {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+// ===== 拉取式结果 ticket（无 waker 轮询退避，Drop = mark_cancel）=====
+
+/// post 的结果句柄：`result(self)` 消费 ticket 返回 future；future 持 (slab Arc, seq)，
+/// **future 的 Drop 执行 mark_cancel**（FfiGuard 语义）；ticket 自身无 Drop。
+pub struct PostTicket {
+    slab: Arc<WorkSlab>,
+    seq: u64,
+}
+
+impl std::fmt::Debug for PostTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PostTicket")
+            .field("seq", &self.seq)
+            .finish()
+    }
+}
+
+struct PostGuard {
+    slab: Arc<WorkSlab>,
+    seq: u64,
+}
+
+impl Drop for PostGuard {
+    fn drop(&mut self) {
+        self.slab.mark_cancel(self.seq);
+    }
+}
+
+impl PostTicket {
+    pub fn result(self) -> impl Future<Output = Result<Reply, ErrorEnvelope>> {
+        let guard = PostGuard {
+            slab: self.slab,
+            seq: self.seq,
+        };
+        async move {
+            let mut polls: u32 = 0;
+            loop {
+                if let Some(r) = guard.slab.take(guard.seq) {
+                    return r;
+                }
+                polls += 1;
+                if polls <= TICKET_SPIN_BUDGET {
+                    tokio::task::yield_now().await;
+                } else {
+                    tokio::time::sleep(TICKET_BACKOFF).await;
+                }
+            }
+        }
+    }
+}
+
+/// recv 的句柄：`next(self)` 消费返回 future；先排空缓冲，缓冲空且 worker 已死
+/// → Err(死亡信封)。future Drop 无需动作（缓冲非工单，无取消记账）。
+pub struct RecvTicket {
+    recv: Arc<RecvBuffer>,
+    death: Arc<Mutex<Option<ErrorEnvelope>>>,
+}
+
+impl RecvTicket {
+    /// 签名按 brief 保持 `-> impl Future`（async fn 是其等价形式；与
+    /// PostTicket::result 保持同形——返回值都是无 waker 轮询退避 future）。
+    #[allow(clippy::manual_async_fn)]
+    pub fn next(self) -> impl Future<Output = Result<Reply, ErrorEnvelope>> {
+        async move {
+            let mut polls: u32 = 0;
+            loop {
+                if let Some(r) = self.recv.take() {
+                    return Ok(r);
+                }
+                if self.recv.is_closed() {
+                    return Err(self
+                        .death
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone()
+                        .unwrap_or_else(|| env(ErrorKind::Terminated, "worker terminated")));
+                }
+                polls += 1;
+                if polls <= TICKET_SPIN_BUDGET {
+                    tokio::task::yield_now().await;
+                } else {
+                    tokio::time::sleep(TICKET_BACKOFF).await;
+                }
+            }
+        }
+    }
+}
+
+// ===== worker 线程体 =====
+
+/// 契约钉：manager 与两侧 ticket 必须跨线程可用（brief 断言 WorkerManager Send+Sync；
+/// ticket futures 由 Task 3 的 op await 持有）。
+#[allow(dead_code)]
+fn _assert_worker_plane_send_sync() {
+    fn check<T: Send + Sync>() {}
+    check::<WorkerManager>();
+    check::<PostTicket>();
+    check::<RecvTicket>();
+}
+
+fn env(kind: ErrorKind, message: impl Into<String>) -> ErrorEnvelope {
+    ErrorEnvelope {
+        kind,
+        message: message.into(),
+        data: None,
+    }
+}
+
+/// 死亡信封快照（funnel 已填则取真值；否则用 fallback——调用方语境）。
+fn dead_error(core: &WorkerCore) -> ErrorEnvelope {
+    core.death
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_else(|| env(ErrorKind::Terminated, "worker terminated"))
+}
+
+/// 死亡收殓（一次性）：信封 first-writer-wins → dead 翻转侧归还名额 →
+/// broadcast slab 在途条目 + recv.close（finalized 闸保证只跑一遍）。
+fn finalize_death(core: &Arc<WorkerCore>, live: &AtomicUsize, env_: ErrorEnvelope) {
+    {
+        let mut slot = core.death.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(env_);
+        }
+    }
+    if !core.dead.swap(true, Ordering::SeqCst) {
+        live.fetch_sub(1, Ordering::SeqCst);
+    }
+    if !core.finalized.swap(true, Ordering::SeqCst) {
+        let snapshot = dead_error(core);
+        core.slab.broadcast_dead(snapshot);
+        core.recv.close();
+    }
+}
+
+/// panic payload → 可读消息。
+fn panic_msg(p: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = p.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = p.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".into()
+    }
+}
+
+/// 线程入口：整个 block_on 包 catch_unwind（AssertUnwindSafe）——panic → 广播死亡
+/// （kind=crashed）+ 释放名额，**绝不补员**。参数 8 个为线程闭包捕获面，不收编结构体。
+#[allow(clippy::too_many_arguments)]
+fn worker_thread(
+    make: BridgeMake,
+    limits: WorkLimits,
+    entry: PathBuf,
+    heap_limit: Option<usize>,
+    core: Arc<WorkerCore>,
+    rx: tokio::sync::mpsc::UnboundedReceiver<Inbound>,
+    report: std::sync::mpsc::SyncSender<Result<(), String>>,
+    live: Arc<AtomicUsize>,
+) {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let tokio_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("worker tokio rt");
+        tokio_rt.block_on(worker_main(
+            make,
+            limits,
+            entry,
+            heap_limit,
+            core.clone(),
+            rx,
+            report,
+        ))
+    }));
+    match outcome {
+        Ok(env_) => finalize_death(&core, &live, env_),
+        Err(p) => finalize_death(
+            &core,
+            &live,
+            env(
+                ErrorKind::Crashed,
+                format!("worker panicked: {}", panic_msg(&*p)),
+            ),
+        ),
+    }
+}
+
+/// 看门狗 terminate 后的兜底轮（有界 1s）：未排空的 isolate 析构有 SIGSEGV 前科，
+/// 被终止的 isolate 也不保证 event loop 能返回——超时即放弃（runtime 反正丢弃）。
+async fn drain_after_kill(rt: &mut JsRuntime) {
+    let _ = tokio::time::timeout(
+        DRAIN_WINDOW,
+        rt.run_event_loop(PollEventLoopOptions::default()),
+    )
+    .await;
+}
+
+/// execute_script 取回一个字符串（JSON.stringify 的产物恒为 string 原语）。
+fn script_string(rt: &mut JsRuntime, name: &'static str, code: &str) -> Result<String, String> {
+    // execute_script 的 IntoModuleCodeString 只收 'static str / String——动态拼的脚本走 String。
+    let global = rt
+        .execute_script(name, code.to_string())
+        .map_err(|e| e.to_string())?;
+    deno_core::scope!(scope, rt);
+    let local = deno_core::v8::Local::new(scope, global);
+    let s = deno_core::v8::Local::<deno_core::v8::String>::try_from(local)
+        .map_err(|_| format!("{name}: value is not a string"))?;
+    Ok(s.to_rust_string_lossy(scope))
+}
+
+/// execute_script（忽略结果值——clear 等副作用脚本）。
+fn script_exec(rt: &mut JsRuntime, name: &'static str, code: &str) -> Result<(), String> {
+    rt.execute_script(name, code.to_string())
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// 读回 worker 状态：回包数组（JSON）+ handler 错误（null → None）。
+fn harvest_worker_state(rt: &mut JsRuntime) -> Result<(Vec<Value>, Option<String>), String> {
+    let arr = script_string(rt, REPLIES_SCRIPT, READ_REPLIES)?;
+    let replies: Vec<Value> =
+        serde_json::from_str(&arr).map_err(|e| format!("replies parse: {e}"))?;
+    let err_json = script_string(rt, ERROR_SCRIPT, READ_ERROR)?;
+    let err = match serde_json::from_str::<Value>(&err_json) {
+        Ok(Value::Null) | Err(_) => None,
+        Ok(Value::String(s)) => Some(s),
+        Ok(other) => Some(other.to_string()),
+    };
+    Ok((replies, err))
+}
+
+/// worker 主体：所有死亡路径收敛为返回死亡信封（线程尾 funnel 统一收殓）。
+#[allow(clippy::too_many_lines)]
+async fn worker_main(
+    make: BridgeMake,
+    limits: WorkLimits,
+    entry: PathBuf,
+    heap_limit: Option<usize>,
+    core: Arc<WorkerCore>,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<Inbound>,
+    report: std::sync::mpsc::SyncSender<Result<(), String>>,
+) -> ErrorEnvelope {
+    // 1) 共享状态：线程内 make 出 Bridge → stable() → 即刻 drop Bridge。
+    let stable = { (make)().stable() };
+    // 2) isolate：堆限额 spawn(None) 显式参 → limits.default_heap → stable 缺省。
+    let heap = heap_limit.or(limits.default_heap).or(stable.js_heap_limit);
+    let mut rt = super::runtime::spawn_runtime(&stable, false, heap);
+    let kill = {
+        let mut slot = core.kill.lock().unwrap_or_else(|e| e.into_inner());
+        slot.take().expect("worker kill present exactly once")
+    };
+    let handle = rt.v8_isolate().thread_safe_handle();
+
+    // 3) boot（stable.boot Some → boot_runtime，BOOT_TIMEOUT 自臂）。
+    if let Some(spec) = stable.boot.clone() {
+        kill.arm(handle.clone(), super::runtime::BOOT_TIMEOUT);
+        let result = super::runtime::boot_runtime(&mut rt, &spec).await;
+        let fired = kill.disarm();
+        if fired {
+            drain_after_kill(&mut rt).await;
+            return env(ErrorKind::Budget, "worker boot exceeded 2s watchdog");
+        }
+        if super::runtime::heap_guard_fired(&rt) {
+            drain_after_kill(&mut rt).await;
+            return env(ErrorKind::Oom, "worker boot fired js heap limit");
+        }
+        if let Err(e) = result {
+            drain_after_kill(&mut rt).await;
+            return env(ErrorKind::Crashed, format!("worker boot: {e}"));
+        }
+    }
+
+    // 4) driver 装载（常量代码，无需武装）。
+    let drv_spec = match deno_core::ModuleSpecifier::parse(WORKER_DRIVER_SPEC) {
+        Ok(s) => s,
+        Err(e) => return env(ErrorKind::Crashed, format!("worker driver spec: {e}")),
+    };
+    {
+        let loaded: Result<(), deno_core::error::CoreError> = async {
+            let id = rt
+                .load_side_es_module_from_code(&drv_spec, WORKER_DRIVER_JS.to_string())
+                .await?;
+            let eval = rt.mod_evaluate(id);
+            rt.run_event_loop(PollEventLoopOptions::default()).await?;
+            eval.await?;
+            Ok(())
+        }
+        .await;
+        if let Err(e) = loaded {
+            drain_after_kill(&mut rt).await;
+            return env(ErrorKind::Crashed, format!("worker driver load: {e}"));
+        }
+    }
+
+    // 5) entry 装载（run_task 范式：cached_transpile + versioned_specifier + side module；
+    // 装载期 KillSwitch 自臂 limits.budget——评审 A/C4 创建期同臂）。
+    let src = match transpile::cached_transpile(&entry) {
+        Ok(s) => s,
+        Err(e) => {
+            let msg = format!("worker entry compile: {e}");
+            let _ = report.send(Err(msg.clone()));
+            return env(ErrorKind::Crashed, msg);
+        }
+    };
+    let spec = match versioned_specifier(&entry) {
+        Ok(s) => s,
+        Err(e) => {
+            let msg = format!("worker entry spec: {e}");
+            let _ = report.send(Err(msg.clone()));
+            return env(ErrorKind::Crashed, msg);
+        }
+    };
+    kill.arm(handle.clone(), limits.budget);
+    let loaded: Result<(), deno_core::error::CoreError> = async {
+        let id = rt
+            .load_side_es_module_from_code(&spec, format!("{src}\n"))
+            .await?;
+        let eval = rt.mod_evaluate(id);
+        rt.run_event_loop(PollEventLoopOptions::default()).await?;
+        eval.await?;
+        Ok(())
+    }
+    .await;
+    let fired = kill.disarm();
+    if fired {
+        drain_after_kill(&mut rt).await;
+        let msg = format!("worker entry load exceeded budget ({:?})", limits.budget);
+        let _ = report.send(Err(msg.clone()));
+        return env(ErrorKind::Budget, msg);
+    }
+    if super::runtime::heap_guard_fired(&rt) {
+        drain_after_kill(&mut rt).await;
+        let msg = "worker entry load fired js heap limit";
+        let _ = report.send(Err(msg.into()));
+        return env(ErrorKind::Oom, msg);
+    }
+    if let Err(e) = loaded {
+        drain_after_kill(&mut rt).await;
+        let msg = format!("worker entry load: {e}");
+        let _ = report.send(Err(msg.clone()));
+        return env(ErrorKind::Crashed, msg);
+    }
+    // spawn 调用者已放弃（超时/丢弃）→ 不再上岗。
+    if report.send(Ok(())).is_err() {
+        return env(
+            ErrorKind::Terminated,
+            "worker startup abandoned (spawn caller gone)",
+        );
+    }
+
+    // 6) 消息循环：停靠 = tokio mpsc recv（C5 合规）；空闲 TTL 超时自尽。
+    // 所有出口 break 出循环收敛到循环后的 1s 有界兜底轮再 drop runtime
+    //（SIGSEGV 纪律：budget/oom/crashed/terminated 四条死亡路径同待遇）。
+    let death = loop {
+        if core.retire.load(Ordering::SeqCst) {
+            break env(ErrorKind::Terminated, "worker retired at generation sweep");
+        }
+        let msg = match tokio::time::timeout(limits.idle_ttl, rx.recv()).await {
+            Ok(Some(m)) => m,
+            Ok(None) => break env(ErrorKind::Terminated, "worker inbound channel closed"),
+            Err(_) => break env(ErrorKind::Terminated, "worker idle ttl expired"),
+        };
+        let Inbound::Msg { seq, json, budget } = msg else {
+            break env(ErrorKind::Terminated, "worker terminated");
+        };
+        // terminate 先到（死在队列里）→ 跳过 dispatch，等 Die 到站收殓。
+        if core.dead.load(Ordering::SeqCst) {
+            continue;
+        }
+        *core.last_active.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        // 直注 JSON literal：信封形状 {message: <payload.json>}（Task 3 起 bytes 走 op 通道）。
+        let lit = serde_json::to_string(&json).unwrap_or_else(|_| "null".into());
+        let code = format!(r#"globalThis.__ojWorkerReceive({{"message":{lit}}});"#);
+        kill.arm(handle.clone(), budget);
+        let dispatched: Result<(), deno_core::error::CoreError> = async {
+            rt.execute_script(MSG_SCRIPT, code)?;
+            rt.run_event_loop(PollEventLoopOptions::default()).await?;
+            Ok(())
+        }
+        .await;
+        let fired = kill.disarm();
+        if fired {
+            break env(
+                ErrorKind::Budget,
+                format!("worker {} message budget exceeded (seq={seq})", core.id),
+            );
+        }
+        if super::runtime::heap_guard_fired(&rt) {
+            break env(
+                ErrorKind::Oom,
+                format!("worker {} js heap limit fired (seq={seq})", core.id),
+            );
+        }
+        if let Err(e) = dispatched {
+            break env(
+                ErrorKind::Crashed,
+                format!("worker {} dispatch failed (seq={seq}): {e}", core.id),
+            );
+        }
+        let (replies, handler_err) = match harvest_worker_state(&mut rt) {
+            Ok(v) => v,
+            Err(e) => {
+                break env(
+                    ErrorKind::Crashed,
+                    format!("worker {} reply harvest failed (seq={seq}): {e}", core.id),
+                );
+            }
+        };
+        if let Err(e) = script_exec(&mut rt, CLEAR_SCRIPT, CLEAR_STATE) {
+            break env(
+                ErrorKind::Crashed,
+                format!("worker state clear failed (seq={seq}): {e}"),
+            );
+        }
+        if core.dead.load(Ordering::SeqCst) {
+            // dispatch 期间被 terminate：工单结果以死亡信封为准。
+            core.slab.complete(seq, Err(dead_error(&core)));
+        } else {
+            // 回包路由：首条 → 工单结果，其余 → 接收缓冲（recv 满则丢弃）。
+            for (i, v) in replies.into_iter().enumerate() {
+                let payload = WorkPayload {
+                    json: v,
+                    bytes: None,
+                };
+                if i == 0 {
+                    core.slab.complete(seq, Ok(payload));
+                } else {
+                    let _ = core.recv.push(payload);
+                }
+            }
+            // handler 异常（driver 已 catch）：信封 kind=handler，worker 存活。
+            if let Some(m) = handler_err {
+                core.slab.complete(seq, Err(env(ErrorKind::Handler, m)));
+            }
+        }
+        core.busy.store(false, Ordering::SeqCst);
+        *core.last_active.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    };
+    drain_after_kill(&mut rt).await;
+    death
 }
 
 #[cfg(test)]
