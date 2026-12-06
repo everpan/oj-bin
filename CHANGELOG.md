@@ -16,6 +16,17 @@
 
 详见 `docs/devkit/README.md`「版本同步要求」。
 
+## v0.1.150（未发布）
+
+**P1a 框架侧（engine 内置 P1 的本仓部分，计划
+`docs/superpowers/plans/2026-12-07-p1a-shim-wiring.md`）**：
+
+- worker 面接线：`new Worker` 在 oj serve / oj exec / oj test 可用（`work:` 配置段生效；
+  换代清扫挂热重载交接；嵌套 worker 计入同 manager 配额）。
+- REQ-U3 node shim：`node:crypto` / `node:buffer` / `node:zlib` 定向 shim（Rust 原语 +
+  vendor Buffer + loader 映射）+ `probe-nodecompat` 探针。
+- heap 50% 前置闸 + probe-worker 补 OOM 回收腿与主 loop 延迟腿（spec §5.1 验收补全）。
+
 ## v0.1.149（未发布）
 
 **engine worker 全量内置 P0（上游需求包 `oj-office/docs/18`，设计

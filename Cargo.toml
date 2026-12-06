@@ -91,6 +91,16 @@ object_store = { version = "0.14.1", features = ["aws"] }
 aes-gcm = { version = "0.10", features = ["std"] }
 x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
 hkdf = "0.12"
+# node:crypto / node:zlib 定向 shim 的 Rust 原语（v0.1.150 P1a，src/bridge/node_compat.rs）。
+# 六件均已在依赖树（sha1←axum/sqlx/tungstenite、hmac←hkdf、pbkdf2/cbc←pkcs5、
+# aes←aes-gcm/pkcs5、flate2←deno_web/serve/oj），显式声明防漂移（同 regex/ring 先例）
+# ——零新增编译单元；版本家族与既有 sha2/md-5/aes-gcm 对齐（digest 0.10 / cipher 0.4）。
+sha1 = "0.10"
+hmac = "0.12"
+pbkdf2 = "0.12"
+cbc = "0.1"
+aes = "0.8"
+flate2 = "1"
 
 # exec.run 超时组杀（ojm 批次，设计稿 §1.3.5）：kill(-pgid, SIGKILL)。std 无进程组
 # kill 原语；libc 已在依赖树（tokio/sqlx 等传递引入，lock 单版本 0.2.189），

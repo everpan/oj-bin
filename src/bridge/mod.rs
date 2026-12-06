@@ -78,6 +78,7 @@ mod module_loader;
 pub mod module_scan;
 pub mod mq;
 mod named_registry;
+pub mod node_compat;
 pub mod oidc;
 mod placeholder;
 pub mod platform;
