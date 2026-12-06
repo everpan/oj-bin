@@ -60,6 +60,10 @@ fn walk_ts_js(dir: &Path, out: &mut Vec<std::path::PathBuf>) -> std::io::Result<
             continue;
         }
         if p.is_dir() {
+            // bundles/ = 打包产物约定目录（REQ-U1），整目录排除（不递归）。
+            if entry.file_name() == "bundles" {
+                continue;
+            }
             walk_ts_js(&p, out)?;
         } else if matches!(
             p.extension().and_then(|s| s.to_str()),
@@ -628,6 +632,24 @@ mod tests {
         assert_eq!(extract_budget_ms("export const budgetMs = true;\n"), None);
         // 注释行不算声明
         assert_eq!(extract_budget_ms("// export const budgetMs = 5\n"), None);
+    }
+
+    /// BDD（REQ-U1）：bundles/ 为打包产物约定目录——任务扫描整目录跳过，
+    /// 其下的 task_* / *_task 约定文件不得当任务。
+    #[test]
+    fn given_bundles_dir_when_scan_then_excluded() {
+        let d = tmpdir("bundles");
+        let pool = d.join("tasks");
+        std::fs::create_dir_all(pool.join("bundles")).unwrap();
+        std::fs::write(pool.join("bundles/x_task.ts"), "export {};\n").unwrap();
+        std::fs::write(pool.join("real_task.ts"), "export {};\n").unwrap();
+        let out = scan_tasks(&pool, 64).unwrap();
+        assert_eq!(
+            out.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+            vec!["real"],
+            "bundles/ 须整目录排除：{out:?}"
+        );
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// BDD：同名双写（task_x + x_task）→ Err。

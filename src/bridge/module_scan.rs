@@ -248,7 +248,7 @@ pub fn resolve_roots(
                 continue;
             }
             let dirname = e.file_name().to_string_lossy().into_owned();
-            if Some(dirname.as_str()) == skip {
+            if Some(dirname.as_str()) == skip || dirname == "bundles" {
                 continue;
             }
             let mf = p.join("manifest.yaml");
@@ -293,7 +293,7 @@ pub fn resolve_roots(
 }
 
 /// 递归找含 `manifest.yaml` 的目录：命中即停（不再深入，保证模块根互不嵌套）、
-/// 跳过 `node_modules` 与点目录、**不跟随目录符号链接**、深度与命中数有上限。
+/// 跳过 `node_modules` / `bundles` 与点目录、**不跟随目录符号链接**、深度与命中数有上限。
 fn scan_recursive(base: &Path, skip: Option<&str>) -> Result<Vec<PathBuf>, String> {
     let mut hits: Vec<PathBuf> = Vec::new();
     let cbase = canonical(base);
@@ -327,7 +327,11 @@ fn scan_recursive(base: &Path, skip: Option<&str>) -> Result<Vec<PathBuf>, Strin
         };
         for e in rd.flatten() {
             let n = e.file_name().to_string_lossy().into_owned();
-            if n.starts_with('.') || n == "node_modules" || Some(n.as_str()) == skip {
+            if n.starts_with('.')
+                || n == "node_modules"
+                || n == "bundles"
+                || Some(n.as_str()) == skip
+            {
                 continue;
             }
             // 不跟随目录符号链接：指向仓库外的链接会被整棵当模块根，其 .ts/.sql 会被
@@ -358,7 +362,7 @@ pub fn stray_manifests(idx: &ModuleIndex) -> Vec<String> {
         };
         for e in rd.flatten() {
             let n = e.file_name().to_string_lossy().into_owned();
-            if n.starts_with('.') || n == "node_modules" {
+            if n.starts_with('.') || n == "node_modules" || n == "bundles" {
                 continue;
             }
             let Ok(ft) = e.file_type() else {
@@ -745,6 +749,43 @@ mod tests {
 
         // When + Then: 不跟随目录 symlink，遍历终止（0 命中即报错，不会挂死）
         assert!(resolve_roots(&d.0, true, None).is_err());
+    }
+
+    #[test]
+    fn given_bundles_dir_when_scan_then_pruned_everywhere() {
+        // Given: bundles/ 约定目录（REQ-U1）里有人放了 manifest.yaml——
+        // 顶层一份、模块根内一份
+        let d = tmp("rec-bundles");
+        write(d.0.join("m1/api/manifest.yaml"), &mf("m1", "0.1.0", None));
+        write(
+            d.0.join("m1/api/bundles/pkg/manifest.yaml"),
+            &mf("pkg", "1.0.0", None),
+        );
+        write(
+            d.0.join("bundles/stray/manifest.yaml"),
+            &mf("stray", "1.0.0", None),
+        );
+
+        // When: 递归扫描 + 未认领 manifest 检查
+        let idx = resolve_roots(&d.0, true, None).unwrap();
+
+        // Then: bundles 不进索引也不算嵌套（S008 不误伤约定目录）
+        assert_eq!(idx.names().cloned().collect::<Vec<_>>(), vec!["m1"]);
+        assert!(stray_manifests(&idx).is_empty());
+    }
+
+    #[test]
+    fn given_root_bundles_dir_when_scan_flat_then_skipped() {
+        // Given: 源码树根下的 bundles/（无 manifest.yaml——非模块）
+        let d = tmp("flat-bundles");
+        write(d.0.join("user/manifest.yaml"), &mf("user", "0.1.0", None));
+        write(d.0.join("bundles/x.js"), "export {};\n");
+
+        // When: 按默认（非递归）口径扫描
+        let idx = resolve_roots(&d.0, false, None).unwrap();
+
+        // Then: bundles 不当模块（缺 manifest.yaml 也不报错）
+        assert_eq!(idx.names().cloned().collect::<Vec<_>>(), vec!["user"]);
     }
 
     #[test]
