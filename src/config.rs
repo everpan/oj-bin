@@ -1412,6 +1412,35 @@ impl Default for TaskPoolCfg {
     }
 }
 
+/// Worker isolate 执行体配置（v0.1.149 P0，`work:` 段）：并发度与字节预算。
+/// 与长任务 TaskPoolCfg 分立——worker 是按请求起的 isolate 执行体，不是常驻轮转池。
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct WorkCfg {
+    /// worker isolate 并发上限。
+    pub max_workers: usize,
+    /// 单笔工单看门狗（毫秒），到期强杀（信封 kind = terminated）。
+    pub budget_ms: u64,
+    /// 单条消息（载荷或回包）字节上限（信封 kind = overweight）。
+    pub max_message_bytes: u64,
+    /// 全部 in-flight 工单字节总上限（WorkSlab 记账口径，见 bridge::work_pool）。
+    pub max_slab_bytes: u64,
+    /// 空 worker 退役（秒）。
+    pub idle_ttl_secs: u64,
+}
+
+impl Default for WorkCfg {
+    fn default() -> Self {
+        Self {
+            max_workers: 2,
+            budget_ms: 30_000,
+            max_message_bytes: 128 * 1024 * 1024,
+            max_slab_bytes: 256 * 1024 * 1024,
+            idle_ttl_secs: 300,
+        }
+    }
+}
+
 /// 任务执行事件日志配置。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
@@ -1587,6 +1616,9 @@ pub struct Config {
     /// WS 运行时（spec 2026-09-09 帧池）：闸门 / Worker 数 / 空闲退役。
     #[serde(default, deserialize_with = "null_as_default")]
     pub ws: WsCfg,
+    /// Worker isolate 执行体（v0.1.149 P0，`work:` 段）：并发度与字节预算，见 `WorkCfg`。
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub work: WorkCfg,
     /// 构造器 LIMIT（v0.1.20）：`default_limit` = 顶层 select 未给 limit 时的隐式值
     /// （默认 100），`max_limit` = 显式 limit 的 clamp 上界（默认 1000，硬顶 100000）。
     /// 两者都在装配期校验（0 / 倒置 / 超硬顶 均 fail-fast）。
@@ -1679,6 +1711,7 @@ pub fn known_top_level_keys() -> &'static [&'static str] {
         "tasks",
         "secrets",
         "ws",
+        "work",
         "platform",
         "db_access",
         "db_client",

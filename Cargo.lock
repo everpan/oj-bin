@@ -4634,6 +4634,7 @@ dependencies = [
  "serde_yaml",
  "serve",
  "sha2 0.10.9",
+ "slab",
  "sqlx",
  "swc_ecma_minifier",
  "sys_traits",

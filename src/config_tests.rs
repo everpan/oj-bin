@@ -1501,3 +1501,23 @@ fn anon_paths_reserved_prefix_rejected() {
     let ok = mk("    - \"/auth/login\"\n    - \"/auth/refresh\"\n");
     assert!(validate_anon_paths(&ok).is_ok());
 }
+
+/// work 段（v0.1.149 P0）：部分覆盖未提及键取默认；段缺席全默认。
+#[test]
+fn work_cfg_defaults_and_override() {
+    // Given: base_yaml 追加 work 段，仅覆盖 max_workers
+    // When: 反序列化 Config
+    // Then: max_workers=3，其余键 == WorkCfg::default() 对应值
+    let c: Config = serde_yaml::from_str(&base_server_yaml("work:\n  max_workers: 3\n")).unwrap();
+    assert_eq!(c.work.max_workers, 3);
+    assert_eq!(c.work.budget_ms, 30_000);
+    assert_eq!(c.work.max_message_bytes, 128 * 1024 * 1024);
+    assert_eq!(c.work.max_slab_bytes, 256 * 1024 * 1024);
+    assert_eq!(c.work.idle_ttl_secs, 300);
+
+    // Given: base_yaml 不含 work 段
+    // When: 反序列化 Config
+    // Then: 整段 == WorkCfg::default()
+    let c2: Config = serde_yaml::from_str(&base_server_yaml("")).unwrap();
+    assert_eq!(c2.work, WorkCfg::default());
+}

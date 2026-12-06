@@ -96,6 +96,7 @@ mod stream;
 pub mod task_pool;
 pub mod transpile;
 mod vars;
+pub mod work_pool;
 mod ws;
 mod yaml;
 
