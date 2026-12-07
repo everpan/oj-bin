@@ -816,3 +816,93 @@ fn resolve_entry_candidates() {
     // "w.ts" 静默探测其他后缀，这里会 Ok(w.js) 而非 Err。
     assert!(err.contains("w.ts"), "Err 应含字面名: {err}");
 }
+
+// ---------- v0.1.150 P1a：node: 内建 shim 映射（Task 3，P0 冻结契约） ----------
+
+fn shim_loader(root: &Path) -> OjModuleLoader {
+    OjModuleLoader {
+        module_index: None,
+        inner: Arc::new(LoaderShared {
+            project_root: root.to_path_buf(),
+            ts: true,
+        }),
+    }
+}
+
+/// `node:<name>` 精确名 ∈ SHIM_SURFACE → `ojshim:node:<name>`（无 ?v=、非 file）；
+/// 子路径（node:crypto/sub）不在映射面，保持现状 unsupported scheme 报错；
+/// ESM 裸名走 resolve_bare，node_modules 全程未命中时回落 shim。
+#[test]
+fn node_specifier_maps_to_ojshim_specifier() {
+    let root = fx(&[("src/user/api.js", "export const x = 1;\n")]);
+    let loader = shim_loader(&root);
+    let referrer = ModuleSpecifier::from_file_path(root.join("src/user/api.js"))
+        .unwrap()
+        .to_string();
+    for name in ["crypto", "buffer", "zlib"] {
+        let url = loader
+            .resolve_inner(&format!("node:{name}"), &referrer)
+            .unwrap();
+        assert_eq!(
+            url.as_str(),
+            format!("ojshim:node:{name}"),
+            "precise node:{name} maps verbatim"
+        );
+    }
+    // 子路径不在映射面 → 既有文案（:68 契约原样）。
+    let e = loader
+        .resolve_inner("node:crypto/sub", &referrer)
+        .unwrap_err();
+    assert_eq!(e, "unsupported scheme: node:crypto/sub");
+    let e = loader.resolve_inner("node:fs", &referrer).unwrap_err();
+    assert_eq!(e, "unsupported scheme: node:fs", "未映射内建文案不变");
+    // 无 node_modules：ESM 裸名回落 shim（与 node: 形态同表）。
+    for name in ["crypto", "buffer", "zlib"] {
+        let url = loader.resolve_inner(name, &referrer).unwrap();
+        assert_eq!(url.as_str(), format!("ojshim:node:{name}"), "bare {name}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// `ojshim:` 命名空间只由映射层内部产生：resolve 对用户直书的 ojshim: 显式拒绝
+/// （即 load 侧只信 resolve 产物）；node_modules 命中时绝不产 ojshim:（保序）。
+#[test]
+fn ojshim_namespace_not_file_resolvable() {
+    let root = fx(&[
+        ("src/user/api.js", "export const x = 1;\n"),
+        (
+            "node_modules/buffer/index.js",
+            "module.exports = { ojMarker: 1 };\n",
+        ),
+    ]);
+    let loader = shim_loader(&root);
+    let referrer = ModuleSpecifier::from_file_path(root.join("src/user/api.js"))
+        .unwrap()
+        .to_string();
+    let e = loader
+        .resolve_inner("ojshim:node:crypto", &referrer)
+        .unwrap_err();
+    assert!(e.contains("ojshim") && e.contains("internal"), "{e}");
+    // node_modules 有同名包 → 命中包（file url + ?v=），绝不产 ojshim:。
+    let url = loader.resolve_inner("buffer", &referrer).unwrap();
+    assert!(url.as_str().starts_with("file://"), "{url}");
+    assert!(url.as_str().contains("?v="), "{url}");
+    assert!(url.as_str().contains("node_modules/buffer"), "{url}");
+    // load 侧只认映射面产出的三项内嵌源；未知 ojshim 名字显式拒绝。
+    assert!(
+        OjModuleLoader::load_specifier(&ModuleSpecifier::parse("ojshim:node:crypto").unwrap())
+            .is_ok(),
+        "embedded crypto impl served for ojshim:node:crypto"
+    );
+    assert!(
+        OjModuleLoader::load_specifier(&ModuleSpecifier::parse("ojshim:node:fs").unwrap()).is_err(),
+        "non-surface ojshim name must not load"
+    );
+    assert!(
+        shim_impl_source("ext:bridge_ext/shims/node_crypto_impl.js")
+            .unwrap()
+            .contains("createHash"),
+        "load serves the same embedded source BRIDGE_LAZY_ESM registers"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

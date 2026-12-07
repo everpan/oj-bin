@@ -61,9 +61,22 @@ impl deno_core::ModuleLoader for OjModuleLoader {
 impl OjModuleLoader {
     fn resolve_inner(&self, specifier: &str, referrer: &str) -> Result<ModuleSpecifier, String> {
         if let Ok(url) = ModuleSpecifier::parse(specifier) {
+            // node:<name> 精确名 ∈ SHIM_SURFACE → `ojshim:node:<name>`（v0.1.150 P1a，
+            // 冻结契约）：无 ?v=、不落盘——ensure_within 不适用（非盘上路径）。含子路径
+            // （node:crypto/sub）不在映射面，落到底下既有 unsupported scheme 报错。
+            if url.scheme() == "node" && shim_surface(specifier).is_some() {
+                return shim_specifier(specifier);
+            }
             // 绝对 file:// URL（driver 对 api 模块的 import）：原样通过。
             if url.scheme() == "file" {
                 return Ok(url);
+            }
+            // ojshim: 命名空间只由映射层内部产生（resolve 的产物），不可被项目文件
+            // 直接书写/伪造；load 侧只服务映射面产出（见 load_specifier）。
+            if url.scheme() == "ojshim" {
+                return Err(format!(
+                    "'{specifier}' is an internal oj shim namespace; import 'node:<name>' instead"
+                ));
             }
             return Err(format!("unsupported scheme: {specifier}"));
         }
@@ -81,14 +94,48 @@ impl OjModuleLoader {
                 self.module_index.as_deref(),
             )?
         } else {
-            resolve_bare(specifier, &ref_dir, &self.inner.project_root)?
+            // 裸名（node_modules 未命中）：映射面精确名回落 shim（保序——node_modules
+            // 命中即走包，全程未命中才回落）；不在表 → 现状报错。ESM 裸名与 CJS
+            // require 同走这里/op_resolve_cjs，回落逻辑共用。
+            match resolve_bare(specifier, &ref_dir, &self.inner.project_root) {
+                Ok(p) => p,
+                Err(e) => {
+                    return match shim_surface(specifier) {
+                        Some(_) => shim_specifier(specifier),
+                        None => Err(e),
+                    };
+                }
+            }
         };
         ensure_within(&p, &self.inner.project_root)?;
         versioned_specifier(&p)
     }
 
     /// load：剥 ?v= → 读盘（.ts 走缓存转译）→ CJS 则包装 → ModuleSource。
+    /// `ojshim:node:<name>`（映射层产物）：内嵌源直出——不落盘、无 ensure_within、
+    /// 无 transpile、无 ?v=（源为编译期内嵌，运行期不变）。load 接受 ojshim: 不等于
+    /// resolve 放行：用户直书的 ojshim: 在 resolve 处已显式拒绝（命名空间只由映射层
+    /// 产生，见 resolve_inner）。
     fn load_specifier(spec: &ModuleSpecifier) -> Result<ModuleSource, ModuleLoaderError> {
+        if spec.scheme() == "ojshim" {
+            let name = spec.path().strip_prefix("node:").ok_or_else(|| {
+                ModuleLoaderError::generic(format!("bad ojshim specifier: {spec}"))
+            })?;
+            let impl_spec = SHIM_SURFACE
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, s)| *s)
+                .ok_or_else(|| {
+                    ModuleLoaderError::generic(format!("no shim surface for '{spec}'"))
+                })?;
+            let code = shim_impl_source(impl_spec).map_err(ModuleLoaderError::generic)?;
+            return Ok(ModuleSource::new(
+                ModuleType::JavaScript,
+                ModuleSourceCode::String(code.into()),
+                spec,
+                None,
+            ));
+        }
         let path = spec
             .to_file_path()
             .map_err(|_| ModuleLoaderError::generic(format!("not a file url: {spec}")))?;
@@ -105,6 +152,28 @@ impl OjModuleLoader {
             None,
         ))
     }
+}
+
+/// node: 内建 shim 承诺面（v0.1.150 P1a，冻结）：(名字, ext: impl specifier)。
+/// 仅精确名参与映射——`node:crypto/sub` 与裸名 `buffer/sub` 等子路径形态不在面内
+/// （保持既有报错）；增加承诺面 = 在此加行 + 门面 impl（零 ABI/loader 结构变更）。
+const SHIM_SURFACE: &[(&str, &str)] = &[
+    ("crypto", "ext:bridge_ext/shims/node_crypto_impl.js"),
+    ("buffer", "ext:bridge_ext/shims/node_buffer_impl.js"),
+    ("zlib", "ext:bridge_ext/shims/node_zlib_impl.js"),
+];
+
+/// `node:<name>` 与裸名 `<name>`（精确名，无子路径）→ SHIM_SURFACE 项。
+fn shim_surface(spec: &str) -> Option<(&'static str, &'static str)> {
+    let name = spec.strip_prefix("node:").unwrap_or(spec);
+    SHIM_SURFACE.iter().find(|(n, _)| *n == name).copied()
+}
+
+/// 映射产物 specifier：`ojshim:node:<name>`（无 ?v=；parse 失败不可能——名只来自表）。
+fn shim_specifier(spec: &str) -> Result<ModuleSpecifier, String> {
+    let name = spec.strip_prefix("node:").unwrap_or(spec);
+    ModuleSpecifier::parse(&format!("ojshim:node:{name}"))
+        .map_err(|e| format!("bad shim specifier for '{spec}': {e}"))
 }
 
 /// 词法归一化 `..`/`.`：stat 会逐组件进目录，中间目录不存在（如未创建的 referrer
@@ -726,6 +795,27 @@ pub fn looks_cjs(src: &str) -> bool {
         && !src.contains("import(")
 }
 
+/// ojshim: load 源：按 ext: impl specifier 从 BRIDGE_LAZY_ESM（同一份内嵌表）取
+/// 内嵌源码。运行期零读盘；specifier 只由 SHIM_SURFACE 产生。
+fn shim_impl_source(spec: &str) -> Result<std::sync::Arc<str>, String> {
+    for f in super::BRIDGE_LAZY_ESM.iter() {
+        if f.specifier == spec {
+            #[allow(deprecated)]
+            return match &f.code {
+                deno_core::ExtensionFileSourceCode::IncludedInBinary(s)
+                | deno_core::ExtensionFileSourceCode::LoadedFromMemoryDuringSnapshot(s) => {
+                    Ok(std::sync::Arc::from(s.as_str()))
+                }
+                deno_core::ExtensionFileSourceCode::Computed(a) => Ok(a.clone()),
+                deno_core::ExtensionFileSourceCode::LoadedFromFsDuringSnapshot(_) => {
+                    Err(format!("shim source not runtime-loadable: {spec}"))
+                }
+            };
+        }
+    }
+    Err(format!("shim impl not embedded: {spec}"))
+}
+
 /// CJS → ESM 包装：default = module.exports；require 绑定为 `__ojRequire(n, 模块自身路径)`，
 /// 包内嵌套 require 从包目录解析（裸传 __ojRequire 会丢 referrer）。
 pub fn wrap_cjs(src: &str, module_path: &str) -> String {
@@ -763,15 +853,29 @@ pub fn op_resolve_cjs(
     let p = if name.starts_with("./") || name.starts_with("../") {
         resolve_cjs_relative(&from, &name).map_err(JsErrorBox::generic)?
     } else {
-        resolve_bare_mode(&name, &from, &root, true).map_err(|e| {
-            if is_node_builtin(&name) {
-                JsErrorBox::generic(format!(
-                    "Node builtin '{name}' is not available in oj runtime"
-                ))
-            } else {
-                JsErrorBox::generic(e)
+        // 裸名：node_modules 全程未命中 → 映射面精确名回落 shim（保序，同 ESM
+        // resolve_inner）。CJS 通道的 shim「代码」= createLazyLoader 同步拉真实 impl
+        // 的 default 导出（op_lazy_load_esm 同步装载求值，__ojRequire 同步执行）；
+        // 不在表 → 现状报错（is_node_builtin 的文案不变）。
+        match resolve_bare_mode(&name, &from, &root, true) {
+            Ok(p) => p,
+            Err(e) => {
+                if let Some((_, impl_spec)) = shim_surface(&name) {
+                    return Ok(serde_json::json!({
+                        "path": format!("ojshim:node:{}", name.strip_prefix("node:").unwrap_or(&name)),
+                        "code": format!(
+                            "module.exports = Deno.core.createLazyLoader(\"{impl_spec}\")().default;\n"
+                        ),
+                    }));
+                }
+                if is_node_builtin(&name) {
+                    return Err(JsErrorBox::generic(format!(
+                        "Node builtin '{name}' is not available in oj runtime"
+                    )));
+                }
+                return Err(JsErrorBox::generic(e));
             }
-        })?
+        }
     };
     // 相对 require 可经 ../../ 越出 project root——载入侧钳制（ESM 路径 resolve_inner 已有）。
     let p = ensure_within(&p, &root).map_err(JsErrorBox::generic)?;

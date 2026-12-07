@@ -176,6 +176,11 @@ import {
   op_crypto_random,
   op_aes_gcm_encrypt,
   op_aes_gcm_decrypt,
+  op_nc_digest,
+  op_nc_hmac,
+  op_nc_pbkdf2,
+  op_nc_cipher,
+  op_nc_zlib,
   op_vars_get,
   op_ws_send,
   op_ws_send_bin,
@@ -2073,6 +2078,26 @@ globalThis.sql = {
   // loader is called INSIDE parse: createLazyLoader returns a function; the
   // module namespace (and its .default.parse) exists only after the first call.
   parse: (sqlText, opts) => ojSqlLoad().default.parse(sqlText, opts),
+};
+
+// ----- node:crypto / node:zlib shim ops bridge (v0.1.150 P1a) -----
+// Shim impls load through two channels: the loader-mapped `ojshim:node:<name>`
+// specifier and core.createLazyLoader (CJS require fallback). Neither may
+// import "ext:core/ops" directly: ext: imports resolve through the user module
+// loader, which rejects the ext scheme for non-internal referrers (deno_core
+// only routes ext: internally while instantiating ext:/node: modules), and
+// ext:core/ops is not in the lazy-ESM fallback table. bootstrap.js sits in the
+// static ext: graph where ops are importable, so the references ride this
+// global bridge; shim impls read it at call time. Pinned by
+// node_compat_tests: ops_bridge_reachable_from_lazy_probe +
+// ext_ops_import_rejected_from_non_internal_referrer.
+globalThis.__ojShimOps = {
+  digest: op_nc_digest,
+  hmac: op_nc_hmac,
+  pbkdf2: op_nc_pbkdf2,
+  cipher: op_nc_cipher,
+  zlib: op_nc_zlib,
+  random: op_crypto_random,
 };
 
 // ----- worker plane (v0.1.149 P0): Worker class (business isolates) + dispatch

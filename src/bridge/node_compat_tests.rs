@@ -6,6 +6,524 @@ use super::*;
 use crate::bridge::{BRIDGE_LAZY_ESM, Bridge, InMemoryAccessor};
 use serde_json::Value;
 
+// ---------------------------------------------------------------------------
+// v0.1.150 P1a（Task 3）共用夹具：temp project root + loader 已接线的 runtime。
+// Bridge::with_dbs_and_loader 注入 LoaderShared → stable.loader → spawn_runtime
+// 据此构造 OjModuleLoader；探针文件的 import 全走真实 resolve/load 通道
+// （node:<name> → ojshim:node:<name> 映射在此被端到端驱动）。
+// ---------------------------------------------------------------------------
+fn shim_runtime(files: &[(&str, &str)]) -> (std::path::PathBuf, deno_core::JsRuntime) {
+    use crate::bridge::{DataAccessor, Extras, LoaderShared, SchemaRegistry};
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let root = std::env::temp_dir().join(format!(
+        "oj-shim-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    for (rel, content) in files {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, content).unwrap();
+    }
+    let b = Bridge::with_dbs_and_loader(
+        std::collections::HashMap::from([(
+            "default".to_string(),
+            std::sync::Arc::new(InMemoryAccessor::new()) as std::sync::Arc<dyn DataAccessor>,
+        )]),
+        std::sync::Arc::new(crate::bridge::kv::InMemoryKV::new()),
+        SchemaRegistry::new(),
+        false,
+        Some(std::sync::Arc::new(LoaderShared {
+            project_root: root.clone(),
+            ts: true,
+        })),
+        Extras::default(),
+    );
+    let rt = crate::bridge::runtime::spawn_runtime(&b.stable(), false, None);
+    (root, rt)
+}
+
+/// 经真实 loader 通道评估 temp root 下的 ESM 探针文件（入口 code 直载免转译，
+/// 其 import 走 OjModuleLoader），取回 globalThis.__ojProbe 的 JSON。
+async fn eval_loader_probe(
+    rt: &mut deno_core::JsRuntime,
+    root: &std::path::Path,
+    rel: &str,
+    code: &str,
+) -> Value {
+    let path = root.join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, code).unwrap();
+    let spec = crate::bridge::versioned_specifier(&path).expect("probe file spec");
+    let id = rt
+        .load_side_es_module_from_code(&spec, format!("{code}\n"))
+        .await
+        .expect("probe module loads");
+    let eval = rt.mod_evaluate(id);
+    rt.run_event_loop(deno_core::PollEventLoopOptions::default())
+        .await
+        .expect("probe event loop");
+    eval.await.expect("probe evaluates");
+    let global = rt
+        .execute_script("shim_probe_read.js", "globalThis.__ojProbe")
+        .expect("probe must publish __ojProbe");
+    deno_core::scope!(scope, rt);
+    let s = deno_core::v8::Local::new(scope, global)
+        .to_string(scope)
+        .expect("__ojProbe must be a string")
+        .to_rust_string_lossy(scope);
+    serde_json::from_str(&s).expect("probe payload must be valid JSON")
+}
+
+const SHA1_ABC: &str = "a9993e364706816aba3e25717850c26c9cd0d89d";
+const SHA256_ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+const MD5_ABC: &str = "900150983cd24fb0d6963f7d28e17f72";
+
+/// `import 'node:crypto'` 精确名映射为 shim：createHash 可用且 md5('abc') hex 正确
+/// （P0 冻结契约第一条腿）。
+#[tokio::test(flavor = "current_thread")]
+async fn node_precise_specifier_maps_to_shim() {
+    let (root, mut rt) = shim_runtime(&[]);
+    let v = eval_loader_probe(
+        &mut rt,
+        &root,
+        "src/m/probe.mjs",
+        r#"import nc from "node:crypto";
+globalThis.__ojProbe = JSON.stringify({ hex: nc.createHash("md5").update("abc").digest("hex") });
+"#,
+    )
+    .await;
+    assert_eq!(v["hex"], MD5_ABC, "{v}");
+}
+
+/// node_modules 命中优先（保序）：node_modules/buffer 存在时 require('buffer')
+/// 与 ESM import('buffer') 都命中包标志，而非 shim。
+#[tokio::test(flavor = "current_thread")]
+async fn bare_name_node_modules_wins() {
+    let (root, mut rt) = shim_runtime(&[
+        (
+            "node_modules/buffer/package.json",
+            r#"{"name":"buffer","main":"index.js"}"#,
+        ),
+        (
+            "node_modules/buffer/index.js",
+            "module.exports = { ojMarker: \"pkg\" };\n",
+        ),
+        (
+            "src/m/cjs_user.js",
+            "const B = require('buffer');\nmodule.exports = B.ojMarker;\n",
+        ),
+    ]);
+    let v = eval_loader_probe(
+        &mut rt,
+        &root,
+        "src/m/probe.mjs",
+        r#"const cjs = (await import("./cjs_user.js")).default;
+const esm = (await import("buffer")).default;
+globalThis.__ojProbe = JSON.stringify({ cjs: cjs, esm: esm.ojMarker });
+"#,
+    )
+    .await;
+    assert_eq!(v["cjs"], "pkg", "require('buffer') hits the package: {v}");
+    assert_eq!(v["esm"], "pkg", "import('buffer') hits the package: {v}");
+}
+
+/// 无 node_modules：裸名回落 shim（require 与 ESM import 两通道同表）。
+#[tokio::test(flavor = "current_thread")]
+async fn bare_name_falls_back_to_shim() {
+    let (root, mut rt) = shim_runtime(&[(
+        "src/m/cjs_user.js",
+        "const B = require('buffer');\nmodule.exports = { ok: B.isBuffer(B.alloc(1)) };\n",
+    )]);
+    let v = eval_loader_probe(
+        &mut rt,
+        &root,
+        "src/m/probe.mjs",
+        r#"const cjs = (await import("./cjs_user.js")).default;
+const B = (await import("buffer")).default;
+globalThis.__ojProbe = JSON.stringify({ cjs: cjs.ok, esm: B.isBuffer(B.alloc(1)) });
+"#,
+    )
+    .await;
+    assert_eq!(v["cjs"], true, "require('buffer') falls back to shim: {v}");
+    assert_eq!(v["esm"], true, "import('buffer') falls back to shim: {v}");
+}
+
+/// 未承诺成员经映射通道同样逐字抛冻结文案（node:zlib.gzipSync / node:crypto.scrypt）。
+#[tokio::test(flavor = "current_thread")]
+async fn uncommitted_member_throws_frozen_copy() {
+    let (root, mut rt) = shim_runtime(&[]);
+    let v = eval_loader_probe(
+        &mut rt,
+        &root,
+        "src/m/probe.mjs",
+        r#"import z from "node:zlib";
+import nc from "node:crypto";
+let gz = null, sc = null;
+try { z.gzipSync; } catch (e) { gz = e.message; }
+try { nc.scrypt; } catch (e) { sc = e.message; }
+globalThis.__ojProbe = JSON.stringify({ gz, sc });
+"#,
+    )
+    .await;
+    assert_eq!(
+        v["gz"], "node:zlib.gzipSync is not in oj's shim surface (see probe-nodecompat)",
+        "{v}"
+    );
+    assert_eq!(
+        v["sc"], "node:crypto.scrypt is not in oj's shim surface (see probe-nodecompat)",
+        "{v}"
+    );
+}
+
+/// 未映射内建两条既有契约文案原样：ESM import('node:fs') → unsupported scheme；
+/// CJS require('fs') → Node builtin unavailable（:68 / :767 契约）。
+#[tokio::test(flavor = "current_thread")]
+async fn unmapped_builtin_error_unchanged() {
+    let (root, mut rt) = shim_runtime(&[(
+        "src/m/cjs_fs.js",
+        "let msg = null;\ntry { require('fs'); } catch (e) { msg = e.message; }\nmodule.exports = msg;\n",
+    )]);
+    let v = eval_loader_probe(
+        &mut rt,
+        &root,
+        "src/m/probe.mjs",
+        r#"let fsImport = null;
+try { await import("node:fs"); } catch (e) { fsImport = e.message; }
+const fsRequire = (await import("./cjs_fs.js")).default;
+globalThis.__ojProbe = JSON.stringify({ fsImport, fsRequire });
+"#,
+    )
+    .await;
+    assert_eq!(
+        v["fsImport"], "unsupported scheme: node:fs",
+        "ESM node:fs copy unchanged: {v}"
+    );
+    assert_eq!(
+        v["fsRequire"], "Node builtin 'fs' is not available in oj runtime",
+        "CJS require('fs') copy unchanged: {v}"
+    );
+}
+
+/// 评审 rider：原型链成员（.constructor/.toString）必须走 throw 分支——
+/// get 陷阱用 Object.prototype.hasOwnProperty.call 判自有成员。
+#[tokio::test(flavor = "current_thread")]
+async fn proxy_inherited_members_throw() {
+    let (root, mut rt) = shim_runtime(&[]);
+    let v = eval_loader_probe(
+        &mut rt,
+        &root,
+        "src/m/probe.mjs",
+        r#"import z from "node:zlib";
+let ctor = null, ts = null;
+try { z.constructor; } catch (e) { ctor = e.message; }
+try { z.toString; } catch (e) { ts = e.message; }
+globalThis.__ojProbe = JSON.stringify({ ctor, ts });
+"#,
+    )
+    .await;
+    assert_eq!(
+        v["ctor"], "node:zlib.constructor is not in oj's shim surface (see probe-nodecompat)",
+        "{v}"
+    );
+    assert_eq!(
+        v["ts"], "node:zlib.toString is not in oj's shim surface (see probe-nodecompat)",
+        "{v}"
+    );
+}
+
+/// T1 遗留门禁点：rc4 空 key 在 op 层拒绝（node 语义抛错）。
+#[tokio::test(flavor = "current_thread")]
+async fn rc4_empty_key_gate() {
+    let (root, mut rt) = shim_runtime(&[]);
+    let v = eval_loader_probe(
+        &mut rt,
+        &root,
+        "src/m/probe.mjs",
+        r#"import nc from "node:crypto";
+let msg = null;
+try { nc.createCipheriv("rc4", new Uint8Array(0)); } catch (e) { msg = e.message; }
+globalThis.__ojProbe = JSON.stringify({ msg });
+"#,
+    )
+    .await;
+    assert_eq!(v["msg"], "rc4: key must not be empty", "{v}");
+}
+
+/// T1 遗留门禁点：pbkdf2 iterations<=0 / keylen<=0 的退化路径在 op 层门禁，
+/// 冻结文案 `pbkdf2: iterations and keylen must be positive`。
+#[tokio::test(flavor = "current_thread")]
+async fn pbkdf2_nonpositive_gate() {
+    let (root, mut rt) = shim_runtime(&[]);
+    let v = eval_loader_probe(
+        &mut rt,
+        &root,
+        "src/m/probe.mjs",
+        r#"import nc from "node:crypto";
+let zero = null, neg = null, len0 = null;
+try { nc.pbkdf2Sync("p", "s", 0, 32, "sha256"); } catch (e) { zero = e.message; }
+try { nc.pbkdf2Sync("p", "s", -1, 32, "sha256"); } catch (e) { neg = e.message; }
+try { nc.pbkdf2Sync("p", "s", 1, 0, "sha256"); } catch (e) { len0 = e.message; }
+globalThis.__ojProbe = JSON.stringify({ zero, neg, len0 });
+"#,
+    )
+    .await;
+    for leg in ["zero", "neg", "len0"] {
+        assert_eq!(
+            v[leg], "pbkdf2: iterations and keylen must be positive",
+            "{leg}: {v}"
+        );
+    }
+}
+
+/// 白名单外算法（含 RC4-MD5——不在承诺面）冻结文案 `unsupported cipher: <algo>`。
+#[tokio::test(flavor = "current_thread")]
+async fn unsupported_cipher_gate() {
+    let (root, mut rt) = shim_runtime(&[]);
+    let v = eval_loader_probe(
+        &mut rt,
+        &root,
+        "src/m/probe.mjs",
+        r#"import nc from "node:crypto";
+let des = null, md5rc4 = null;
+try { nc.createCipheriv("des-cbc", new Uint8Array(8), new Uint8Array(16)); } catch (e) { des = e.message; }
+try { nc.createCipheriv("rc4-md5", new Uint8Array(16), new Uint8Array(16)); } catch (e) { md5rc4 = e.message; }
+globalThis.__ojProbe = JSON.stringify({ des, md5rc4 });
+"#,
+    )
+    .await;
+    assert_eq!(v["des"], "unsupported cipher: des-cbc", "{v}");
+    assert_eq!(v["md5rc4"], "unsupported cipher: rc4-md5", "{v}");
+}
+
+/// decrypt 侧坏 padding / 坏块长 → 冻结文案 `bad decrypt`。
+#[tokio::test(flavor = "current_thread")]
+async fn bad_decrypt_gate() {
+    let (root, mut rt) = shim_runtime(&[]);
+    let v = eval_loader_probe(
+        &mut rt,
+        &root,
+        "src/m/probe.mjs",
+        r#"import nc from "node:crypto";
+import { Buffer } from "buffer";
+const key = new Uint8Array(16).fill(1);
+const iv = new Uint8Array(16).fill(2);
+const e = nc.createCipheriv("aes-128-cbc", key, iv);
+const pt = new Uint8Array([104, 101, 108, 108, 111, 32, 119, 111, 114, 108, 100]); // "hello world"
+const ct = Buffer.concat([e.update(pt), e.final()]);
+const bad = Uint8Array.from(ct);
+bad[bad.length - 1] ^= 0xff;
+let corrupted = null, short = null;
+try { const d = nc.createDecipheriv("aes-128-cbc", key, iv); d.update(bad); d.final(); } catch (e) { corrupted = e.message; }
+try { const d = nc.createDecipheriv("aes-128-cbc", key, iv); d.update(ct.subarray(0, 8)); d.final(); } catch (e) { short = e.message; }
+globalThis.__ojProbe = JSON.stringify({ corrupted, short });
+"#,
+    )
+    .await;
+    assert_eq!(v["corrupted"], "bad decrypt", "{v}");
+    assert_eq!(v["short"], "bad decrypt", "{v}");
+}
+
+/// crypto 行为腿（T3 冻结承诺面）：sha1/sha256/md5 官方向量 + digest('buffer') 形态 +
+/// HMAC RFC 4231 case1 + PBKDF2 RFC 7914 + RC4 经典向量与解密回读 +
+/// AES-128-CBC NIST SP 800-38A F.2.1 前 4 块逐字 + 加解密往返 + randomBytes 长度。
+#[tokio::test(flavor = "current_thread")]
+async fn crypto_behavior_vectors() {
+    let (root, mut rt) = shim_runtime(&[]);
+    let v = eval_loader_probe(
+        &mut rt,
+        &root,
+        "src/m/probe.mjs",
+        r#"import nc from "node:crypto";
+import { Buffer } from "buffer";
+const hexOf = (u8) => Array.from(u8).map((b) => b.toString(16).padStart(2, "0")).join("");
+const bytes = (hex) => new Uint8Array(hex.match(/../g).map((h) => parseInt(h, 16)));
+const utf8 = (s) => new Uint8Array(Array.from(s).map((c) => c.charCodeAt(0)));
+const cat = (a, b) => { const o = new Uint8Array(a.length + b.length); o.set(a); o.set(b, a.length); return o; };
+const sha1buf = nc.createHash("sha1").update("abc").digest();
+const sha1hex = nc.createHash("sha1").update("abc").digest("hex");
+const sha1b64 = nc.createHash("sha1").update("abc").digest("base64");
+const hmac = nc.createHmac("sha256", bytes("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b")).update("Hi There").digest("hex");
+const pbk = nc.pbkdf2Sync("password", "salt", 1, 32, "sha256");
+const c = nc.createCipheriv("rc4", utf8("Key"));
+const rc4hex = hexOf(cat(c.update(utf8("Plaintext")), c.final()));
+const d = nc.createDecipheriv("rc4", utf8("Key"));
+const rc4back = cat(d.update(bytes(rc4hex)), d.final());
+const key = bytes("2b7e151628aed2a6abf7158809cf4f3c");
+const iv = bytes("000102030405060708090a0b0c0d0e0f");
+const pt = bytes("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710");
+const e = nc.createCipheriv("aes-128-cbc", key, iv);
+const ct = cat(e.update(pt), e.final());
+const dd = nc.createDecipheriv("aes-128-cbc", key, iv);
+const rt2 = hexOf(cat(dd.update(ct), dd.final()));
+const rnd = nc.randomBytes(16);
+globalThis.__ojProbe = JSON.stringify({
+  sha1hex: sha1hex,
+  sha1isBuf: Buffer.isBuffer(sha1buf),
+  sha1b64: Buffer.from(sha1hex, "hex").toString("base64") === sha1b64,
+  md5hex: nc.createHash("md5").update("abc").digest("hex"),
+  sha256hex: nc.createHash("sha256").update("abc").digest("hex"),
+  hmac: hmac,
+  pbkHex: hexOf(pbk),
+  rc4hex: rc4hex,
+  rc4back: String.fromCharCode.apply(null, rc4back) === "Plaintext",
+  aesCtNist: hexOf(ct.subarray(0, 64)),
+  aesRoundtrip: rt2 === hexOf(pt),
+  rndLen: rnd.length,
+  rndIsBuf: Buffer.isBuffer(rnd),
+});
+"#,
+    )
+    .await;
+    assert_eq!(v["sha1hex"], SHA1_ABC, "{v}");
+    assert_eq!(v["sha1isBuf"], true, "digest() default is Buffer: {v}");
+    assert_eq!(v["sha1b64"], true, "digest('base64') matches hex: {v}");
+    assert_eq!(v["md5hex"], MD5_ABC, "{v}");
+    assert_eq!(v["sha256hex"], SHA256_ABC, "{v}");
+    assert_eq!(
+        v["hmac"], "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7",
+        "RFC 4231 case 1: {v}"
+    );
+    assert_eq!(
+        v["pbkHex"], "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b",
+        "RFC 7914: {v}"
+    );
+    assert_eq!(v["rc4hex"], "bbf316e8d940af0ad3", "RC4 vector: {v}");
+    assert_eq!(v["rc4back"], true, "RC4 decrypt reads back: {v}");
+    assert_eq!(
+        v["aesCtNist"],
+        "7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b2\
+         73bed6b8e3c1743b7116e69e222295163ff1caa1681fac09120eca307586e1a7",
+        "NIST F.2.1 first 4 blocks: {v}"
+    );
+    assert_eq!(v["aesRoundtrip"], true, "{v}");
+    assert_eq!(v["rndLen"], 16, "{v}");
+    assert_eq!(v["rndIsBuf"], true, "{v}");
+}
+
+/// zlib 腿：raw deflate 往返（文本 / 长载荷 / 空），Buffer 形态。
+#[tokio::test(flavor = "current_thread")]
+async fn zlib_raw_roundtrip() {
+    let (root, mut rt) = shim_runtime(&[]);
+    let v = eval_loader_probe(
+        &mut rt,
+        &root,
+        "src/m/probe.mjs",
+        r#"import z from "node:zlib";
+import { Buffer } from "buffer";
+const utf8 = (s) => new Uint8Array(Array.from(s).map((c) => c.charCodeAt(0)));
+const back = (u8) => Array.from(u8).map((c) => String.fromCharCode(c)).join("");
+const d = z.deflateRawSync("hello world hello world");
+const big = "oj shim zlib raw deflate roundtrip leg ".repeat(200);
+globalThis.__ojProbe = JSON.stringify({
+  text: back(z.inflateRawSync(d)),
+  isBuf: Buffer.isBuffer(d),
+  bigLen: z.inflateRawSync(z.deflateRawSync(big)).length,
+  emptyLen: z.inflateRawSync(z.deflateRawSync("")).length,
+});
+"#,
+    )
+    .await;
+    assert_eq!(v["text"], "hello world hello world", "{v}");
+    assert_eq!(v["isBuf"], true, "{v}");
+    assert_eq!(
+        v["bigLen"].as_u64(),
+        Some(("oj shim zlib raw deflate roundtrip leg ".len() * 200) as u64),
+        "{v}"
+    );
+    assert_eq!(v["emptyLen"], 0, "{v}");
+}
+
+/// T1 遗留语义钉：zlib 容器载荷（0x789c 头）走 inflateRaw → Err（raw 语义拒容器）。
+#[tokio::test(flavor = "current_thread")]
+async fn zlib_rejects_zlib_container() {
+    let mut z = flate2::Compress::new(flate2::Compression::default(), true);
+    let mut zlib_stream = Vec::with_capacity(64);
+    let st = z
+        .compress_vec(
+            b"hello world hello world",
+            &mut zlib_stream,
+            flate2::FlushCompress::Finish,
+        )
+        .unwrap();
+    assert_eq!(st, flate2::Status::StreamEnd);
+    assert_eq!(zlib_stream[0], 0x78, "fixture must be a zlib container");
+    let hex: String = zlib_stream.iter().map(|b| format!("{b:02x}")).collect();
+    let (root, mut rt) = shim_runtime(&[]);
+    let v = eval_loader_probe(
+        &mut rt,
+        &root,
+        "src/m/probe.mjs",
+        &format!(
+            r#"import z from "node:zlib";
+const bytes = (hex) => new Uint8Array(hex.match(/../g).map((h) => parseInt(h, 16)));
+let msg = null;
+try {{ z.inflateRawSync(bytes("{hex}")); }} catch (e) {{ msg = e.message; }}
+globalThis.__ojProbe = JSON.stringify({{ msg }});
+"#
+        ),
+    )
+    .await;
+    let msg = v["msg"].as_str().unwrap_or_default().to_string();
+    assert!(msg.contains("inflate"), "zlib container must reject: {v}");
+}
+
+/// 决议 1 实测证据（lazy 通道）：lazy ESM **可以**直接 `import ... from "ext:core/ops"`
+/// （directOps 腿），且 bootstrap 挂的 `globalThis.__ojShimOps` 桥在该通道可调用
+/// （bridgeDigest 腿）。shim impl 统一走桥：映射通道（ojshim:）的 referrer 非内部
+/// 模块，deno_core 运行期拒绝其 ext: 导入（见 ext_ops_import_rejected_from_non_internal_referrer）。
+#[tokio::test(flavor = "current_thread")]
+async fn ops_bridge_reachable_from_lazy_probe() {
+    let (_db, mut rt) = probe_runtime();
+    let v = run_shim_probe(
+        &mut rt,
+        r#"import { core } from "ext:core/mod.js";
+import { op_sha256_hex } from "ext:core/ops";
+const b = globalThis.__ojShimOps;
+const hexOf = (u8) => Array.from(u8).map((x) => x.toString(16).padStart(2, "0")).join("");
+globalThis.__shimProbe = JSON.stringify({
+  directOps: op_sha256_hex("abc"),
+  bridgeMounted: typeof b === "object" && b !== null,
+  bridgeMembers: ["digest", "hmac", "pbkdf2", "cipher", "zlib", "random"].map((k) => typeof b[k]).join(","),
+  bridgeDigest: hexOf(b.digest("sha1", new Uint8Array([97, 98, 99]))),
+});"#,
+    );
+    assert_eq!(v["directOps"], SHA256_ABC, "lazy channel reaches ops: {v}");
+    assert_eq!(v["bridgeMounted"], true, "__ojShimOps mounted: {v}");
+    assert_eq!(
+        v["bridgeMembers"], "function,function,function,function,function,function",
+        "six bridge members: {v}"
+    );
+    assert_eq!(v["bridgeDigest"], SHA1_ABC, "bridge callable: {v}");
+}
+
+/// 设计钉（决议 1 的另一半）：非内部 referrer（file:）的模块不能 import
+/// ext:core/ops——这就是 shim impl 必须走 __ojShimOps 桥、不能直 import ops 的原因。
+#[tokio::test(flavor = "current_thread")]
+async fn ext_ops_import_rejected_from_non_internal_referrer() {
+    let (_db, mut rt) = probe_runtime();
+    let spec = deno_core::ModuleSpecifier::parse("file:///oj/probe.mjs").unwrap();
+    let code = "import { op_sha256_hex } from \"ext:core/ops\";\nglobalThis.__ojProbe = 1;\n";
+    let err = match rt
+        .load_side_es_module_from_code(&spec, code.to_string())
+        .await
+    {
+        Err(e) => e,
+        Ok(id) => {
+            let eval = rt.mod_evaluate(id);
+            let _ = rt
+                .run_event_loop(deno_core::PollEventLoopOptions::default())
+                .await;
+            eval.await
+                .expect_err("ext import from file: referrer must fail")
+        }
+    };
+    assert!(
+        err.to_string().contains("ext:core/ops"),
+        "rejection must name the specifier: {err}"
+    );
+}
+
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -275,8 +793,9 @@ globalThis.__shimProbe = JSON.stringify({
 }
 
 /// 白名单文案冻结：未承诺成员（zlib.gzipSync / crypto.scrypt）在门面默认对象上
-/// 逐字抛 `node:<mod>.<name> is not in oj's shim surface (see probe-nodecompat)`；
-/// 承诺成员在 T3 接 ops 前抛 `node:<mod>.<name> requires ops wiring (T3)`。
+/// 逐字抛 `node:<mod>.<name> is not in oj's shim surface (see probe-nodecompat)`。
+/// （T2 时代的 `requires ops wiring (T3)` 行为桩腿已随 T3 接线移除——承诺成员
+/// 的真实行为由下方行为腿用例钉。）
 #[tokio::test(flavor = "current_thread")]
 async fn shim_whitelist_throw_frozen_copy() {
     let (_db, mut rt) = probe_runtime();
@@ -285,12 +804,10 @@ async fn shim_whitelist_throw_frozen_copy() {
         r#"import { core } from "ext:core/mod.js";
 const z = core.createLazyLoader("ext:bridge_ext/shims/node_zlib_impl.js")().default;
 const c = core.createLazyLoader("ext:bridge_ext/shims/node_crypto_impl.js")().default;
-let gz = null, sc = null, hashWired = null, inflateWired = null;
+let gz = null, sc = null;
 try { z.gzipSync; } catch (e) { gz = e.message; }
 try { c.scrypt; } catch (e) { sc = e.message; }
-try { c.createHash("sha256"); } catch (e) { hashWired = e.message; }
-try { z.inflateRawSync(new Uint8Array(0)); } catch (e) { inflateWired = e.message; }
-globalThis.__shimProbe = JSON.stringify({ gz, sc, hashWired, inflateWired });"#,
+globalThis.__shimProbe = JSON.stringify({ gz, sc });"#,
     );
     assert_eq!(
         v["gz"], "node:zlib.gzipSync is not in oj's shim surface (see probe-nodecompat)",
@@ -299,14 +816,6 @@ globalThis.__shimProbe = JSON.stringify({ gz, sc, hashWired, inflateWired });"#,
     assert_eq!(
         v["sc"], "node:crypto.scrypt is not in oj's shim surface (see probe-nodecompat)",
         "crypto whitelist copy is frozen: {v}"
-    );
-    assert_eq!(
-        v["hashWired"], "node:crypto.createHash requires ops wiring (T3)",
-        "promise-surface stub copy: {v}"
-    );
-    assert_eq!(
-        v["inflateWired"], "node:zlib.inflateRawSync requires ops wiring (T3)",
-        "promise-surface stub copy: {v}"
     );
 }
 
