@@ -45,7 +45,8 @@ cp bin/devkit/global.d.ts bin/devkit/oj-modules.d.ts .                       # �
 v0.1.152 已落地部分：**P3 接线项——readChunks/writeChunks 暴露为 blob global 方法**——
 v0.1.151 的「业务 handler 面包装接线在后续任务」披露解除：`blob.writeChunks(key, chunks,
 opts?)`（`Promise<{bytes}>`，chunks 任意同步/异步 iterable，async function* 产块）与
-`blob.readChunks(key, opts?)`（async 迭代器，`for await` 消费，默认 4MiB/块短读即停）在
+`blob.readChunks(key, opts?)`（async 迭代器，`for await` 消费，默认 4MiB/块、
+短读仍 yield、下一 next done）在
 serve/exec/test 的 handler 与 worker 里直呼可达（lazy 首调装载——池化 runtime 冷启动零
 回归）；helper 固定走 **default 后端面**，命名实例用 putStream 族 + readRange 等价展开
 （场景 89 骨架已换 helper 直用形态；api-manual §6 速查两行、SKILL 陷阱行改可用态）。

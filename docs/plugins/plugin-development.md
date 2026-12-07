@@ -50,7 +50,8 @@ v0.1.54 起任意自命名泛型轴）抽成**动态链接库**，宿主按平�
    descriptor（`OnceLock`/`get_or_init` 兜底）。
 4. **轴注册（探测）**：v0.1.54 起**自报清单优先**——`dlsym("oj_plugin_axes")`
    取 `RVec<AxisDecl>`（轴名 + kind + vtable），按 kind 分类：TYPED 且名在
-   `TYPED_AXES`（es/db/blob/bus/kv/auth/mq/mail/ldap，9 个）→ 填 typed 槽；
+   `TYPED_AXES`（es/db/blob/bus/kv/auth/mq/mail/ldap/sheet，10 个；sheet 为 v0.1.152
+   起的保留名，generic 声明装配期 fail-fast）→ 填 typed 槽；
    GENERIC → 泛型轴注册表（JS `axis("name")` 面）；名不在 TYPED_AXES 的类型化
    自报 typed 轴名不在宿主表 → stderr 告警并忽略（v0.1.58 起不再收进
    `unknown_axes` 字段——泛型轴通道承接一切合法新轴）。清单符号缺失的**旧插件回落逐轴 dlsym**
@@ -423,7 +424,7 @@ flowchart LR
     subgraph HOST["Rust 宿主"]
         OPS["桥接命令层<br/>（JS 的调用落到这里）"]
         PL["插件加载器<br/>查版本 → 初始化 → 问提供哪些轴"]
-        RG["9 个内置轴槽位 + 自定义轴名册<br/>（查重后锁死）"]
+        RG["10 个内置轴槽位 + 自定义轴名册<br/>（查重后锁死）"]
         EP["GET /plugins<br/>（插件清单给运维看）"]
     end
     subgraph LIBS["插件动态库（bin/plugins/平台目录/）"]
