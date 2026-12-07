@@ -3,6 +3,8 @@
 //! 不用实现自身当期望。
 
 use super::*;
+use crate::bridge::{BRIDGE_LAZY_ESM, Bridge, InMemoryAccessor};
+use serde_json::Value;
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -191,4 +193,151 @@ fn inflate_raw_rejects_zlib_container_and_truncated() {
     assert!(inflate_raw(&deflated[..deflated.len() / 2]).is_err());
     // 空输入非合法 raw deflate 流。
     assert!(inflate_raw(b"").is_err());
+}
+
+// ---------------------------------------------------------------------------
+// v0.1.150 P1a JS shim 面（Task 2）：Buffer vendor + node:crypto/zlib 门面。
+// 本任务范围 = Buffer vendor 面 + 模块可加载性 + 白名单文案冻结；crypto/zlib
+// 行为归 T3（门面函数体是行为桩，T3 只换函数体）。
+// 通道说明：classic handler 通道看不到 lazy ESM，且 handler（file:/无 referrer）
+// 动态 import ext: 被 deno_core 拒绝——故测试自建 runtime（spawn_runtime，与池同
+// 一入口），以 lazy_load_es_module_with_code 评估一个 ext: 探针模块，探针内经
+// core.createLazyLoader（bootstrap ojSqlLoad 同款通道）拉真实 shim specifier，
+// 结果落 globalThis 再由 Rust 取回断言。bridge runtime 不挂 process 全局——
+// 这组用例通过即同时证明 vendor 无 process 依赖（6.0.3 源 grep 亦为零引用）。
+// ---------------------------------------------------------------------------
+
+fn probe_runtime() -> (std::sync::Arc<InMemoryAccessor>, deno_core::JsRuntime) {
+    let db = std::sync::Arc::new(InMemoryAccessor::new());
+    let b = Bridge::new(
+        db.clone(),
+        std::sync::Arc::new(crate::bridge::kv::InMemoryKV::new()),
+    );
+    let rt = crate::bridge::runtime::spawn_runtime(&b.stable(), false, None);
+    (db, rt)
+}
+
+/// 经 createLazyLoader 通道评估探针模块（字符串须 7-bit ASCII——ext 模块硬校验），
+/// 取回探针落在 globalThis.__shimProbe 的 JSON。
+fn run_shim_probe(rt: &mut deno_core::JsRuntime, probe_body: &str) -> Value {
+    let spec = "ext:bridge_ext/shims_probe.js";
+    rt.lazy_load_es_module_with_code(spec, probe_body.to_string())
+        .expect("probe module must load+evaluate");
+    let global = rt
+        .execute_script("shim_probe_read.js", "globalThis.__shimProbe")
+        .expect("probe must publish __shimProbe");
+    deno_core::scope!(scope, rt);
+    let s = deno_core::v8::Local::new(scope, global)
+        .to_string(scope)
+        .expect("__shimProbe must be a string")
+        .to_rust_string_lossy(scope);
+    serde_json::from_str(&s).expect("probe payload must be valid JSON")
+}
+
+/// Buffer vendor 面：经 node_buffer_impl 门面（ext:bridge_ext/shims/...）加载
+/// vendored feross/buffer 6.0.3，from/alloc/concat/slice/isBuffer/byteLength/
+/// isEncoding/allocUnsafe + writeUInt32LE/readUInt32LE 往返。
+#[tokio::test(flavor = "current_thread")]
+async fn buffer_vendor_surface() {
+    let (_db, mut rt) = probe_runtime();
+    let v = run_shim_probe(
+        &mut rt,
+        r#"import { core } from "ext:core/mod.js";
+const Buffer =
+  core.createLazyLoader("ext:bridge_ext/shims/node_buffer_impl.js")().Buffer;
+const fromStr = Buffer.from("abc");
+const a4 = Buffer.alloc(4);
+a4.writeUInt32LE(1);
+const joined = Buffer.concat([fromStr, a4]);
+globalThis.__shimProbe = JSON.stringify({
+  hex: fromStr.toString("hex"),
+  le: a4.readUInt32LE(0),
+  concatLen: joined.length,
+  sliceStr: joined.slice(0, 3).toString(),
+  isBuffer: Buffer.isBuffer(fromStr),
+  isBufferOnPlain: Buffer.isBuffer({}),
+  byteLength: Buffer.byteLength("abc", "utf8"),
+  isEncodingOk: Buffer.isEncoding("utf8"),
+  isEncodingBogus: Buffer.isEncoding("bogus"),
+  allocUnsafeLen: Buffer.allocUnsafe(8).length,
+});"#,
+    );
+    assert_eq!(v["hex"], "616263", "Buffer.from hex: {v}");
+    assert_eq!(v["le"], 1, "writeUInt32LE/readUInt32LE: {v}");
+    assert_eq!(v["concatLen"], 7, "concat length: {v}");
+    assert_eq!(v["sliceStr"], "abc", "slice().toString(): {v}");
+    assert_eq!(v["isBuffer"], true);
+    assert_eq!(v["isBufferOnPlain"], false);
+    assert_eq!(v["byteLength"], 3);
+    assert_eq!(v["isEncodingOk"], true);
+    assert_eq!(v["isEncodingBogus"], false);
+    assert_eq!(v["allocUnsafeLen"], 8);
+}
+
+/// 白名单文案冻结：未承诺成员（zlib.gzipSync / crypto.scrypt）在门面默认对象上
+/// 逐字抛 `node:<mod>.<name> is not in oj's shim surface (see probe-nodecompat)`；
+/// 承诺成员在 T3 接 ops 前抛 `node:<mod>.<name> requires ops wiring (T3)`。
+#[tokio::test(flavor = "current_thread")]
+async fn shim_whitelist_throw_frozen_copy() {
+    let (_db, mut rt) = probe_runtime();
+    let v = run_shim_probe(
+        &mut rt,
+        r#"import { core } from "ext:core/mod.js";
+const z = core.createLazyLoader("ext:bridge_ext/shims/node_zlib_impl.js")().default;
+const c = core.createLazyLoader("ext:bridge_ext/shims/node_crypto_impl.js")().default;
+let gz = null, sc = null, hashWired = null, inflateWired = null;
+try { z.gzipSync; } catch (e) { gz = e.message; }
+try { c.scrypt; } catch (e) { sc = e.message; }
+try { c.createHash("sha256"); } catch (e) { hashWired = e.message; }
+try { z.inflateRawSync(new Uint8Array(0)); } catch (e) { inflateWired = e.message; }
+globalThis.__shimProbe = JSON.stringify({ gz, sc, hashWired, inflateWired });"#,
+    );
+    assert_eq!(
+        v["gz"], "node:zlib.gzipSync is not in oj's shim surface (see probe-nodecompat)",
+        "zlib whitelist copy is frozen: {v}"
+    );
+    assert_eq!(
+        v["sc"], "node:crypto.scrypt is not in oj's shim surface (see probe-nodecompat)",
+        "crypto whitelist copy is frozen: {v}"
+    );
+    assert_eq!(
+        v["hashWired"], "node:crypto.createHash requires ops wiring (T3)",
+        "promise-surface stub copy: {v}"
+    );
+    assert_eq!(
+        v["inflateWired"], "node:zlib.inflateRawSync requires ops wiring (T3)",
+        "promise-surface stub copy: {v}"
+    );
+}
+
+/// 回归护栏：四个 shim 文件必须在 BRIDGE_LAZY_ESM 表内嵌注册（specifier 逐字，
+/// 是 T3 的依赖面）；源必须 7-bit ASCII（deno_core 硬校验）且运行期可装载。
+#[test]
+fn shim_modules_registered_in_lazy_table() {
+    const SPECS: [&str; 4] = [
+        "ext:bridge_ext/shims/vendor_buffer.js",
+        "ext:bridge_ext/shims/node_buffer_impl.js",
+        "ext:bridge_ext/shims/node_crypto_impl.js",
+        "ext:bridge_ext/shims/node_zlib_impl.js",
+    ];
+    let lazy = BRIDGE_LAZY_ESM.clone();
+    let specs: Vec<_> = lazy.iter().map(|f| f.specifier).collect();
+    for spec in SPECS {
+        assert!(
+            specs.contains(&spec),
+            "shim must be registered in BRIDGE_LAZY_ESM: {spec}"
+        );
+    }
+    assert!(lazy.iter().all(|f| f.is_runtime_loadable()));
+    for src in [
+        include_str!("shims/vendor_buffer.js"),
+        include_str!("shims/node_buffer_impl.js"),
+        include_str!("shims/node_crypto_impl.js"),
+        include_str!("shims/node_zlib_impl.js"),
+    ] {
+        assert!(
+            src.is_ascii(),
+            "shim sources must stay 7-bit ASCII (deno_core rejects non-ASCII extension code)"
+        );
+    }
 }

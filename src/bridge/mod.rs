@@ -857,6 +857,37 @@ static BRIDGE_LAZY_ESM: std::sync::LazyLock<Vec<deno_core::ExtensionFileSource>>
                 "ext:bridge_ext/vendor_sql_parser.js",
                 std::sync::Arc::from(include_str!("vendor_sql_parser.js")),
             ),
+            // node:buffer/crypto/zlib shim（v0.1.150 P1a）：Buffer 承载 = vendored
+            // feross/buffer 6.0.3（同上 Computed 形态；约 70KB 未到 const-eval 量级，
+            // 但与 2.5MB vendor 同形态归置）；crypto/zlib 承诺面骨架 + Buffer 门面
+            // 走 ascii_str_include! 零拷贝常量。消费通道 = core.createLazyLoader
+            // （spec：ext:bridge_ext/shims/<name>.js，T3 的 op 接线依赖这四个逐字
+            // specifier）；门面经静态 ext: import 拉 vendor（sql_parse_impl 先例）。
+            deno_core::ExtensionFileSource::new_computed(
+                "ext:bridge_ext/shims/vendor_buffer.js",
+                std::sync::Arc::from(include_str!("shims/vendor_buffer.js")),
+            ),
+            deno_core::ExtensionFileSource::new(
+                "ext:bridge_ext/shims/node_buffer_impl.js",
+                deno_core::ascii_str_include!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/src/bridge/shims/node_buffer_impl.js"
+                )),
+            ),
+            deno_core::ExtensionFileSource::new(
+                "ext:bridge_ext/shims/node_crypto_impl.js",
+                deno_core::ascii_str_include!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/src/bridge/shims/node_crypto_impl.js"
+                )),
+            ),
+            deno_core::ExtensionFileSource::new(
+                "ext:bridge_ext/shims/node_zlib_impl.js",
+                deno_core::ascii_str_include!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/src/bridge/shims/node_zlib_impl.js"
+                )),
+            ),
         ]
     });
 
