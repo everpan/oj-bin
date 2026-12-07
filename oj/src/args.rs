@@ -307,14 +307,16 @@ pub struct ExecArgs {
 }
 
 /// `oj probe runtime [...]`（REQ-U8，v0.1.149 P0）：运行期能力探针，CI/发布门禁。
-/// 全部探针裸跑（无 config、无插件、无后端，InMemory make）。
+/// 前六探针裸跑（无 config、无插件、无后端，InMemory make）；cdp 无 config 自动
+/// 探测系统 Chrome，无 Chrome → skip。
 pub struct ProbeArgs {
-    /// 探针名（bundle|worker|budget）；空 = 全量三个（registry 顺序）。
+    /// 探针名（bundle|worker|budget|nodecompat|wasm|channel|cdp）；空 = 全量七个
+    /// （registry 顺序）。
     pub probes: Vec<String>,
     /// 输出格式：human（默认，人读行）/ json（stdout 单行，CI 消费；键名冻结）。
     pub format: Option<String>,
-    /// skip 豁免名单：列出的探针 skip 不再触发退出码 3（未来 probe-channel/
-    /// probe-cdp 这类环境依赖探针用；P0 三探针全 pass 用不上）。
+    /// skip 豁免名单：列出的探针 skip 不再触发退出码 3（环境依赖探针用——cdp
+    /// 无 Chrome 机器上传 `--allow-missing cdp` 后不挡 CI 门禁）。
     pub allow_missing: Vec<String>,
 }
 
@@ -323,7 +325,7 @@ pub struct ProbeArgs {
 pub enum ProbeCmd {
     /// 跑运行期能力探针；退出码 0=全过 / 1=任一 fail / 3=任一未豁免 skip。
     Runtime {
-        /// 探针名（bundle|worker|budget）；缺省 = 全量三个
+        /// 探针名（bundle|worker|budget|nodecompat|wasm|channel|cdp）；缺省 = 全量七个
         probes: Vec<String>,
         /// 输出格式：human（默认）/ json（stdout 单行）
         #[arg(long)]
@@ -531,7 +533,7 @@ enum Commands {
         #[command(subcommand)]
         command: SecretCmd,
     },
-    /// 运行期能力探针（REQ-U8）：bundle/worker/budget，CI 门禁用
+    /// 运行期能力探针（REQ-U8）：bundle/worker/budget/nodecompat/wasm/channel/cdp，CI 门禁用
     Probe {
         #[command(subcommand)]
         command: ProbeCmd,

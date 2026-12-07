@@ -251,9 +251,9 @@ fn probe_channel_roundtrip_within_heap_budget() {
     assert_eq!(o.metrics["heap_fired"], false);
 }
 
-/// probe_defs 注册：六探针（channel 第六位，顺序即呈现顺序）。
+/// probe_defs 注册：七探针（cdp 第七位，顺序即呈现顺序）。
 #[test]
-fn probe_defs_registry_six_probes() {
+fn probe_defs_registry_seven_probes() {
     let names: Vec<&str> = probe_defs().iter().map(|(n, _)| *n).collect();
     assert_eq!(
         names,
@@ -263,12 +263,13 @@ fn probe_defs_registry_six_probes() {
             "budget",
             "nodecompat",
             "wasm",
-            "channel"
+            "channel",
+            "cdp"
         ]
     );
 }
 
-// ===== probe-cdp（v0.1.153 P4 T1：函数体 + skip 管道首次真用；T3 注册 probe_defs）=====
+// ===== probe-cdp（v0.1.153 P4 T3：已注册 probe_defs 第七位；skip 管道首次真用）=====
 
 /// 无解析路径（None）→ skip verdict + detail 说明 CHROME_PATH/chrome.path（skip
 /// 管道契约：不占 pass/fail，退出码 3 或 --allow-missing 豁免后 0——由 runner 层
@@ -315,11 +316,14 @@ fn probe_cdp_verdict_never_fail() {
     }
 }
 
-/// probe_defs 注册表不动（wasm/channel 六探针仍注册态；cdp 函数体 T3 注册——
-/// 第七位注册时本断言同步 +1）。
+/// cdp 已注册（第七位）：--probes cdp 请求合法（validate_requested 不再报未知名）。
 #[test]
-fn probe_defs_registry_six_probes_unchanged_after_cdp_body() {
-    let names: Vec<&str> = probe_defs().iter().map(|(n, _)| *n).collect();
-    assert_eq!(names.len(), 6);
-    assert!(!names.contains(&"cdp"), "cdp 未注册（T3）");
+fn probe_defs_registry_cdp_registered_and_requestable() {
+    let defs = probe_defs();
+    assert!(defs.iter().any(|(n, _)| *n == "cdp"));
+    assert_eq!(
+        validate_requested(&defs, &["cdp".to_string()]),
+        Ok(()),
+        "cdp 应为已注册名"
+    );
 }

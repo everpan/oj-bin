@@ -2945,6 +2945,7 @@ await chrome.setScriptExecutionDisabled(true);             // 会话级页面脚
 | `chrome: operation timed out` | 单 RPC 超时（导航 15s / PDF 60s / 其余 15s） | 页面过重或 Chrome 卡死，重试 |
 | `chrome: payload exceeds <n>MiB limit`（冻结文案） | evaluate 返回 > 10MiB / printToPDF > 256MiB | 分块或调小产物 |
 | `chrome: target closed` | 实例死亡 / 目标 tab 被外部关闭 | 下一次调用自动重拉 |
+| `chrome: blocking pool: {e}` | `spawn_blocking` JoinError（manager 线程 panic / 池已关闭时可达） | 重试；持续出现查 oj 日志（内部故障，非 Chrome 侧） |
 
 **单实例语义（JS 面）**：`chrome.*` 原语隐式作用于当前活跃实例（无实例 → 懒启动 +
 复用；崩溃自动退避重拉）。**maxInstances > 1 的多实例分派不在 JS 承诺面**——多实例经
@@ -2957,7 +2958,7 @@ chrome:
   path: /usr/bin/google-chrome   # 缺省：CHROME_PATH env → 平台候选（macOS /Applications/…）
   args: ["--no-sandbox"]         # 附加参数（在后，重复 flag 后者胜——容器场景在此显式声明）
   port_mode: false               # true = 强制 WS 通道（pipe 不通的排障逃生口）
-  maxInstances: 1                # 并发实例上限（JS 面单实例语义；超限报 chrome launch: instance limit reached）
+  max_instances: 1               # 并发实例上限（JS 面单实例语义；超限报 chrome launch: instance limit reached）
 ```
 
 - **配置以进程内首次装配为准**：manager 是进程级单例，热更沿用同一实例（profile/会话
@@ -4248,17 +4249,17 @@ stderr，stdout 保持纯净）；`console.debug`/`warn`/`error` 与 `log.*`（z
 扩展名**（`import "./util.ts"`）；`import "../x"` 上跳出项目根即被拒。脚本放项目外
 （如 `/tmp/foo.ts`）则连 `./util.ts` 都导不了（解析上界 = 项目根）。
 
-### `oj probe runtime` —— 运行期能力探针（v0.1.149，REQ-U8；v0.1.151 起六探针；CI/发布门禁）
+### `oj probe runtime` —— 运行期能力探针（v0.1.149，REQ-U8；v0.1.153 起七探针；CI/发布门禁）
 
 不起服务、不读 config、不装插件：在当前机器上跑运行期能力探针，逐项给出
 pass/fail/skip 与量测值。给迁移/升级/发布流水线当机器可判的验收门禁用（探针结果可直接
 进 release notes）。
 
 ```bash
-./bin/oj probe runtime                          # 全量六探针（registry 顺序）
+./bin/oj probe runtime                          # 全量七探针（registry 顺序）
 ./bin/oj probe runtime bundle worker budget     # 指名跑（无 probe- 前缀）
 ./bin/oj probe runtime --format json            # stdout 单行 JSON（CI 消费）
-./bin/oj probe runtime --allow-missing worker   # 豁免 worker 的 skip（不触发退码 3）
+./bin/oj probe runtime --allow-missing cdp      # 豁免 cdp 的 skip（不触发退码 3）
 ```
 
 | 探针 | 内容 |
@@ -4269,15 +4270,18 @@ pass/fail/skip 与量测值。给迁移/升级/发布流水线当机器可判的
 | `nodecompat`（v0.1.150） | node shim 承诺面验收：crypto/buffer/zlib 三模块逐成员（官方测试向量：md5/sha1/sha256、RFC 4231 HMAC、RFC 7914、NIST SP 800-38A AES-CBC、RC4 经典向量）+ 未承诺成员 throw 文案逐字 + 裸名回落 shim + node_modules 优先 |
 | `wasm`（v0.1.151） | `WebAssembly` 两腿：手工字节模块 `instantiate` → `exports.run() === 42`（装载/实例化/执行三面一次覆盖）+ `WebAssembly.Memory({initial:1}).grow(1)` → `buffer.byteLength` 2 页×64KiB（线性内存面）。metrics：`wasm_bytes` / `exports_ok` / `mem_pages` |
 | `channel`（v0.1.151） | blob chunk 通道 48MiB 往返（4MiB×12 笔）：helper `writeChunks` 写入 → `readChunks` for await 全量 → 滚动 FNV-1a 校验和相等；**判据绑 heap guard `heap_fired=false`**（探针 runtime 限 128MiB 预算内跑完，非「跑完没崩」）。**判据边界**：守护的是 JS 编排回路在限内；载荷缓冲驻留（typed-array backing store）不在 heap guard 判据内（同 wasm backing store 边界）——负例对照实测：48MiB 全量攒单 Uint8Array 再逐笔写出，guard 看不见驻留（fired=false）照样跑完；整包一口吞的堆驻留靠 8MiB/笔上限与分块循环纪律防（§13 wasm 行）。metrics：`bytes` / `chunk_bytes` / `heap_limit` / `heap_fired` |
+| `cdp`（v0.1.153） | headless Chrome CDP 全链路五腿：launch → navigate（data: URL）→ `evaluate("1+1")===2` → `setScriptExecutionDisabled(true)` 后页面脚本失效（marker undefined）→ re-enable 恢复（marker 7）→ printToPDF 非空 `%PDF` 头 → close + shutdown_join。**无 Chrome（`chrome.path`/`CHROME_PATH`/系统候选全落空）→ skip verdict，不 fail**——CI 门禁传 `--allow-missing cdp` 后 exit 0；有 Chrome 时 metrics：`transport`（pipe\|port）/ `pdf_bytes` / `legs_failed`。**skip≠fail**：任何环境下探针不红，环境缺只挡 exit code |
 
-六探针全部**裸跑**（无 config、无插件、无后端，InMemory make，temp 目录合成输入，
-跑完尽力清理）——CI 里直接可用，不需要业务工程目录。
+前六探针全部**裸跑**（无 config、无插件、无后端，InMemory make，temp 目录合成输入，
+跑完尽力清理）——CI 里直接可用，不需要业务工程目录。`cdp` 探针同样无 config（默认
+ChromeCfg + 自动探测系统 Chrome），有 Chrome 时会临时拉起一个 headless Chrome 实例
+（per-instance profile 目录，跑完 kill 进程组 + 清理）。
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
-| `<probes>...` | 全量六个 | 探针名（`bundle`\|`worker`\|`budget`\|`nodecompat`\|`wasm`\|`channel`）；未知名报错（exit 2） |
+| `<probes>...` | 全量七个 | 探针名（`bundle`\|`worker`\|`budget`\|`nodecompat`\|`wasm`\|`channel`\|`cdp`）；未知名报错（exit 2） |
 | `--format human\|json` | `human` | human = 逐行 `probe: verdict detail metrics` + summary 行；json = stdout **单行**（诊断走 stderr） |
-| `--allow-missing <probe>` | 无 | 可重复：列出的探针 skip 不再触发退出码 3（给未来环境依赖探针留的豁免口；P0 三探针裸跑用不上） |
+| `--allow-missing <probe>` | 无 | 可重复：列出的探针 skip 不再触发退出码 3（`cdp` 是首个真用者——CI 无 Chrome 机器上传 `--allow-missing cdp` 后 skip 不挡门禁） |
 
 **退出码契约（冻结，CI 按它分流，勿解析 stdout 文案）**：
 
@@ -4292,7 +4296,7 @@ pass/fail/skip 与量测值。给迁移/升级/发布流水线当机器可判的
 `metrics` 内键随探针演进——**消费者只按 `verdict` 分流**，勿对 metrics 键做等值断言）：
 
 ```json
-{"results":[{"probe":"worker","verdict":"pass","metrics":{...},"detail":"..."}],"summary":{"pass":6,"fail":0,"skip":0}}
+{"results":[{"probe":"worker","verdict":"pass","metrics":{...},"detail":"..."}],"summary":{"pass":7,"fail":0,"skip":0}}
 ```
 
 CI 消费配方（只按 verdict 分流）见 `scenarios.md` 场景 86。

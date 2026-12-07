@@ -61,16 +61,22 @@ ABI 面（`caps: u64` **首槽**能力协商字 + `call(op, args: RVec<u8>) -> F
 (generic declaration not allowed)`）。api-manual 增 §6「sheet 轴」节 + 全局表行 +
 §13 两行 + 轴计数 9→10，SKILL 增陷阱两行。
 
-v0.1.153 已落地部分（Task 1+2，P4 框架侧；**probe-cdp 注册与消费侧随 Task 3 收口**）——
+v0.1.153 已落地部分（Task 1+2+3，P4 框架侧收口）——
 **headless Chrome/Chromium 原语 `chrome.*`（REQ-U7a）**：`chrome.navigate(url)` /
 `chrome.evaluate(expr)`（resolve JSON 值，页面异常 reject）/ `chrome.printToPDF(opts?)`
-（resolve Uint8Array）/ `chrome.setScriptExecutionDisabled(bool)`，serve/exec/test
-三形态可用；CDP over `--remote-debugging-pipe`（unix 主路径）/ `port_mode` WS；
-单实例语义（懒启动 + 崩溃退避重拉），`maxInstances > 1` 分派仅 Rust API；错误信封
-`{error:true,kind:"chrome",message}` 六形态表（NoChrome 冻结文案）；`chrome:` 段
-（path/args/port_mode/max_instances）以进程内首次装配为准（改段须重启）。api-manual 增
-§6「chrome」节 + 总表行（36→37 组），scenarios 增场景 90，SKILL 增陷阱三行，
-sample/global.d.ts 增 ChromeApi。
+（resolve Uint8Array，直接 `blob.put`）/ `chrome.setScriptExecutionDisabled(bool)`，
+serve/exec/test 三形态可用；CDP over `--remote-debugging-pipe`（unix 主路径）/
+`port_mode` WS；单实例语义（懒启动 + 崩溃退避重拉），`max_instances > 1` 分派仅
+Rust API；错误信封 `{error:true,kind:"chrome",message}` 七形态表（NoChrome 冻结文案
++ `chrome: blocking pool` JoinError 臂 + 体积闸 `chrome: payload exceeds <n>MiB
+limit`：evaluate 10MiB / printToPDF 256MiB）；`chrome:` 段（path/args/port_mode/
+`max_instances`——snake_case 实际解析键）以进程内首次装配为准（改段须重启）；
+**sandbox 默认保留**（容器场景 `chrome.args` 显式声明 `--no-sandbox`）。**`oj probe
+runtime` 扩为七探针（+`cdp`）**：headless Chrome 五腿全检，无 Chrome → skip verdict
+不 fail——CI 门禁 `--allow-missing cdp` 后 exit 0。api-manual §6「chrome」节 + 总表行
+（36→37 组）+ §11 probe 表六→七与 skip 语义，scenarios 场景 90（printToPDF 落 blob
+骨架），SKILL 陷阱增六行（skip≠fail/sandbox/256MiB 闸/改段须重启/多实例单语义/
+NoChrome），sample/global.d.ts 增 ChromeApi。
 
 v0.1.151 已落地部分：**P2 框架侧——blob chunk 通道 + probe-wasm/channel + pbkdf2
 keylen 闸**——① REQ-U5 chunk 通道：`blob.putStreamOpen(key, contentType?)` 返回

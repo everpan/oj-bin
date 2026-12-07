@@ -510,6 +510,9 @@ oj（only-js）是一个低代码后端框架：你用 JS/TS 写 handler，框�
 | `chrome.evaluate` reject `chrome: no Chrome/Chromium found (set chrome.path or CHROME_PATH)`（v0.1.153） | 机器上没找到 Chrome：`chrome.path` 未配、`CHROME_PATH` 未设、平台候选也不在——配 `chrome.path` 或装 Chrome；**段缺省也会自动探测系统 Chrome**（不是「没配 `chrome:` 段就用不了」） |
 | 改了 `chrome:` 段没生效（v0.1.153） | ChromeManager 是**进程级单例、配置以首次装配为准**：热更沿用同一实例（profile/会话跨代存活）——段变更须**重启进程**；profile 目录 `<config_dir>/.oj-chrome/p<pid>/` 可整目录删除按需重建（派生数据） |
 | `chrome.*` 多实例需求（v0.1.153） | JS 面**单实例语义**：原语隐式作用于当前活跃实例（无实例懒启动 + 复用，崩溃自动退避重拉）；`maxInstances > 1` 的分派**只经 Rust API**（`ChromeManager::launch` 显式拿实例 id），JS 面不做实例选择 |
+| CI 无 Chrome 机器上 `oj probe runtime` 退码 3 以为坏了（v0.1.153） | **skip≠fail**：`cdp` 探针（第七探针）在机器找不到 Chrome 时落 **skip verdict、绝不 fail**——这是契约；未豁免的 skip 触发退出码 3，CI 门禁传 `--allow-missing cdp` 后退 0（skip 结果仍如实呈现）；有 Chrome 的机器上跑五腿全检（launch/navigate/evaluate/脚本开关/PDF） |
+| 容器/root 里 Chrome 起不来（v0.1.153） | **sandbox 默认保留**：默认参数**不含** `--no-sandbox`——root/无 namespace 容器里 spawn 会失败；要跑就在 `chrome.args` **显式声明** `["--no-sandbox"]`（自知风险；args 附加在后、重复 flag 后者胜） |
+| `chrome.printToPDF` 报 `chrome: payload exceeds 256MiB limit`（v0.1.153） | 产物体积闸：printToPDF 输出 > **256MiB** 拒（evaluate 返回 > 10MiB 同款闸，文案 `chrome: payload exceeds <n>MiB limit` n=闸值）——PDF 大多在 `printBackground`/页面规模，分页渲染或调小页面再拼；闸值不随 config 可调（代码冻结） |
 | blob 全部细节（配置/动态注册/分片/预签名/错误码表/MinIO 配方） | 已收敛进独立单册 `blob-guide.md`（随 devkit 发布）——本表只留高频陷阱，逐 API 语义以其为准（v0.1.147） |
 
 ## 手册

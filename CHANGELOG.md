@@ -19,7 +19,8 @@
 ## v0.1.153（未发布，未打标签）
 
 **P4 框架侧（计划 `docs/superpowers/plans/2026-12-08-p4-cdp.md`；Task 1 CDP 底座 +
-Task 2 `chrome.*` JS 全局与 `chrome:` config 接线已落，其余随 Task 3 收口补全）**：
+Task 2 `chrome.*` JS 全局与 `chrome:` config 接线 + Task 3 probe 注册/devkit/收口，
+三任务全落）**：
 
 - CDP 客户端底座 `src/bridge/cdp.rs`（REQ-U7a）：双通道传输——unix 主路径
   `--remote-debugging-pipe`（fd3=宿主写命令 / fd4=Chrome 写协议消息，`pre_exec`
@@ -44,12 +45,13 @@ Task 2 `chrome.*` JS 全局与 `chrome:` config 接线已落，其余随 Task 3 
   `PayloadOverLimit`（冻结文案 `chrome: payload exceeds <n>MiB limit`，n = 闸值
   MiB 数）；sandbox 默认保留（默认参数**不含** `--no-sandbox`，容器场景经
   `chrome.args` 显式声明——登记在 devkit，随 T3 落）。
-- `probe-cdp` 探针函数体（第七探针，**本版未注册进 `probe_defs`**——Task 3 注册，
-  六探针注册表与本版冒烟均不受影响）：无 Chrome（候选查找落空）→ **skip verdict
-  （exit 3 skip 管道首次真用；detail 说明 set CHROME_PATH/chrome.path，CI 门禁
-  `--allow-missing cdp` 后 0）**；有 Chrome → 五腿 launch → navigate（data: URL）→
+- `probe-cdp` 探针（第七探针，**已注册进 `probe_defs`（Task 3）**，`--probes cdp`
+  指名合法；skip 管道首次真用）：无 Chrome（候选查找落空）→ **skip verdict（exit 3
+  未豁免 / CI 门禁 `--allow-missing cdp` 后 0；detail 说明 set CHROME_PATH/chrome.path）**
+  ——**skip≠fail：任何环境下探针不红**；有 Chrome → 五腿 launch → navigate（data: URL）→
   evaluate("1+1")===2 → `setScriptExecutionDisabled(true)` 后页面脚本失效 →
-  re-enable 恢复（marker 7）→ printToPDF 非空 %PDF → close + shutdown_join。
+  re-enable 恢复（marker 7）→ printToPDF 非空 %PDF → close + shutdown_join（metrics
+  `transport`/`pdf_bytes`/`legs_failed`）。
   **真 Chrome 冒烟核实的两个边界**：① disable 后 `Runtime.evaluate` 仍可用、页面
   脚本不执行——失效判定唯页面级 marker 可观测；② `Emulation` 是 per-session 的，
   同实例导航复用同一 tab 会话（每次换 tab 会静默复位脚本开关）；导航就绪用
@@ -80,6 +82,21 @@ Task 2 `chrome.*` JS 全局与 `chrome:` config 接线已落，其余随 Task 3 
   kind=`chrome` + 冻结文案逐字；候选表 cfg(test) 注入点 + ENV_LOCK 串行守卫）、
   `chrome_config_wiring_singleton`（两次装配同 Arc，全量并发下验证悬垂 Weak 换代）、
   `chrome_global_evaluate_roundtrip`（真 Chrome JS 通道腿，同门 `#[ignore]`）。
+  Task 3 增补：probe 注册表用例六→七（`cdp` 第七位 + `--probes cdp` 合法），
+  dead_code 暂挂属性随注册解除。
+- devkit 四件（Task 3 对齐）：api-manual §6「chrome」错误信封表补第七行
+  `chrome: blocking pool: {e}`（`spawn_blocking` JoinError 臂——manager 线程
+  panic / 池关闭可达）；`chrome:` config 段示例键名修正 `maxInstances` →
+  **`max_instances`**（实际解析键为 snake_case——camelCase 是未知键**静默忽略**，
+  「改了没生效」陷阱，scenarios 场景 90 同批修正）；§11 probe 章六→七探针（`cdp`
+  行 + skip 语义 exit 3 / `--allow-missing cdp`）+ 总表行、示例 summary pass 7。
+  SKILL 陷阱速查增三行：**无 Chrome skip≠fail**（CI 门禁 `--allow-missing cdp`
+  语义）、**sandbox 默认保留**（默认参数不含 `--no-sandbox`，容器经 `chrome.args`
+  显式声明）、**printToPDF 256MiB 闸**（`chrome: payload exceeds <n>MiB limit`，
+  evaluate 10MiB 同款）。scenarios 场景 90 骨架补
+  `setScriptExecutionDisabled(false)` 显式恢复（会话级跨导航保持）+
+  printToPDF 返回 Uint8Array **直接 `blob.put`**（免 base64/转码）。README.md
+  v0.1.153 条目随收口终稿（Task 1+2+3 合并叙述，冻结文案逐字）。
 
 ## v0.1.152（未发布）
 

@@ -771,7 +771,9 @@ if (r.echo !== 9) throw new Error("BAD=" + JSON.stringify(r));
     }
 
     /// T2（v0.1.153 P4）：chrome 接线单例直测——cfg.chrome 两次装配（两个 Backend
-    /// 均存活期）→ stable.chrome 同一 Arc（进程级 OnceLock<Weak> 槽 upgrade）。
+    /// 均存活期）→ stable.chrome 同一 Arc（进程级 `Mutex<Option<Weak>>` 单例槽
+    /// upgrade；悬垂 Weak 经再次 set 显式换代，非 OnceLock——后者二次 set
+    /// 静默丢弃会让此后每次装配各自新建 manager）。
     #[tokio::test(flavor = "current_thread")]
     async fn chrome_config_wiring_singleton() {
         let tmp = std::env::temp_dir().join(format!("oj-exec-chrome-{}", std::process::id()));

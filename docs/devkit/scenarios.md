@@ -5598,8 +5598,10 @@ if (summary.fail > 0 || summary.skip > 0) process.exit(1);
 
 **常见坑**：
 
-- 退码 3 别当成功放行——skip = 该机器上结论未知（未来环境依赖探针先例：缺 Chrome 即
-  skip，勿假绿）；确要豁免某探针显式 `--allow-missing <probe>`，别改脚本吞退码。
+- 退码 3 别当成功放行——skip = 该机器上结论未知（环境依赖探针先例：`cdp`（v0.1.153
+  第七探针）缺 Chrome 即 skip，勿假绿）；无 Chrome 的 CI runner 传
+  `--allow-missing cdp` 放行 skip（退码回 0），其余探针照常全检；确要豁免某探针显式
+  `--allow-missing <probe>`，别改脚本吞退码。
 - `--format json` 时诊断走 stderr、stdout 只有一行——按行解析前别把日志混进 stdout。
 - 探针名没有 `probe-` 前缀：是 `oj probe runtime bundle`（设计文档里的 probe-bundle 是
   内部名），未知名直接退码 2。
@@ -5884,7 +5886,7 @@ curl -s "http://localhost:9778/v1/api/big/" -X POST | jq .data   # {bytes, sum} 
 chrome:
   path: /usr/bin/google-chrome   # 缺省：CHROME_PATH env → 平台候选探测
   args: ["--no-sandbox"]         # root/容器内需要时才加；默认参数保留 sandbox
-  maxInstances: 1                # JS 面单实例语义，保持默认即可
+  max_instances: 1               # JS 面单实例语义，保持默认即可（snake_case 实际解析键）
 ```
 
 **代码骨架**（报表端点：导航 → 求值取数 → 出 PDF 落 blob）：
@@ -5893,11 +5895,15 @@ chrome:
 export async function get() {
   // 四原语均 Promise；隐式作用于当前活跃实例（无实例懒启动，崩溃自动退避重拉）
   await chrome.navigate("https://example.com/report?date=today");
+  // 脚本开关是会话级、跨导航保持的——渲染型页面显式恢复执行（false = 允许页面脚本）
+  await chrome.setScriptExecutionDisabled(false);
   const total = await chrome.evaluate("document.querySelectorAll('tr').length");
   // 页面脚本异常会 reject（信封 {error:true,kind:"chrome",message}），按需 try/catch
   const pdf = await chrome.printToPDF({ format: "A4", printBackground: true });
+  // printToPDF resolve 的是 Uint8Array——直接 blob.put，无需 base64/转码
   await blob.put("reports/today.pdf", pdf, "application/pdf");
-  // 脚本干扰抓取时：setScriptExecutionDisabled(true) 后再导航（会话级、跨导航保持）
+  // 抓取只关心 DOM 时可 setScriptExecutionDisabled(true) 再导航（页面脚本失效，
+  // evaluate 仍可用）；用完恢复 false，同一实例后续导航不再受影响
   return { total, bytes: pdf.length, url: await blob.url("reports/today.pdf") };
 }
 ```

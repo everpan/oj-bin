@@ -6,8 +6,8 @@
 //! "summary":{"pass":n,"fail":n,"skip":n}}`——键名冻结，metrics 内键随探针演进不冻结。
 //!
 //! P0 三探针全部**裸跑**（无 config、无插件、无后端，InMemory make；临时目录合成
-//! 输入，跑完尽力清理）。skip 机制本任务只做管道（未来 probe-channel / probe-cdp
-//! 这类环境依赖探针用）。
+//! 输入，跑完尽力清理）。skip 机制已由环境依赖探针真用（probe-channel v0.1.151 /
+//! probe-cdp v0.1.153：无 Chrome/无环境 → skip，exit 3 或 `--allow-missing` 豁免）。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -76,7 +76,6 @@ impl ProbeOutcome {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))] // T3 注册 probe-cdp 后解除
     fn skip(metrics: serde_json::Value, detail: impl Into<String>) -> Self {
         Self {
             verdict: Verdict::Skip,
@@ -100,6 +99,7 @@ pub fn probe_defs() -> Vec<(&'static str, ProbeFn)> {
         ("nodecompat", probe_nodecompat as ProbeFn),
         ("wasm", probe_wasm as ProbeFn),
         ("channel", probe_channel as ProbeFn),
+        ("cdp", probe_cdp as ProbeFn),
     ]
 }
 
@@ -273,7 +273,6 @@ fn off_runtime<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Res
 /// off_runtime 的有界版（进程/外部系统类探针防挂死；真腿成立时等价 off_runtime）。
 /// 超时线程不 join（登记：探针 fail 即 CI 红，泄漏线程随进程退出收场——挂死进程
 /// 本身就是 fail 证据，不赌线程能被回收）。
-#[cfg_attr(not(test), allow(dead_code))] // T3 注册 probe-cdp 后解除
 fn off_runtime_deadline<T: Send + 'static>(
     secs: u64,
     f: impl FnOnce() -> T + Send + 'static,
@@ -1247,12 +1246,11 @@ fn probe_channel() -> ProbeOutcome {
 }
 
 // ===== probe-cdp：CDP 全链路五腿 + 无 Chrome skip（REQ-U7，v0.1.153 P4；
-// T3 注册 probe_defs——本任务交函数体 + skip 管道首次真用）=====
+// 第七探针，probe_defs 注册态；无 Chrome 环境 skip verdict）=====
 
 /// 含内联脚本的 data: URL 页面（脚本置 window.__marker=7）——setScriptExecutionDisabled
 /// 的失效判定（真 Chrome 冒烟核实：disable 后 Runtime.evaluate 仍可用、页面脚本不执行，
 /// 唯 marker 可观测）。纯文本 data: URL（无空格/无转义），免 base64 依赖。
-#[cfg_attr(not(test), allow(dead_code))] // T3 注册 probe-cdp 后解除
 fn cdp_marker_page() -> String {
     "data:text/html,<html><body><script>window.__marker=7</script><p>oj</p></body></html>"
         .to_string()
@@ -1261,7 +1259,6 @@ fn cdp_marker_page() -> String {
 /// ProbeFn：无 Chrome（候选查找落空）→ skip（CI 门禁：exit 3 未豁免 / --allow-missing
 /// cdp 后 0）；有 Chrome → 五腿 launch → navigate → evaluate(1+1)===2 → disable 失效
 /// → re-enable 恢复 → printToPDF %PDF → close + shutdown_join。
-#[cfg_attr(not(test), allow(dead_code))] // T3 注册 probe_defs 后解除
 fn probe_cdp() -> ProbeOutcome {
     let cfg = ChromeCfg::default();
     let path = cfg.path.clone().or_else(find_chrome);
@@ -1269,7 +1266,6 @@ fn probe_cdp() -> ProbeOutcome {
 }
 
 /// 探针腿主体（path 可注入：None = 无 Chrome → skip verdict，单测不经 env 钉死）。
-#[cfg_attr(not(test), allow(dead_code))] // T3 注册 probe_defs 后解除
 fn cdp_leg(path: Option<String>, mut cfg: ChromeCfg) -> ProbeOutcome {
     let Some(path) = path else {
         return ProbeOutcome::skip(
@@ -1308,7 +1304,6 @@ fn cdp_leg(path: Option<String>, mut cfg: ChromeCfg) -> ProbeOutcome {
 }
 
 /// 五腿聚合（marker_page 腿内三过导航共享一个 Chrome 实例）。返回 (pdf 字节数, 败腿)。
-#[cfg_attr(not(test), allow(dead_code))] // T3 注册 probe_defs 后解除
 fn cdp_legs(cfg: ChromeCfg) -> Result<(u64, Vec<String>), String> {
     let root = probe_dir("cdp");
     let _g = TempDirGuard(root.clone());
