@@ -296,6 +296,34 @@ globalThis.__ojProbe = JSON.stringify({ zero, neg, len0 });
     }
 }
 
+/// P2 台账兑现：pbkdf2 keylen > 1MiB 双写闸。op 直呼腿（`Deno.core.ops` 绕开
+/// 门面镜像，file: referrer 不能 import ext:core/ops——Deno.core.ops 直呼即
+/// mod.rs ws driver 同款通道）+ 门面腿（pbkdf2Sync 镜像 fail-fast）各一；1MiB
+/// 恰好放行（边界排除式 `>`）。冻结文案 `pbkdf2: keylen exceeds 1MiB limit`。
+#[tokio::test(flavor = "current_thread")]
+async fn pbkdf2_keylen_over_limit_rejects() {
+    let (root, mut rt) = shim_runtime(&[]);
+    let v = eval_loader_probe(
+        &mut rt,
+        &root,
+        "src/m/probe.mjs",
+        r#"import nc from "node:crypto";
+let opOver = null, opExact = 0, faceOver = null;
+try { Deno.core.ops.op_nc_pbkdf2(new Uint8Array(1), new Uint8Array(1), 1, 1048577, "sha256"); } catch (e) { opOver = e.message; }
+try { opExact = Deno.core.ops.op_nc_pbkdf2(new Uint8Array(1), new Uint8Array(1), 1, 1048576, "sha256").length; } catch (e) { opExact = -1; }
+try { nc.pbkdf2Sync("p", "s", 1, 1048577, "sha256"); } catch (e) { faceOver = e.message; }
+globalThis.__ojProbe = JSON.stringify({ opOver, opExact, faceOver });
+"#,
+    )
+    .await;
+    assert_eq!(v["opOver"], "pbkdf2: keylen exceeds 1MiB limit", "{v}");
+    assert_eq!(
+        v["opExact"], 1048576,
+        "1MiB exactly must pass (exclusive >): {v}"
+    );
+    assert_eq!(v["faceOver"], "pbkdf2: keylen exceeds 1MiB limit", "{v}");
+}
+
 /// 白名单外算法（含 RC4-MD5——不在承诺面）冻结文案 `unsupported cipher: <algo>`。
 #[tokio::test(flavor = "current_thread")]
 async fn unsupported_cipher_gate() {

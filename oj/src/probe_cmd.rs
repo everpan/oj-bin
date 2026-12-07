@@ -15,12 +15,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use deno_core::PollEventLoopOptions;
+use only_js::bridge::blob::registry_with_default;
 use only_js::bridge::task_pool::{TaskEntry, TaskEventLog, TaskPool, TaskRegistry, TaskStatus};
 use only_js::bridge::work_pool::{
     BridgeMake, ErrorKind, PostError, WorkLimits, WorkPayload, WorkerManager,
 };
 use only_js::bridge::{
-    Bridge, Extras, InMemoryAccessor, InMemoryKV, LoaderShared, SchemaRegistry, versioned_specifier,
+    Bridge, Extras, InMemoryAccessor, InMemoryKV, LoaderShared, LocalBlob, SchemaRegistry,
+    heap_guard_fired, spawn_runtime, versioned_specifier,
 };
 use only_js::config::WorkCfg;
 
@@ -86,6 +89,7 @@ pub fn probe_defs() -> Vec<(&'static str, ProbeFn)> {
         ("budget", probe_budget as ProbeFn),
         ("nodecompat", probe_nodecompat as ProbeFn),
         ("wasm", probe_wasm as ProbeFn),
+        ("channel", probe_channel as ProbeFn),
     ]
 }
 
@@ -1044,6 +1048,169 @@ fn probe_wasm() -> ProbeOutcome {
                 ProbeOutcome::fail(metrics, format!("failed legs: {}", failed.join("; ")))
             }
         }
+    }
+}
+
+// ===== probe-channel：blob chunk 通道 48MiB heapBudget 验收（REQ-U5，v0.1.151 P2）=====
+
+/// 4MiB/块 × 12 笔 = 48MiB 验收代理；heapLimit 128MiB = < 2× 代理（决议冻结：
+/// V8 峰值以「验收代理」度量——判据绑 fired 标志，非「跑完没崩」）。
+const CHANNEL_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+const CHANNEL_CHUNKS: usize = 12;
+const CHANNEL_TOTAL_BYTES: u64 = (CHANNEL_CHUNK_BYTES * CHANNEL_CHUNKS) as u64;
+const CHANNEL_HEAP_LIMIT: usize = 128 * 1024 * 1024;
+
+/// 探针体：helper writeChunks 48MiB（**async function\*** 产块——写侧逐笔过 op，
+/// 任意时刻堆里只有一块在飞）→ readChunks for await 全量 → 滚动 FNV-1a。期望值
+/// 不进 JS：srcSum 随块生成累计，Rust 侧只断 sum===srcSum + bytes/total 计数。
+/// 全 ASCII（ext 模块硬校验）。
+const CHANNEL_PROBE_JS: &str = r#"import { core } from "ext:core/mod.js";
+const h = core.createLazyLoader("ext:bridge_ext/blob_chunks_impl.js")();
+(async () => {
+  const M = 1024 * 1024;
+  const CHUNK = 4 * M;
+  const fnv = (u8, s) => { let x = s >>> 0; for (let i = 0; i < u8.length; i++) { x ^= u8[i]; x = Math.imul(x, 16777619) >>> 0; } return x >>> 0; };
+  const SEED = 2166136261;
+  let srcSum = SEED;
+  const gen = async function* () {
+    for (let i = 0; i < 12; i++) {
+      const c = new Uint8Array(CHUNK);
+      for (let k = 0; k < CHUNK; k++) c[k] = (k * 31 + i + 1) & 0xff;
+      srcSum = fnv(c, srcSum);
+      yield c;
+    }
+  };
+  const w = await h.writeChunks("ch/out.bin", gen());
+  let sum = SEED, total = 0;
+  for await (const blk of h.readChunks("ch/out.bin", { chunkBytes: CHUNK })) {
+    sum = fnv(blk, sum);
+    total += blk.length;
+  }
+  globalThis.__blobProbe = JSON.stringify({ bytes: w.bytes, total: total, srcSum: srcSum, sum: sum });
+})().catch((e) => { globalThis.__blobProbe = JSON.stringify({ err: String(e && e.message || e) }); });
+"#;
+
+/// 腿：LocalBlob（temp dir）+ Extras.blobs 装配 Bridge（blob_tests 的
+/// registry_with_default 同型）→ spawn_runtime 带 `Some(128MiB)`（heap_create_params
+/// 与 near-heap-limit 回调两件套，runtime.rs 直用先例）→ lazy 通道跑探针体。
+/// 返回 (bytes, total, sum_ok, heap_fired, 败腿明细)。无 skip 路径。
+fn channel_leg() -> Result<(u64, u64, bool, bool, Vec<String>), String> {
+    let rt0 = probe_runtime();
+    rt0.block_on(channel_leg_run())
+}
+
+/// 异步体（blob_tests 的 run_blob_probe 同型：lazy 装载 + 事件循环排空在途 op，
+/// 跑完后读 fired——terminated 路径上 OpState 标志照样可观测）。
+async fn channel_leg_run() -> Result<(u64, u64, bool, bool, Vec<String>), String> {
+    let root = probe_dir("channel");
+    let _g = TempDirGuard(root.clone());
+    let local = LocalBlob::new(&root, "/v1/api").map_err(|e| format!("local blob: {e}"))?;
+    let b = Bridge::with_dbs_and_loader(
+        HashMap::new(),
+        Arc::new(InMemoryKV::new()),
+        SchemaRegistry::new(),
+        false,
+        None,
+        Extras {
+            blobs: Some(registry_with_default(Arc::new(local))),
+            ..Default::default()
+        },
+    );
+    let mut rt = spawn_runtime(&b.stable(), false, Some(CHANNEL_HEAP_LIMIT));
+    let mut failed: Vec<String> = Vec::new();
+    if let Err(e) = rt
+        .lazy_load_es_module_with_code("ext:bridge_ext/blob_probe.js", CHANNEL_PROBE_JS.to_string())
+    {
+        let fired = heap_guard_fired(&rt);
+        failed.push(format!("probe module: {e}"));
+        return Ok((0, 0, false, fired, failed));
+    }
+    let loop_err = rt
+        .run_event_loop(PollEventLoopOptions::default())
+        .await
+        .err()
+        .map(|e| format!("event loop: {e}"));
+    let global = rt
+        .execute_script("channel_probe_read.js", "globalThis.__blobProbe")
+        .map_err(|e| format!("probe result: {e}"))?;
+    // scope 收在内层块：storage 随块析构放回 rt 借用，fired 判据在其后读。
+    let s = {
+        deno_core::scope!(scope, rt);
+        deno_core::v8::Local::new(scope, global)
+            .to_string(scope)
+            .expect("__blobProbe must be a string")
+            .to_rust_string_lossy(scope)
+    };
+    // fired 判据在跑完后读（先于 payload 解析，两条失败路径都带真实 fired）。
+    let fired = heap_guard_fired(&rt);
+    if let Some(e) = loop_err {
+        failed.push(e);
+        return Ok((0, 0, false, fired, failed));
+    }
+    let v: serde_json::Value =
+        serde_json::from_str(&s).map_err(|e| format!("probe payload: {e}"))?;
+    if let Some(err) = v["err"].as_str() {
+        failed.push(format!("probe: {err}"));
+        return Ok((0, 0, false, fired, failed));
+    }
+    let bytes = v["bytes"].as_u64().unwrap_or(0);
+    let total = v["total"].as_u64().unwrap_or(0);
+    let sum_ok = v["srcSum"].is_u64() && v["sum"] == v["srcSum"];
+    Ok((bytes, total, sum_ok, fired, failed))
+}
+
+/// ProbeFn：单腿（写/读/校验/heap 四断言同腿聚合）。判据冻结：heap_fired==false
+/// 是 pass 的必要条件——metrics 四键 bytes/chunk_bytes/heap_limit/heap_fired。
+fn probe_channel() -> ProbeOutcome {
+    let r = off_runtime(channel_leg);
+    let (bytes, total, sum_ok, fired, mut failed) = match r {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => {
+            return ProbeOutcome::fail(
+                serde_json::json!({
+                    "bytes": 0,
+                    "chunk_bytes": CHANNEL_CHUNK_BYTES,
+                    "heap_limit": CHANNEL_HEAP_LIMIT,
+                    "heap_fired": false,
+                }),
+                e,
+            );
+        }
+        Err(e) => return ProbeOutcome::fail(serde_json::json!({}), e),
+    };
+    if bytes != CHANNEL_TOTAL_BYTES {
+        failed.push(format!(
+            "write: bytes={bytes} (expect {CHANNEL_TOTAL_BYTES})"
+        ));
+    }
+    if total != CHANNEL_TOTAL_BYTES {
+        failed.push(format!(
+            "read: total={total} (expect {CHANNEL_TOTAL_BYTES})"
+        ));
+    }
+    if !sum_ok {
+        failed.push("checksum: sum != srcSum".to_string());
+    }
+    if fired {
+        failed.push("heap: guard fired within 128MiB budget".to_string());
+    }
+    let metrics = serde_json::json!({
+        "bytes": bytes,
+        "chunk_bytes": CHANNEL_CHUNK_BYTES,
+        "heap_limit": CHANNEL_HEAP_LIMIT,
+        "heap_fired": fired,
+    });
+    if failed.is_empty() {
+        ProbeOutcome::pass(
+            metrics,
+            format!(
+                "48MiB 流式往返（{} 笔×4MiB，async function* 产块 / for await 排空）\
+                 滚动 FNV-1a 相等；128MiB heap guard 未触发",
+                CHANNEL_CHUNKS
+            ),
+        )
+    } else {
+        ProbeOutcome::fail(metrics, format!("failed legs: {}", failed.join("; ")))
     }
 }
 

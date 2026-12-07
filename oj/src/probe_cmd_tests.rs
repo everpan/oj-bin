@@ -237,9 +237,33 @@ fn probe_wasm_legs_pass() {
     assert_eq!(o.metrics["mem_pages"], 2);
 }
 
-/// probe_defs 注册：五探针（wasm 第五位，顺序即呈现顺序）。
+/// probe-channel（REQ-U5，v0.1.151 P2）：48MiB 流式往返（12 笔×4MiB，async
+/// function* 产块）在 128MiB heap 限额内完成。判据绑 fired 标志（冻结）：metrics
+/// 四键 bytes/chunk_bytes/heap_limit/heap_fired，heap_fired==false 即 pass——
+/// 非「跑完没崩」（无 heapLimit 的跑通是永真）。
 #[test]
-fn probe_defs_registry_five_probes() {
+fn probe_channel_roundtrip_within_heap_budget() {
+    let o = probe_channel();
+    assert_eq!(o.verdict, Verdict::Pass, "detail={}", o.detail);
+    assert_eq!(o.metrics["bytes"], 48 * 1024 * 1024);
+    assert_eq!(o.metrics["chunk_bytes"], 4 * 1024 * 1024);
+    assert_eq!(o.metrics["heap_limit"], 128 * 1024 * 1024);
+    assert_eq!(o.metrics["heap_fired"], false);
+}
+
+/// probe_defs 注册：六探针（channel 第六位，顺序即呈现顺序）。
+#[test]
+fn probe_defs_registry_six_probes() {
     let names: Vec<&str> = probe_defs().iter().map(|(n, _)| *n).collect();
-    assert_eq!(names, ["bundle", "worker", "budget", "nodecompat", "wasm"]);
+    assert_eq!(
+        names,
+        [
+            "bundle",
+            "worker",
+            "budget",
+            "nodecompat",
+            "wasm",
+            "channel"
+        ]
+    );
 }

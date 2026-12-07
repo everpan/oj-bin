@@ -33,11 +33,12 @@ export async function* readChunks(key, opts) {
   }
 }
 
-// writeChunks(key, chunks, opts?) -> Promise<{bytes}>. chunks is any iterable
-// (array or iterator) of Uint8Array blocks. Opens one streaming upload, appends
-// every block, commits on success and returns the byte count. Any failure
-// aborts the upload (temp cleanup; the finalized object is never clobbered)
-// and rethrows the original error untouched.
+// writeChunks(key, chunks, opts?) -> Promise<{bytes}>. chunks is any sync or
+// async iterable of Uint8Array blocks (`for await` consumes both; an async
+// function* producer keeps only one block alive at a time). Opens one streaming
+// upload, appends every block, commits on success and returns the byte count.
+// Any failure aborts the upload (temp cleanup; the finalized object is never
+// clobbered) and rethrows the original error untouched.
 export async function writeChunks(key, chunks, opts) {
   const uploadId = await globalThis.blob.putStreamOpen(
     String(key),
@@ -45,7 +46,7 @@ export async function writeChunks(key, chunks, opts) {
   );
   let bytes = 0;
   try {
-    for (const chunk of chunks) {
+    for await (const chunk of chunks) {
       await globalThis.blob.putStreamChunk(uploadId, chunk);
       bytes += chunk.length;
     }

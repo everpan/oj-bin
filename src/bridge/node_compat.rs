@@ -245,6 +245,11 @@ pub fn op_nc_pbkdf2(
             "pbkdf2: iterations and keylen must be positive",
         ));
     }
+    // P2 台账兑现：keylen 上限 1MiB（排除式 `>`）——派生密钥单笔大分配防线；门面
+    // pbkdf2Sync 同文案镜像（P1a 门禁双写先例），改一处必改两处。
+    if keylen > 1_048_576 {
+        return Err(JsErrorBox::generic("pbkdf2: keylen exceeds 1MiB limit"));
+    }
     let kind = digest_kind(algo)?;
     let it = iterations.min(i64::from(u32::MAX)) as u32;
     Ok(pbkdf2_sync(kind, &pass, &salt, it, keylen as usize))

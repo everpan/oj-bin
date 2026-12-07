@@ -87,6 +87,8 @@ function createHmac(algo, key) {
 }
 
 function pbkdf2Sync(password, salt, iterations, keylen, digest) {
+  // mirror of op_nc_pbkdf2 keylen gate (1MiB, exclusive >); keep the two in sync.
+  if (keylen > 1048576) throw new Error("pbkdf2: keylen exceeds 1MiB limit");
   // node's historical default digest is sha1; the frozen face always passes it.
   const a = digest === undefined ? "sha1" : String(digest).toLowerCase();
   return Buffer.from(
