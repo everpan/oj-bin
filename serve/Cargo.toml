@@ -20,7 +20,7 @@ tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "net", "
 futures-util = "0.3.34"
 serde = { version = "1", features = ["derive"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "chrono"] }
 chrono = "0.4"
 multer = "3"
 ring = "0.17"

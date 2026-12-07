@@ -26,6 +26,9 @@
 - REQ-U3 node shim：`node:crypto` / `node:buffer` / `node:zlib` 定向 shim（Rust 原语 +
   vendor Buffer + loader 映射）+ `probe-nodecompat` 探针。
 - heap 50% 前置闸 + probe-worker 补 OOM 回收腿与主 loop 延迟腿（spec §5.1 验收补全）。
+- fix(log)：日志时间戳时区对齐操作系统——tracing fmt 层从默认 UTC timer 换 `ChronoLocal`
+  （`%Y-%m-%dT%H:%M:%S%.6f%:z`，本地时区 + 显式偏移，RFC3339 可解析）；此前与日志文件名/
+  清理逻辑的 `chrono::Local` 自相矛盾（文件名本地、行内 UTC）。
 
 ## v0.1.149（未发布）
 

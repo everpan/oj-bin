@@ -86,10 +86,15 @@ pub fn init(logs_dir: &Path, logs_max_m: u64, logs_keep_files: usize, console: b
     let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
 
     // 控制台层：输出经 tee 镜像进日志文件（落盘时去 ANSI）。
+    // 时间戳用本地时区（对齐 OS）——默认 timer 是 UTC，与文件名/清理的 chrono::Local 不一致；
+    // 格式保持 RFC3339 可解析并带显式偏移（跨 DST 无歧义）。
     tracing_subscriber::registry()
         .with(env_filter)
         .with(
             tracing_subscriber::fmt::layer()
+                .with_timer(tracing_subscriber::fmt::time::ChronoLocal::new(
+                    "%Y-%m-%dT%H:%M:%S%.6f%:z".into(),
+                ))
                 .with_writer(std::io::stderr)
                 .with_target(false)
                 .with_ansi(true),
@@ -400,6 +405,52 @@ pub async fn log_requests(req: Request, next: Next) -> Response {
         "request"
     );
     resp
+}
+
+#[cfg(test)]
+mod timestamp_tests {
+    /// 日志时间戳必须带本地时区偏移（对齐 OS）——默认 timer 是 UTC（尾部 Z），
+    /// 与文件名/清理的 chrono::Local 自相矛盾。回归钉子：fmt 层产出的行须含
+    /// 当前 Local 偏移且不以 Z 结尾。
+    #[test]
+    fn log_timestamps_use_local_offset() {
+        use std::sync::{Arc, Mutex};
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        struct SinkWriter<'a>(std::sync::MutexGuard<'a, Vec<u8>>);
+        impl std::io::Write for SinkWriter<'_> {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Sink {
+            type Writer = SinkWriter<'a>;
+            fn make_writer(&'a self) -> Self::Writer {
+                SinkWriter(self.0.lock().unwrap())
+            }
+        }
+        let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_timer(tracing_subscriber::fmt::time::ChronoLocal::new(
+                "%Y-%m-%dT%H:%M:%S%.6f%:z".into(),
+            ))
+            .with_writer(Sink(buf.clone()))
+            .with_target(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        tracing::info!("tz-probe");
+        let out = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        let line = out.lines().last().unwrap_or("");
+        let offset = chrono::Local::now().format("%:z").to_string();
+        assert!(
+            line.contains(&offset),
+            "line {line:?} lacks local offset {offset}"
+        );
+        assert!(!line.trim_end().ends_with('Z'), "line {line:?} still UTC");
+    }
 }
 
 #[cfg(all(test, unix))]
