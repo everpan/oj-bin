@@ -16,6 +16,17 @@
 
 详见 `docs/devkit/README.md`「版本同步要求」。
 
+## v0.1.152（未发布）
+
+**P3 接线项 + P1.5 框架侧（计划
+`docs/superpowers/plans/2026-12-08-v152-helper-sheet.md`）**：
+
+- blob.readChunks / blob.writeChunks 暴露为 blob global 方法——handler/worker 通用可达
+  （v0.1.151「仅探针可达」披露解除）。
+- sheet 轴框架侧：oj-plugin-ffi SheetVtable 提案（caps + 二进制安全 call 面）+ TYPED_AXES
+  装配 + `sheet.*` 抛错桩 + 保留名 generic fail-fast（插件缺位时零行为，分发管道待
+  oj-office 追认后落地）。
+
 ## v0.1.151（未发布）
 
 **P2 框架侧（engine 内置 P2 的本仓部分，计划

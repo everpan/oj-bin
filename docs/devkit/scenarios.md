@@ -5751,7 +5751,7 @@ worker 里同理可用（shim 与主 isolate 同 loader 面，worker 内 `import
 - 承诺面之外没有兼容承诺——升级 oj 不会静默扩大面；新成员要显式加（改 shim 面 +
   `probe-nodecompat` 向量）。
 
-## 场景 89：50MB 级 blob 分块读写——chunk 通道 + FNV-1a 滚动校验和（v0.1.151 P2）
+## 场景 89：50MB 级 blob 分块读写——chunk 通道 + FNV-1a 滚动校验和（v0.1.151 P2，v0.1.152 接线）
 
 > 何时抄我：单个对象几十 MB（模型文件、压缩包、导出归档），整包 `blob.get`/一把
 > `blob.put` 会把全量字节塞进 V8 堆（缺省 256MiB 堆下几笔并发就撞 `js heap limit
@@ -5759,7 +5759,47 @@ worker 里同理可用（shim 与主 isolate 同 loader 面，worker 内 `import
 
 **配置**：`blob:` 段照常（local 或 s3 均可，通道两边同语义）；无新配置段。
 
-**代码骨架**（写侧 `putStream` 族 + 读侧 `readRange` 滚动，业务 handler 今天即可照抄）：
+**代码骨架**（helper 直用——v0.1.152 起 `blob.writeChunks`/`blob.readChunks` 是 blob
+global 方法，handler/worker 通用；写侧产块 + 读侧 `for await` 滚动校验和）：
+
+```ts
+// 写侧：async function* 产块（堆里任意时刻只有一块在飞）+ 逐块累计校验和
+const FNV_OFFSET = 2166136261;
+function fnv1a(u8: Uint8Array, sum: number): number {
+  let x = sum >>> 0;
+  for (let i = 0; i < u8.length; i++) { x ^= u8[i]; x = Math.imul(x, 16777619) >>> 0; }
+  return x >>> 0;
+}
+
+export async function post() {
+  const key = "big/model-50mb.bin";
+  const CHUNK = 4 * 1024 * 1024;              // 4MiB/块——上限 8MiB/笔（见坑 1）
+  let wsum = FNV_OFFSET;                      // 写侧滚动校验和（产块时就地累计，别攒全量）
+  async function* genChunks(totalBytes: number, seed: number) {
+    let written = 0;
+    while (written < totalBytes) {
+      const n = Math.min(CHUNK, totalBytes - written);
+      const chunk = new Uint8Array(n);        // 真实场景：来自上游流/文件分片，别一次造全量
+      for (let i = 0; i < n; i++) chunk[i] = ((written + i) * 31 + seed) & 0xff;
+      wsum = fnv1a(chunk, wsum);
+      yield chunk;
+      written += n;
+    }
+  }
+  const w = await blob.writeChunks(key, genChunks(50 * 1024 * 1024, 7),
+                                  { contentType: "application/octet-stream" });
+  let sum = FNV_OFFSET, bytes = 0;
+  for await (const blk of blob.readChunks(key, { chunkBytes: CHUNK })) {
+    sum = fnv1a(blk, sum);
+    bytes += blk.length;
+  }
+  // w.bytes === bytes 且 sum === wsum 即完整性（两侧都只滚动累计，全量从未驻留）
+  return { key, bytes: w.bytes, readBack: bytes, sum, wsum };
+}
+```
+
+**等价展开**（putStream 族 + readRange 直写——helper 的底层就是这两族；命名实例
+`blob("s3")` 或 v0.1.151 旧版用这个形态）：
 
 ```ts
 // 50MB 级写入：4MiB/笔 × N 笔逐笔过 op，堆里只有当前块
@@ -5784,12 +5824,6 @@ async function putBig(key: string, totalBytes: number, seed: number): Promise<st
 }
 
 // 50MB 级读取：readRange 按块滚动 + FNV-1a 增量校验和（32 位，无需全量驻留）
-const FNV_OFFSET = 2166136261;
-function fnv1a(u8: Uint8Array, sum: number): number {
-  let x = sum >>> 0;
-  for (let i = 0; i < u8.length; i++) { x ^= u8[i]; x = Math.imul(x, 16777619) >>> 0; }
-  return x >>> 0;
-}
 async function readBig(key: string): Promise<{ bytes: number; sum: number }> {
   const CHUNK = 4 * 1024 * 1024;
   let offset = 0, sum = FNV_OFFSET, bytes = 0;
@@ -5803,33 +5837,15 @@ async function readBig(key: string): Promise<{ bytes: number; sum: number }> {
   }
   return { bytes, sum };
 }
-
-export async function post() {
-  const key = "big/model-50mb.bin";
-  await putBig(key, 50 * 1024 * 1024, 7);
-  const r = await readBig(key);
-  return { key, bytes: r.bytes, sum: r.sum };   // sum 与写侧逐块累计值比对即完整性
-}
 ```
 
-**helper 形态（同款语义）**：框架内嵌 lazy 模块 `ext:bridge_ext/blob_chunks_impl.js` 提供
-`readChunks(key, {chunkBytes?})`（async 迭代器，默认 4MiB/块、短读仍 yield、下一 next
-done）与 `writeChunks(key, chunks, opts?)`（`Promise<{bytes}>`；chunks 是任意同步/异步
-iterable——`async function*` 产块时堆里任意时刻只有一块在飞；失败 abort 后原样重抛），
-均为 **async、`for await` 消费**：
-
-```ts
-const h = /* helper 通道 */;
-const w = await h.writeChunks("big/out.bin", genAsyncIterable());
-for await (const blk of h.readChunks("big/out.bin", { chunkBytes: 4 * 1024 * 1024 })) {
-  sum = fnv1a(blk, sum);
-}
-```
-
-**接线披露（v0.1.151）**：helper 当前是框架内嵌通道（`ext:` specifier 用户模块加载器
-拒绝、无 `core` 全局）——业务 handler 面的包装接线在后续任务；上面第一段
-putStream/readRange 直写循环就是 helper 的等价展开，今天可照抄。helper 语义由
-`oj probe runtime channel`（48MiB 往返 + heap guard 判据）钉住，接线落地行为不变。
+**接线状态（v0.1.152）**：`blob.writeChunks(key, chunks, opts?)`（`Promise<{bytes}>`；
+chunks 任意同步/异步 iterable——async function* 产块；opts `{contentType?}`；失败 abort
+后原样重抛）与 `blob.readChunks(key, opts?)`（async 迭代器，opts `{chunkBytes?}` 默认
+4MiB/块、短读仍 yield、下一 next done）已暴露为 blob global 方法——v0.1.151 的
+「helper 是框架内嵌 lazy 通道、仅探针可达」披露解除。helper 固定走 **default 后端面**
+（与裸 blob 一致），命名实例直用上面的等价展开。语义由 `oj probe runtime channel`
+（48MiB 往返 + heap guard 判据）钉住，接线未改行为。
 
 **验证**：
 

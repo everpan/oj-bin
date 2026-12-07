@@ -1003,6 +1003,23 @@ globalThis.blob = (name) => ({
 // back-compat: blob.put(...) === blob("default").put(...)
 Object.assign(globalThis.blob, globalThis.blob("default"));
 
+// ---- chunk streaming helpers (REQ-U5, v0.1.152 P3 wiring; impl lazy since
+// v0.1.151 P2): blob.readChunks(key, opts?) -> async iterator of blocks
+// (opts.chunkBytes, default 4MiB; a short read still yields, done lands on the
+// NEXT next) and blob.writeChunks(key, chunks, opts?) -> Promise<{bytes}>
+// (chunks: any sync/async iterable of Uint8Array, each block <= 8MiB;
+// opts.contentType; any failure aborts the upload and rethrows). Attached to
+// the DEFAULT backend face only, name-independent by design: the impl rides
+// globalThis.blob (see blob_chunks_impl.js) -- named instances (blob("s3"))
+// use putStream* / readRange directly. Loaded on first call via
+// core.createLazyLoader (sql.parse precedent) -- never in the static ESM
+// graph; semantics pinned by the probe-channel probe.
+const ojBlobChunksLoad = core.createLazyLoader("ext:bridge_ext/blob_chunks_impl.js");
+Object.assign(globalThis.blob, {
+  readChunks: (key, opts) => ojBlobChunksLoad().readChunks(key, opts),
+  writeChunks: (key, chunks, opts) => ojBlobChunksLoad().writeChunks(key, chunks, opts),
+});
+
 // ----- internal: mq op passthrough (Kafka/RabbitMQ/tasks globals bind on top) -----
 globalThis.__ojMq = {
   call: op_mq_call,

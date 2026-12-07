@@ -865,3 +865,83 @@ globalThis.__blobProbe = JSON.stringify({
     assert_eq!(v["fin"], "function", "{v}");
     assert_eq!(v["abort"], "function", "{v}");
 }
+
+// ---------------------------------------------------------------------------
+// REQ-U5（v0.1.152 P3 接线项）：readChunks / writeChunks 暴露为 blob global
+// 方法（handler/worker 通用）——v0.1.151 的「仅探针可达」披露解除。直调腿走
+// run_with（业务 handler 形态），通道护栏断言 bootstrap 只允许 createLazyLoader
+// 引用形态（静态 import 会把 impl 拉进每个池化 runtime 的 ESM 图，冷启动回归）。
+// ---------------------------------------------------------------------------
+
+/// blob global 直调往返（业务 handler 形态）：writeChunks 两笔产块 + for await
+/// readChunks 全量回收，bytes 计数 / 总长 / 首尾字节抽查；helper 是 async 形态。
+#[tokio::test(flavor = "current_thread")]
+async fn blob_read_chunks_reachable_from_handler() {
+    let root = tmp_root();
+    let b = blob_bridge(&root);
+    let cap = b
+        .run_with(
+            r#"
+                (async () => {
+                    const M = 1024 * 1024;
+                    const mk = (n, a) => { const u = new Uint8Array(n); for (let i = 0; i < n; i++) u[i] = (i * a) & 0xff; return u; };
+                    const c1 = mk(2 * M, 7), c2 = mk(M, 13);
+                    const w = await blob.writeChunks("rx/out.bin", [c1, c2], { contentType: "application/octet-stream" });
+                    let total = 0, first = -1, last = -1;
+                    for await (const blk of blob.readChunks("rx/out.bin", { chunkBytes: M })) {
+                        if (first < 0) first = blk[0];
+                        last = blk[blk.length - 1];
+                        total += blk.length;
+                    }
+                    return json.ok({
+                        bytes: w.bytes, total, first, last,
+                        rc: typeof blob.readChunks, wc: typeof blob.writeChunks,
+                    });
+                })().catch((e) => json.fail(500, String(e)));
+                "#,
+            RequestInfo::default(),
+        )
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_slice(&cap.body).unwrap();
+    assert_eq!(v["code"], 0, "{v}");
+    assert_eq!(
+        v["data"]["rc"], "function",
+        "readChunks on blob global: {v}"
+    );
+    assert_eq!(
+        v["data"]["wc"], "function",
+        "writeChunks on blob global: {v}"
+    );
+    assert_eq!(
+        v["data"]["bytes"],
+        3 * 1024 * 1024,
+        "writeChunks returns byte count: {v}"
+    );
+    assert_eq!(
+        v["data"]["total"],
+        3 * 1024 * 1024,
+        "for await readChunks reassembles full length: {v}"
+    );
+    assert_eq!(v["data"]["first"], 0, "{v}");
+    assert_eq!(v["data"]["last"], ((1024 * 1024 - 1) * 13) & 0xff, "{v}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 通道护栏：bootstrap.js 到 blob_chunks_impl 只允许 createLazyLoader 引用形态
+/// （静态 import / 静态图出现即冷启动回归——sql_parse_impl 先例同款红线）。
+#[test]
+fn blob_chunks_methods_lazy_not_static() {
+    let src = include_str!("bootstrap.js");
+    assert!(
+        src.contains("core.createLazyLoader(\"ext:bridge_ext/blob_chunks_impl.js\")"),
+        "blob chunk helper must be reached only via createLazyLoader"
+    );
+    let static_import = src
+        .lines()
+        .any(|l| l.trim_start().starts_with("import") && l.contains("blob_chunks_impl"));
+    assert!(
+        !static_import,
+        "blob_chunks_impl must never enter the static bootstrap ESM graph"
+    );
+}

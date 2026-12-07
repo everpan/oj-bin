@@ -1405,11 +1405,18 @@ blob.register(name, cfg) / unregister(name)  // §4：动态后端（blob.allow_
   ping(name) / listRegistered()              //    secretRef 宿主解封；租户作用域；SSRF 底线
 blob.urlCapabilities()                       // §8：{maxTtlSeconds, supportsDisposition,
                                              //     returnsUnauthenticatedLink}
-// 大件分块循环（readChunks/writeChunks helper，v0.1.151）：async 形态、`for await`
-// 消费——read 4MiB/块短读即停，write 逐笔过 op 失败原样重抛。helper 当前是框架内嵌
-// lazy 模块（`ext:bridge_ext/blob_chunks_impl.js`，probe-channel 钉语义），业务
-// handler 面的包装接线在后续任务；今天业务代码用 putStream 族 + readRange 写同款
-// 循环即可（骨架照抄场景 89）。
+blob.readChunks(key, opts?)                  // 分块读 helper（v0.1.152 起 **blob global 方法**，
+                                             //    handler/worker 通用；v0.1.151 的 lazy 内嵌通道
+                                             //    仅探针可达，已接线解除）：async 迭代器、
+                                             //    `for await` 消费；opts {chunkBytes?} 默认 4MiB/块、
+                                             //    短读仍 yield、下一 next done
+blob.writeChunks(key, chunks, opts?)         // 分块写 helper：chunks 任意同步/异步 iterable
+                                             //    （async function* 产块时堆里任意时刻只有一块），
+                                             //    逐笔过 putStreamChunk（**8MiB/笔**）→
+                                             //    `Promise<{bytes}>`；opts {contentType?}；失败
+                                             //    abort 后原样重抛。helper 固定走 **default 后端面**
+                                             //    （与裸 blob 一致）——命名实例直用 putStream 族 +
+                                             //    readRange 写同款循环（骨架照抄场景 89）
 ```
 
 下载/直传路由与 multipart 流式落盘（`http.files[i].key`）见 blob-guide.md §2；
