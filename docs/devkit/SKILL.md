@@ -513,6 +513,8 @@ oj（only-js）是一个低代码后端框架：你用 JS/TS 写 handler，框�
 | CI 无 Chrome 机器上 `oj probe runtime` 退码 3 以为坏了（v0.1.153） | **skip≠fail**：`cdp` 探针（第七探针）在机器找不到 Chrome 时落 **skip verdict、绝不 fail**——这是契约；未豁免的 skip 触发退出码 3，CI 门禁传 `--allow-missing cdp` 后退 0（skip 结果仍如实呈现）；有 Chrome 的机器上跑五腿全检（launch/navigate/evaluate/脚本开关/PDF） |
 | 容器/root 里 Chrome 起不来（v0.1.153） | **sandbox 默认保留**：默认参数**不含** `--no-sandbox`——root/无 namespace 容器里 spawn 会失败；要跑就在 `chrome.args` **显式声明** `["--no-sandbox"]`（自知风险；args 附加在后、重复 flag 后者胜） |
 | `chrome.printToPDF` 报 `chrome: payload exceeds 256MiB limit`（v0.1.153） | 产物体积闸：printToPDF 输出 > **256MiB** 拒（evaluate 返回 > 10MiB 同款闸，文案 `chrome: payload exceeds <n>MiB limit` n=闸值）——PDF 大多在 `printBackground`/页面规模，分页渲染或调小页面再拼；闸值不随 config 可调（代码冻结） |
+| `printToPDF({ format: "A4" })` 出来的不是 A4（v0.1.153） | **`format` 不是 CDP 参数**（Puppeteer 层字段）——opts 原样透传 `Page.printToPDF`，Chrome 静默忽略落默认 Letter：用英寸 `paperWidth: 8.27, paperHeight: 11.69`，或 `preferCSSPageSize: true` 跟随页面 `@page` |
+| 并发 `chrome.printToPDF` 产出串页/内容张冠李戴（v0.1.153） | **chrome.* 无内置排队**——并发调用隐式作用于同一活跃实例的同一 tab，navigate/evaluate/printToPDF 交错执行即串页出**错误结果**（不是排队而是坏产出）：消费方必须单飞（常驻 Worker 单发派发，pdfium 单飞模式即此）；多实例分派只经 Rust API |
 | blob 全部细节（配置/动态注册/分片/预签名/错误码表/MinIO 配方） | 已收敛进独立单册 `blob-guide.md`（随 devkit 发布）——本表只留高频陷阱，逐 API 语义以其为准（v0.1.147） |
 
 ## 手册

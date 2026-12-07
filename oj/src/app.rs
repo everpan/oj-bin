@@ -1303,6 +1303,11 @@ fn chrome_singleton(
     if let Some(m) = slot.as_ref().and_then(std::sync::Weak::upgrade) {
         return m;
     }
+    // profile 根跨进程清扫（构造路径上一次执行，best-effort 静默）：`.oj-chrome` 下
+    // 兄弟 p<pid> 目录 kill 探活后清无主者——重启换 pid 不再净增整棵 profile 目录。
+    if let Some(chrome_dir) = root.parent() {
+        only_js::bridge::cdp::sweep_stale_profile_roots(chrome_dir, std::process::id());
+    }
     let mgr = only_js::bridge::cdp::ChromeManager::new(cfg.clone(), root.to_path_buf());
     *slot = Some(Arc::downgrade(&mgr));
     mgr

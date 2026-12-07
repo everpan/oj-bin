@@ -444,6 +444,12 @@ struct Core {
     next_msg_id: AtomicU64,
     next_inst_id: AtomicU64,
     instances: Mutex<HashMap<u64, Instance>>,
+    /// 在途 spawn 占位（max_instances TOCTOU 补丁）：spawn+握手是秒级窗口，仅查
+    /// instances 会让并发双请求同读 live=0 双 spawn——「live 计数 + 占位判定 +
+    /// 占位自增」在 instances 锁内作一个原子单元（本字段全部读写也都在该锁内）；
+    /// 占位随 spawn_and_start 返回释放（成功=实例已注册顶上 live，失败=无残留）。
+    /// 占位期间实例尚无 map 条目，不经 kill/rpc 路径。
+    in_flight: Mutex<usize>,
     writers: Mutex<HashMap<u64, WriteHalf>>,
     /// 泵命令通道（ensure_pump 后置位；manager rpc 的发送口）。
     cmd_tx: OnceLock<tokio::sync::mpsc::UnboundedSender<Cmd>>,
@@ -461,6 +467,33 @@ impl Core {
             .values()
             .filter(|i| !i.dead.load(Ordering::SeqCst))
             .count()
+    }
+
+    /// 占位判定（TOCTOU 原子单元）：非 dead 实例数 + 在途占位 ≥ max → Err 冻结文案；
+    /// 否则占位自增放行。调用方 spawn 结束（无论成败）必须 [`Core::release_slot`]。
+    fn reserve_slot(&self) -> Result<(), ChromeError> {
+        let map = self.instances.lock().unwrap_or_else(|e| e.into_inner());
+        let mut flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        let live = map
+            .values()
+            .filter(|i| !i.dead.load(Ordering::SeqCst))
+            .count();
+        if live + *flight >= self.cfg.max_instances {
+            return Err(ChromeError::Launch(format!(
+                "chrome: instance limit reached (live={live}, max={})",
+                self.cfg.max_instances
+            )));
+        }
+        *flight += 1;
+        Ok(())
+    }
+
+    /// 占位释放（spawn_and_start 返回即调；与 reserve 同持 instances 锁——
+    /// 释放在锁外落会被并发 reserve 的「读 map 早、读 flight 晚」插队漏计）。
+    fn release_slot(&self) {
+        let _map = self.instances.lock().unwrap_or_else(|e| e.into_inner());
+        let mut flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        *flight = flight.saturating_sub(1);
     }
 
     /// 死亡 funnel（一次性翻转）：杀进程 + 断写半 + 该实例 pending 全落 `err` +
@@ -505,6 +538,47 @@ fn kill_group(pid: u32) {
     let _ = pid;
 }
 
+// ===== profile 根跨进程清扫（终审补丁：`.oj-chrome/p<pid>` 无 sweep 则每次重启净增一个完整 profile 目录）=====
+
+/// 进程存在性探测（kill 信号 0）。EPERM = 存在但无权发信号——保守按存活
+/// （同 config_dir 多进程部署防误删他用户进程的活 profile）。
+#[cfg(unix)]
+fn process_alive(pid: u32) -> bool {
+    // SAFETY: kill(2) 信号 0 仅做存在性/权限探测，无信号语义。
+    if unsafe { libc::kill(pid as libc::pid_t, 0) } == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
+}
+
+/// 扫 `<chrome_dir>/p<pid>` 兄弟目录，清无主者（重启换 pid 后旧进程的整棵 profile
+/// 根不再被引用）。单例创建处调用一次；best-effort——IO 失败静默，下次启动再试。
+/// 存活判定：unix `kill(pid, 0)` 探活（存活/EPERM → 保留；非 unix 无探测原语，按
+/// 目录名直删）；非 `p<数字>` 名与自身 pid 跳过。
+pub fn sweep_stale_profile_roots(chrome_dir: &std::path::Path, own_pid: u32) {
+    let Ok(entries) = std::fs::read_dir(chrome_dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let Some(pid) = e
+            .file_name()
+            .to_str()
+            .and_then(|n| n.strip_prefix('p'))
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid == own_pid {
+            continue;
+        }
+        #[cfg(unix)]
+        if process_alive(pid) {
+            continue;
+        }
+        let _ = std::fs::remove_dir_all(e.path());
+    }
+}
+
 /// 泵命令。
 enum Cmd {
     /// 注册传输（AsyncFd 包装 / WS 握手 + split），启动 reader task；结果经 sync 通道
@@ -546,6 +620,7 @@ impl ChromeManager {
                 next_msg_id: AtomicU64::new(1),
                 next_inst_id: AtomicU64::new(1),
                 instances: Mutex::new(HashMap::new()),
+                in_flight: Mutex::new(0),
                 writers: Mutex::new(HashMap::new()),
                 cmd_tx: OnceLock::new(),
             }),
@@ -573,22 +648,16 @@ impl ChromeManager {
         self.launch()
     }
 
-    /// 拉起一个 Chrome 实例，返回实例 id。max_instances 满 → Launch。
+    /// 拉起一个 Chrome 实例，返回实例 id。max_instances 满 → Launch（占位判定在
+    /// instances 锁内——spawn 秒级窗口内并发的第二个请求不再读出 live=0 双 spawn）。
     pub fn launch(&self) -> Result<u64, ChromeError> {
         let path = self.resolve_path()?;
         self.ensure_pump()?;
-        {
-            let live = self.core.live_instances();
-            if live >= self.core.cfg.max_instances {
-                return Err(ChromeError::Launch(format!(
-                    "chrome: instance limit reached (live={live}, max={})",
-                    self.core.cfg.max_instances
-                )));
-            }
-        }
+        self.core.reserve_slot()?;
         let inst = self.core.next_inst_id.fetch_add(1, Ordering::SeqCst);
-        self.spawn_and_start(inst, &path)?;
-        Ok(inst)
+        let r = self.spawn_and_start(inst, &path);
+        self.core.release_slot();
+        r.map(|_| inst)
     }
 
     fn resolve_path(&self) -> Result<String, ChromeError> {
@@ -913,7 +982,12 @@ impl ChromeManager {
             Some(false) => Ok(()),
             Some(true) => {
                 let path = self.resolve_path()?;
-                self.spawn_and_start(inst, &path)
+                // respawn 同占位（同 max 判定）：respawn 秒级窗口内并发 launch 不再
+                // 另开新实例破 max_instances（此窗内本实例 dead 不计 live，靠占位挡）。
+                self.core.reserve_slot()?;
+                let r = self.spawn_and_start(inst, &path);
+                self.core.release_slot();
+                r
             }
         }
     }

@@ -67,9 +67,9 @@ v0.1.153 已落地部分（Task 1+2+3，P4 框架侧收口）——
 （resolve Uint8Array，直接 `blob.put`）/ `chrome.setScriptExecutionDisabled(bool)`，
 serve/exec/test 三形态可用；CDP over `--remote-debugging-pipe`（unix 主路径）/
 `port_mode` WS；单实例语义（懒启动 + 崩溃退避重拉），`max_instances > 1` 分派仅
-Rust API；错误信封 `{error:true,kind:"chrome",message}` 七形态表（NoChrome 冻结文案
-+ `chrome: blocking pool` JoinError 臂 + 体积闸 `chrome: payload exceeds <n>MiB
-limit`：evaluate 10MiB / printToPDF 256MiB）；`chrome:` 段（path/args/port_mode/
+Rust API；错误信封 `{error:true,kind:"chrome",message}` 八形态表（NoChrome 冻结文案
++ `chrome: blocking pool` JoinError 臂 + 页面异常裸文本臂 + 体积闸 `chrome: payload
+exceeds <n>MiB limit`：evaluate 10MiB / printToPDF 256MiB）；`chrome:` 段（path/args/port_mode/
 `max_instances`——snake_case 实际解析键）以进程内首次装配为准（改段须重启）；
 **sandbox 默认保留**（容器场景 `chrome.args` 显式声明 `--no-sandbox`）。**`oj probe
 runtime` 扩为七探针（+`cdp`）**：headless Chrome 五腿全检，无 Chrome → skip verdict

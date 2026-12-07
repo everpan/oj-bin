@@ -287,6 +287,69 @@ fn chrome_real_legs_launch_navigate_evaluate_pdf_close() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// profile 根跨进程清扫（终审 #4 回归腿，unix-only：kill 探活原语平台限定）：
+/// p<死pid> 整棵被清、p<自身 pid>（存活）保留。
+#[test]
+#[cfg(unix)]
+fn sweep_stale_profile_roots_deletes_dead_keeps_live() {
+    let dir = std::env::temp_dir().join(format!("oj-cdp-sweep-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir sweep root");
+    // 死 pid：高位段探测确认不存在（kill≠0 且非 EPERM）的候选。
+    let dead = (u32::MAX - 2000..u32::MAX)
+        .find(|&c| !process_alive(c))
+        .expect("高位段必有无进程 pid");
+    let dead_dir = dir.join(format!("p{dead}"));
+    let own_dir = dir.join(format!("p{}", std::process::id()));
+    std::fs::create_dir_all(dead_dir.join("chrome-profile/inst-1")).expect("死根目录");
+    std::fs::create_dir_all(&own_dir).expect("自身根目录");
+    sweep_stale_profile_roots(&dir, std::process::id());
+    assert!(!dead_dir.exists(), "死进程的 profile 根应被清扫");
+    assert!(own_dir.exists(), "存活（自身）的 profile 根必须保留");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 并发双 launch 竞态腿（max_instances TOCTOU 回归）：max=1 下两线程先后 launch，
+/// spawn+握手秒级窗口内不得双 spawn——至多一个成功。300ms 是**错峰**（保证 t1 已
+/// 深入 spawn 窗口时 t2 才判定——非条件同步；断言对任意时序都成立）。
+#[test]
+#[ignore = "真 Chrome 集成腿：OJ_TEST_CHROME=1 时 cargo test --release -- --ignored"]
+fn concurrent_launch_respects_max_instances() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !chrome_gate() {
+        return;
+    }
+    let root = temp_root("race-launch");
+    let mgr = ChromeManager::new(ChromeCfg::default(), root.clone()); // max_instances=1
+    let t1 = {
+        let m = mgr.clone();
+        std::thread::spawn(move || m.launch())
+    };
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let t2 = {
+        let m = mgr.clone();
+        std::thread::spawn(move || m.launch())
+    };
+    let r1 = t1.join().expect("t1 join");
+    let r2 = t2.join().expect("t2 join");
+    let ok = [r1, r2]
+        .into_iter()
+        .filter_map(Result::ok)
+        .collect::<Vec<_>>();
+    assert!(
+        !ok.is_empty(),
+        "至少一个 launch 应成功（gate 已确认有 Chrome）"
+    );
+    assert!(
+        ok.len() <= 1,
+        "max_instances=1 下并发双 launch 不得双 spawn: {ok:?}"
+    );
+    assert!(mgr.live_instances() <= 1, "live 计数不得超过 max_instances");
+    mgr.shutdown_join();
+    assert_eq!(mgr.live_instances(), 0);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// 两实例并发 evaluate 不同值各自返回（Target 不串扰）。
 #[test]
 #[ignore = "真 Chrome 集成腿：OJ_TEST_CHROME=1 时 cargo test --release -- --ignored"]

@@ -98,6 +98,30 @@ Task 2 `chrome.*` JS 全局与 `chrome:` config 接线 + Task 3 probe 注册/dev
   printToPDF 返回 Uint8Array **直接 `blob.put`**（免 base64/转码）。README.md
   v0.1.153 条目随收口终稿（Task 1+2+3 合并叙述，冻结文案逐字）。
 
+**终审修复波（评审 Important×3 + Minor#6）**：
+
+- **`launch` max_instances TOCTOU**（`src/bridge/cdp.rs`）：`live_instances()` 读与
+  `register_instance`（spawn+握手秒级窗口）之间无原子性——并发双请求同读 live=0 双
+  spawn 破 max_instances=1。修法：`in_flight` 占位（「live 计数 + 占位判定 + 占位
+  自增」instances 锁内一个原子单元，占位随 `spawn_and_start` 返回释放；spawn 在锁
+  外）；`ensure_alive` 的 dead→respawn 同占位（respawn 窗口内并发 launch 不再另开
+  实例）。回归腿 `concurrent_launch_respects_max_instances`（真 Chrome `#[ignore]` +
+  `OJ_TEST_CHROME=1` 门，错峰双 launch → 至多一成功、live ≤ max）。
+- **profile 根跨进程泄漏**：`.oj-chrome/p<pid>` 无 sweep，每次重启净增一个完整
+  profile 目录。修法：单例创建时扫兄弟目录 `kill(pid, 0)` 探活（unix；EPERM 保守按
+  存活——同 config_dir 多进程部署防误删活目录；非 unix 无探测原语按目录名直删）后
+  清无主者（best-effort 静默，`sweep_stale_profile_roots`）。回归腿
+  `sweep_stale_profile_roots_deletes_dead_keeps_live`（unix-only，死 pid 删/自身存）。
+- **devkit 文档修正**（api-manual §6「chrome」+ scenarios 场景 90 + SKILL 陷阱）：
+  ① 并发契约「并发出 PDF 排队而非并行」说法废止——代码无排队，同 tab 并发交错串页
+  产出错误结果；改为「chrome.* 无内置排队，**消费方必须单飞**（常驻 Worker 单发派
+  发，pdfium 单飞模式即此）」。② `printToPDF({ format: "A4" })` 示例废止——`format`
+  是 Puppeteer 层字段、非 CDP 参数，透传下被 Chrome 静默忽略落默认 Letter；示例改
+  `paperWidth: 8.27, paperHeight: 11.69`（A4 英寸）。SKILL 陷阱速查增两行（format
+  陷阱 + 并发单飞陷阱）。③ api-manual message 形态表补「页面异常裸文本」臂
+  （`chrome.evaluate` 页面异常 reject 带裸异常文本，kind 仍 `chrome`）——七→八形态，
+  README 条目同步。
+
 ## v0.1.152（未发布）
 
 **P3 接线项 + P1.5 框架侧（计划

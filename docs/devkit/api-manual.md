@@ -2924,13 +2924,13 @@ min 后仍是 128MiB，**缺省配置行为不变**；调小 `heapLimitBytes` �
 CDP（DevTools 协议）直连一个 **headless Chrome/Chromium**：unix 主路径走
 `--remote-debugging-pipe`（fd3/fd4，父进程死则 Chrome 读 EOF 自杀），`port_mode: true`
 或非 unix 走 `--remote-debugging-port=0` + WebSocket。Chrome 进程按进程组管理
-（`kill(-pgid)` 收敛含孙进程），profile 目录按实例隔离（`<config_dir>/.oj-chrome/p<pid>/chrome-profile/inst-<id>`），spawn 前自动清残留。
+（`kill(-pgid)` 收敛含孙进程），profile 目录按实例隔离（`<config_dir>/.oj-chrome/p<pid>/chrome-profile/inst-<id>`），spawn 前自动清残留；重启换 pid 后无主的兄弟 `p<pid>` 目录在单例创建时 kill 探活清扫（best-effort）。
 
 ```js
 // 四原语（均 Promise；隐式作用于「当前活跃实例」，无实例先懒启动）
 await chrome.navigate("https://example.com/report");      // 就绪等待 = document.readyState
 const v = await chrome.evaluate("1+1");                    // 2 —— JSON 值；页面异常 → reject 带异常文本
-const pdf = await chrome.printToPDF({ format: "A4" });     // Uint8Array（opts 原样透传 Page.printToPDF）
+const pdf = await chrome.printToPDF({ paperWidth: 8.27, paperHeight: 11.69 }); // A4 英寸；Uint8Array（opts 原样透传 Page.printToPDF——format 不是 CDP 参数，透传下被静默忽略）
 await chrome.setScriptExecutionDisabled(true);             // 会话级页面脚本开关（导航间保持）
 ```
 
@@ -2946,9 +2946,12 @@ await chrome.setScriptExecutionDisabled(true);             // 会话级页面脚
 | `chrome: payload exceeds <n>MiB limit`（冻结文案） | evaluate 返回 > 10MiB / printToPDF > 256MiB | 分块或调小产物 |
 | `chrome: target closed` | 实例死亡 / 目标 tab 被外部关闭 | 下一次调用自动重拉 |
 | `chrome: blocking pool: {e}` | `spawn_blocking` JoinError（manager 线程 panic / 池已关闭时可达） | 重试；持续出现查 oj 日志（内部故障，非 Chrome 侧） |
+| 页面异常裸文本（如 `Uncaught ReferenceError: x is not defined`——**非 `chrome:` 前缀**） | `chrome.evaluate` 页面脚本抛异常（exceptionDetails 文本透传，值归 Null） | 修页面/表达式；判别仍看 `kind:"chrome"`，勿按 message 前缀分流 |
 
 **单实例语义（JS 面）**：`chrome.*` 原语隐式作用于当前活跃实例（无实例 → 懒启动 +
-复用；崩溃自动退避重拉）。**maxInstances > 1 的多实例分派不在 JS 承诺面**——多实例经
+复用；崩溃自动退避重拉）。**chrome.* 无内置排队——并发调用在同一 tab 交错会串页
+产出错误结果，消费方必须单飞**（常驻 Worker 单发派发，pdfium 单飞模式即此）。
+**maxInstances > 1 的多实例分派不在 JS 承诺面**——多实例经
 Rust API（`ChromeManager::launch` 显式拿实例 id）。
 
 **配置 `chrome:` 段**（段缺省 = 全默认，自动探测系统 Chrome；serve/exec/test 均生效）：

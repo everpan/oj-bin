@@ -5899,7 +5899,8 @@ export async function get() {
   await chrome.setScriptExecutionDisabled(false);
   const total = await chrome.evaluate("document.querySelectorAll('tr').length");
   // 页面脚本异常会 reject（信封 {error:true,kind:"chrome",message}），按需 try/catch
-  const pdf = await chrome.printToPDF({ format: "A4", printBackground: true });
+  // A4 用英寸尺寸——format 不是 CDP 参数，透传下被 Chrome 静默忽略（落默认 Letter）
+  const pdf = await chrome.printToPDF({ paperWidth: 8.27, paperHeight: 11.69, printBackground: true });
   // printToPDF resolve 的是 Uint8Array——直接 blob.put，无需 base64/转码
   await blob.put("reports/today.pdf", pdf, "application/pdf");
   // 抓取只关心 DOM 时可 setScriptExecutionDisabled(true) 再导航（页面脚本失效，
@@ -5908,5 +5909,8 @@ export async function get() {
 }
 ```
 
-**陷阱**：单实例共享（并发出 PDF 排队而非并行——多实例经 Rust API）；`chrome:` 段
-以进程内首次装配为准（改段须重启）；reject 的 message 形态表见 api-manual §6「chrome」。
+**陷阱**：chrome.* 无内置排队——并发调用隐式作用于同一活跃实例的同一 tab，
+navigate/evaluate/printToPDF 交错会串页产出**错误结果**（不是排队而是坏产出），
+**消费方必须单飞**（常驻 Worker 单发派发，pdfium 单飞模式即此；多实例经 Rust API）；
+`chrome:` 段以进程内首次装配为准（改段须重启）；reject 的 message 形态表见
+api-manual §6「chrome」。
