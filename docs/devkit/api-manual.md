@@ -1063,8 +1063,8 @@ oj 对 `node:` 内建的对接是**定向 shim**——三个模块、逐成员�
 
 | 模块 | 承诺成员 | 说明 |
 |---|---|---|
-| `node:crypto` | `createHash` / `createHmac` / `pbkdf2Sync` / `randomBytes` / `createCipheriv` / `createDecipheriv` | `createHash`/`createHmac` 只支持 **md5/sha1/sha256**（`update()` 可链、`digest('hex'\|'base64')` 或省略回 Buffer）；`createCipheriv`/`createDecipheriv` 只支持 **aes-128-cbc / aes-192-cbc / aes-256-cbc**（key 16/24/32B + iv 16B，PKCS#7 填充在 op 侧）与 **rc4**（无 iv、无填充；key 非空）；`pbkdf2Sync(password, salt, iterations, keylen, digest)`（digest 缺省 sha1）；`randomBytes(n)` 回 Buffer。**薄壳语义**：cipher 的 `update()` 只累积并返回空 Buffer，真正运算发生在 `final()` 的一次 op 调用（CBC/RC4 一次性）——分块流式 update 的 IV 链语义不在承诺面，`setAutoPadding` 不承诺（PKCS#7 固定） |
-| `node:buffer` | `Buffer`（vendored feross/buffer 6.0.3，**全导出面**） | `Buffer.from` / `alloc` / `allocUnsafe` / `concat` / `isBuffer` / `isEncoding` / `byteLength` / `INSPECT_MAX_BYTES` / `kMaxLength` / `SlowBuffer` + 原型 read/write 族；无 `process` 依赖 |
+| `node:crypto` | `createHash` / `createHmac` / `pbkdf2Sync` / `randomBytes` / `createCipheriv` / `createDecipheriv` | `createHash`/`createHmac` 只支持 **md5/sha1/sha256**（`update()` 可链、`digest('hex'\|'base64')` 或省略回 Buffer）。**编码参数口径**：`update(data, enc)` 的 `enc` 被忽略（string 恒按 utf8 假定）、cipher `final(enc)` 的 `enc` 被忽略（**恒返 Buffer**）——只有 `digest(enc)` 是响亮的（未知编码 throw `digest encoding must be 'hex', 'base64' or omitted`）；`createCipheriv`/`createDecipheriv` 只支持 **aes-128-cbc / aes-192-cbc / aes-256-cbc**（key 16/24/32B + iv 16B，PKCS#7 填充在 op 侧）与 **rc4**（无 iv、无填充；key 非空）；`pbkdf2Sync(password, salt, iterations, keylen, digest)`（digest 缺省 sha1）；`randomBytes(n)` 回 Buffer。**薄壳语义**：cipher 的 `update()` 只累积并返回空 Buffer，真正运算发生在 `final()` 的一次 op 调用（CBC/RC4 一次性）——分块流式 update 的 IV 链语义不在承诺面，`setAutoPadding` 不承诺（PKCS#7 固定） |
+| `node:buffer` | `Buffer`（vendored feross/buffer 6.0.3，**冻结清单**，与探针同源） | `Buffer.from` / `alloc` / `allocUnsafe` / `concat` / `isBuffer` / `isEncoding` / `byteLength` / `Buffer.Buffer`（解构形态 `const { Buffer } = require('buffer')` 可用）+ 原型 read/write 族；无 `process` 依赖。`INSPECT_MAX_BYTES`/`kMaxLength`/`SlowBuffer` **不在面**（vendor 内活在被丢弃的 exports 对象上） |
 | `node:zlib` | `inflateRawSync` / `deflateRawSync` | **raw deflate only**——zlib/gzip 容器成员（`gzipSync` 等）不在面内；`0x78` 容器头载荷喂 `inflateRawSync` 按 node raw 语义拒绝 |
 
 **映射规则**（ESM `import` 与 CJS `require` 同一口径）：
@@ -1076,6 +1076,11 @@ oj 对 `node:` 内建的对接是**定向 shim**——三个模块、逐成员�
   `node:<mod>.<name> is not in oj's shim surface (see probe-nodecompat)`——
   `zlib.gzipSync`、`crypto.scrypt` 之类直接抛，连 `.constructor`/`.toString` 这类
   原型成员都拦（own members only；symbol 探针读 undefined 不抛）。
+- **ESM 命名空间通道不代理（v0.1.150 披露）**：命名空间对象挂不了 Proxy——
+  `import * as ns from 'node:zlib'` 后读 `ns.gzipSync` 等承诺面之外的成员得
+  **undefined，不抛** 冻结文案（冻结 throw 只在 require / default import 通道）。
+  诊断或探测未承诺成员走 **default import（`import z from 'node:zlib'`）或
+  `require`** 通道；probe 与 node_compat 测试有意钉 `.default` 通道。
 - 子路径不映射：`node:crypto/sub`、裸名 `buffer/sub` 保持既有报错（unsupported scheme
   / 包未安装）。
 - `ojshim:` 命名空间是映射层内部产物，项目里直接 `import('ojshim:…')` 拒绝：
@@ -4443,7 +4448,7 @@ await db.query("select id from account where id = " + id, []);   // 禁止
 | `new Worker` 报 `worker limit reached (live=N, max=M)` | 进程级并发上限 `work.max_workers`（默认 2）已满——显式失败好过排队，排队语义由消费方承担；先 `terminate()` 释放名额或调大配置。崩溃/超时的 worker 死亡即释放名额，重建唯一入口 = `new Worker`（不自动补员） |
 | `new Worker` 报 `worker heapLimitBytes below minimum (32MiB)` | per-isolate 堆下限 32MiB（与主 isolate 同纪律）；缺省 = `server.js_heap_limit_bytes`，装配侧配了低于下限的缺省值同样拒绝（同一文案）。不做上限钳制（信任部署者意图），钳的只是误配置 |
 | `w.post` reject `kind:"busy"` | 处理深度 1：上一笔工单未落定再 post 即 busy。**实际行为是 Promise reject（异步），不是同步 throw**——try/catch 抓不到，要 `await` + catch；两笔并发 post 必有一笔 busy，消费方按 kind 有界重试或自己排队 |
-| `w.post`/`w.recv` reject 或 worker 侧 `postMessage` throw `kind:"overweight"` | 通道字节双闸：单条消息（**载荷与回包双向同闸**）超 overweight 阈值，或回报缓冲在途总字节超 `work.max_slab_bytes`（默认 256MiB）——同归 overweight 语义。**overweight 阈值 = `min(max_message_bytes, 生效堆/2)`（v0.1.150 heap 50% 前置闸）**：生效堆 = `heapLimitBytes` 显式值或缺省 `server.js_heap_limit_bytes`，未限额时仅 `max_message_bytes`；生产缺省 256MiB 堆/128MiB 消息下 = 128MiB 不变，**调小 heapLimitBytes 会同步收紧消息闸**。回包超限：首条以 kind=overweight 完成工单（消费方 reject 可见）、后续回包向 worker 侧 postMessage 抛带 `.kind`/`.envelope` 的 Error。大载荷分块走 `bytes` |
+| `w.post`/`w.recv` reject 或 worker 侧 `postMessage` throw `kind:"overweight"` | 通道字节双闸：**投递口（`w.post`）的 overweight 阈值 = `min(max_message_bytes, 生效堆/2)`**（v0.1.150 heap 50% 前置闸——**heap/2 只作用于投递口**；生效堆 = `heapLimitBytes` 显式值或缺省 `server.js_heap_limit_bytes`，未限额时投递口仅 `max_message_bytes`）；**回包向仍按 `max_message_bytes` 单闸**（载荷与回包对 `max_message_bytes` 双向同闸，heap/2 不参与回包判定）；回报缓冲在途总字节超 `work.max_slab_bytes`（默认 256MiB）同归 overweight 语义。生产缺省 256MiB 堆/128MiB 消息下投递闸 = 128MiB 不变，**调小 heapLimitBytes 只收紧投递闸（回包闸不动）**。回包超限：首条以 kind=overweight 完成工单（消费方 reject 可见）、后续回包向 worker 侧 postMessage 抛带 `.kind`/`.envelope` 的 Error。大载荷分块走 `bytes` |
 | 工单以 `kind:"handler"` 落定，message = `worker handler returned without postMessage` | worker 的 onmessage 正常返回但没调 `postMessage`——工单按 handler 错误收口（worker 存活可继续接单，可重试）；onmessage 抛异常同样落 kind=handler（message = 异常文本），不杀 isolate |
 | worker 侧 `postMessage` 报 `postMessage outside worker message handling` | `postMessage` 只能在 onmessage **处理期内**回报（首条完成工单、同一次处理内的后续回报进 `recv()` 缓冲）；处理期外（异步回调迟到等）一律拒。异步产出先存闭包变量，回到处理期再 post，或改多条回报让消费方 `recv()` 拉 |
 | import/require shim 内建报 `node:<mod>.<name> is not in oj's shim surface (see probe-nodecompat)`（v0.1.150） | 访问了 node:crypto/buffer/zlib 承诺面之外的成员（含 `.constructor` 等原型成员）——shim 是白名单 Proxy，**照抄 Node 全 API 会炸**；先看 §5「node: 内建 shim」承诺表或跑 `oj probe runtime nodecompat`，缺的成员自己补等价实现 |

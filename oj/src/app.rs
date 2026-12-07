@@ -1966,6 +1966,8 @@ pub async fn assemble_backend(
             Arc::new(move || f(None)),
             only_js::bridge::work_pool::WorkLimits::from_cfg(&cfg.work, js_heap_limit),
         );
+        // 每进程恰一次装配约束：OnceLock 二次 set 被静默丢弃（`let _`）——新 manager
+        // Weak 不入槽，桥读槽得旧 Weak（旧 manager 已亡则 upgrade 失败落 `work: None`）。
         let _ = work_slot.set(Arc::downgrade(&mgr));
         mgr
     };

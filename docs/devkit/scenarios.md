@@ -5681,7 +5681,7 @@ onmessage = async (e) => {                 // e = { message, bytes? }
 | 模块 | 承诺成员 |
 |---|---|
 | `node:crypto` | `createHash`（md5/sha1/sha256）/ `createHmac` / `pbkdf2Sync` / `randomBytes` / `createCipheriv` / `createDecipheriv`（aes-128/192/256-cbc + rc4） |
-| `node:buffer` | `Buffer` 全导出面（feross/buffer 6.0.3 vendor） |
+| `node:buffer` | `Buffer` 冻结清单（feross/buffer 6.0.3 vendor）：`from` / `alloc` / `allocUnsafe` / `concat` / `isBuffer` / `isEncoding` / `byteLength` / `Buffer.Buffer` + 原型 read/write 族（`INSPECT_MAX_BYTES`/`kMaxLength`/`SlowBuffer` 不在面） |
 | `node:zlib` | `inflateRawSync` / `deflateRawSync`（raw deflate only） |
 
 officecrypto 类库的解密核心恰好是「aes-cbc + md5/sha1 派生 key + zlib raw 解压」——

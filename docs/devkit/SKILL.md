@@ -497,8 +497,9 @@ oj（only-js）是一个低代码后端框架：你用 JS/TS 写 handler，框�
 | serve/exec 里 `new Worker` 报 `worker plane not configured` | v0.1.150 起 Worker 面**已接线**：serve handler / `oj exec` / `oj test` 三形态都能 `new Worker`（v0.1.149 的「未接线」披露已解除），`work:` 配置段生效（`max_workers` 全局配额、`budget_ms` 缺省预算、消息/slab 双闸、`idle_ttl_secs` 空闲回收）；该错只剩裸嵌入式 Bridge（不经 `App::from_config`）或旧二进制会抛（v0.1.150） |
 | 裸 `require('buffer')` 拿到的是 npm 包还是 shim 不确定（v0.1.150） | **node_modules 优先**：项目装了同名包即命中包、全程未命中才回落 shim——装包前后同一段代码行为会变（`node:buffer` 前缀则恒走 shim，无歧义） |
 | 照抄 Node 全 API 用 shim，报 `node:<mod>.<name> is not in oj's shim surface (see probe-nodecompat)`（v0.1.150） | 预期白名单拒绝：shim 只承诺逐成员清单（`zlib.gzipSync`、`crypto.scrypt` 等直接 throw，含原型成员）——先看 api-manual §5 承诺表或跑 `oj probe runtime nodecompat`，缺的成员自己补等价实现 |
+| `import * as ns from 'node:zlib'` 后 `ns.gzipSync` 是 undefined 而不报错（v0.1.150） | ESM 命名空间对象**挂不了 Proxy**——冻结 throw 只在 require / default import 通道生效，命名空间通道读未承诺成员**静默 undefined、不抛**。诊断/探测未承诺成员走 `import z from 'node:zlib'` 或 `require('zlib')`；承诺成员两通道都可用（测试有意钉 `.default` 通道） |
 | 以为 shim 是完整 Node 内建移植（v0.1.150） | shim 是**薄壳**：`createHash`/`createHmac` 只有 md5/sha1/sha256，cipher 只有 aes-128/192/256-cbc 族 + rc4（**RC4-MD5 不在面**、gcm/ctr 不在面）；zlib 只有 raw deflate 两个 Sync 函数——cbc `update()` 只累积、运算在 `final()` 一次性做，别按流式分块语义用 |
-| worker 消息没超 max_message_bytes 却被拒 overweight（v0.1.150） | overweight 阈值 = **`min(max_message_bytes, 生效堆/2)`**（heap 50% 前置闸）——生效堆 = `heapLimitBytes` 或缺省 `server.js_heap_limit_bytes`，**调小堆会同步收紧消息闸**（如 64MiB 堆 → 32MiB 闸）；缺省 256MiB/128MiB 下行为不变 |
+| worker 消息没超 max_message_bytes 却被拒 overweight（v0.1.150） | overweight 阈值 = **`min(max_message_bytes, 生效堆/2)`**（heap 50% 前置闸，**只作用于投递口 `w.post`**；回包向仍按 `max_message_bytes` 单闸）——生效堆 = `heapLimitBytes` 或缺省 `server.js_heap_limit_bytes`，**调小堆会同步收紧投递闸**（如 64MiB 堆 → 32MiB 闸）；缺省 256MiB/128MiB 下行为不变 |
 | shim 拿不到/拿错时的探针口（v0.1.150） | `oj probe runtime nodecompat` 裸跑验收承诺面（官方测试向量：MD5/SHA/HMAC/PBKDF2/AES-CBC/RC4/zlib）+ 未承诺成员 throw 文案 + 裸名回落与 node_modules 优先——CI 可直接当 shim 门禁；`worker` 探针现六腿（补 OOM 回收 / 主 loop 延迟 < 500ms 两腿） |
 | blob 全部细节（配置/动态注册/分片/预签名/错误码表/MinIO 配方） | 已收敛进独立单册 `blob-guide.md`（随 devkit 发布）——本表只留高频陷阱，逐 API 语义以其为准（v0.1.147） |
 

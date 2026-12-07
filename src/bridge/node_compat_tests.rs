@@ -149,6 +149,26 @@ globalThis.__ojProbe = JSON.stringify({ cjs: cjs.ok, esm: B.isBuffer(B.alloc(1))
     assert_eq!(v["esm"], true, "import('buffer') falls back to shim: {v}");
 }
 
+/// Buffer.Buffer = Buffer（门面一行，上游 browser build 同款）：require 通道的
+/// 主流解构形态 `const { Buffer } = require('buffer')` 拿到 Buffer 本体。
+#[tokio::test(flavor = "current_thread")]
+async fn buffer_buffer_static_enables_destructure() {
+    let (root, mut rt) = shim_runtime(&[(
+        "src/m/cjs_destructure.js",
+        "const { Buffer } = require('buffer');\nmodule.exports = { ok: Buffer.isBuffer(Buffer.alloc(1)) };\n",
+    )]);
+    let v = eval_loader_probe(
+        &mut rt,
+        &root,
+        "src/m/probe.mjs",
+        r#"const cjs = (await import("./cjs_destructure.js")).default;
+globalThis.__ojProbe = JSON.stringify({ cjs: cjs.ok });
+"#,
+    )
+    .await;
+    assert_eq!(v["cjs"], true, "require destructure form gets Buffer: {v}");
+}
+
 /// 未承诺成员经映射通道同样逐字抛冻结文案（node:zlib.gzipSync / node:crypto.scrypt）。
 #[tokio::test(flavor = "current_thread")]
 async fn uncommitted_member_throws_frozen_copy() {

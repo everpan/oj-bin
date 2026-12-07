@@ -39,9 +39,10 @@
   `pbkdf2: iterations and keylen must be positive` / `bad decrypt` /
   `aes-cbc: key must be 16/24/32 bytes (got N)` / `aes-cbc: iv must be 16 bytes (got N)`）；
   ② vendor feross/buffer 6.0.3（`vendor_buffer.js`，lazy ESM、无 `process` 依赖，
-  Buffer 全导出面）；③ shim 门面三模块逐成员承诺（crypto：createHash[md5/sha1/sha256]/
+  Buffer 承诺面 = 冻结清单）；③ shim 门面三模块逐成员承诺（crypto：createHash[md5/sha1/sha256]/
   createHmac/pbkdf2Sync/randomBytes/createCipheriv/createDecipheriv[aes-128/192/256-cbc+rc4]；
-  buffer：Buffer 全导出面；zlib：inflateRawSync/deflateRawSync——白名单 Proxy，未承诺成员
+  buffer：Buffer 冻结清单（from/alloc/allocUnsafe/concat/isBuffer/isEncoding/byteLength/
+  Buffer.Buffer + 原型 read/write 族）；zlib：inflateRawSync/deflateRawSync——白名单 Proxy，未承诺成员
   逐字抛 `node:<mod>.<name> is not in oj's shim surface (see probe-nodecompat)`，
   含原型成员）；④ loader 映射契约（`src/bridge/module_loader.rs` SHIM_SURFACE）：`node:<name>`
   精确名短路映射、裸名在 node_modules 全程未命中时回落（**node_modules 优先**，装包前后
