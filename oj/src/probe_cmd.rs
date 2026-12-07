@@ -84,6 +84,7 @@ pub fn probe_defs() -> Vec<(&'static str, ProbeFn)> {
         ("bundle", probe_bundle as ProbeFn),
         ("worker", probe_worker as ProbeFn),
         ("budget", probe_budget as ProbeFn),
+        ("nodecompat", probe_nodecompat as ProbeFn),
     ]
 }
 
@@ -553,6 +554,247 @@ fn probe_budget() -> ProbeOutcome {
         Err(e) => ProbeOutcome::fail(serde_json::json!({}), e),
     }
 }
+
+// ===== probe-nodecompat：shim 承诺面验收（REQ-U3/U8，v0.1.150 P1a）=====
+
+// 期望值独立预置（与实现无共享代码）：md5/sha1/sha256("abc") 官方向量、
+// RFC 4231 case 1、RFC 7914 §11（c=1）、NIST SP 800-38A F.2.1、RC4 经典向量。
+const NC_AES_KEY: &str = "2b7e151628aed2a6abf7158809cf4f3c";
+const NC_AES_IV: &str = "000102030405060708090a0b0c0d0e0f";
+const NC_AES_PT: &str = "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710";
+const NC_AES_CT: &str = "7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b273bed6b8e3c1743b7116e69e222295163ff1caa1681fac09120eca307586e1a7";
+const NC_RC4_KEY_HEX: &str = "4b6579"; // "Key"
+const NC_RC4_PT_HEX: &str = "506c61696e74657874"; // "Plaintext"
+const NC_RC4_CT: &str = "bbf316e8d940af0ad3";
+const NC_THROW_COPY: &str = "node:zlib.gzipSync is not in oj's shim surface (see probe-nodecompat)";
+const NC_THROW_COPY_CTOR: &str =
+    "node:zlib.constructor is not in oj's shim surface (see probe-nodecompat)";
+
+/// 裸跑执行一段 JS（loader Bridge，project_root = root；import 走真实
+/// resolve/load 通道），取回 json.ok(data) 的 data。
+fn run_probe_js(root: &std::path::Path, code: &str) -> Result<serde_json::Value, String> {
+    let make = loader_make(root.to_path_buf(), false);
+    let rt = probe_runtime();
+    let r = rt.block_on(async {
+        let b = make();
+        let cap = b.run(code).await.map_err(|e| e.to_string())?;
+        let v: serde_json::Value =
+            serde_json::from_slice(&cap.body).map_err(|e| format!("envelope: {e}"))?;
+        if v["code"] != 0 {
+            return Err(format!("probe js: {}", v["msg"]));
+        }
+        Ok(v["data"].clone())
+    });
+    drop(rt);
+    r
+}
+
+fn probe_nodecompat() -> ProbeOutcome {
+    let r = off_runtime(nodecompat_leg);
+    match r {
+        Err(e) => ProbeOutcome::fail(serde_json::json!({}), e),
+        Ok(Err(e)) => {
+            ProbeOutcome::fail(serde_json::json!({ "surface_ok": 0, "vectors_ok": 0 }), e)
+        }
+        Ok(Ok((legs_passed, vectors_ok, failed))) => {
+            let metrics =
+                serde_json::json!({ "surface_ok": legs_passed, "vectors_ok": vectors_ok });
+            if failed.is_empty() {
+                ProbeOutcome::pass(
+                    metrics,
+                    "4/4 legs：承诺面 16 向量（crypto 10 + buffer 5 + zlib 1）/ 未承诺成员 \
+                     throw 文案逐字 2 条 / 裸名回落 shim / node_modules 优先；Buffer 无 \
+                     process 依赖由承诺面腿在无 process 全局的运行环境通过即证",
+                )
+            } else {
+                ProbeOutcome::fail(metrics, format!("failed legs: {}", failed.join("; ")))
+            }
+        }
+    }
+}
+
+/// 四腿：①承诺面逐项向量（crypto 6 成员 + buffer 基本面 + zlib 往返，期望值
+/// Rust 侧独立预置）②未承诺成员 throw 文案逐字（gzipSync / proxy.constructor）
+/// ③裸名 require('buffer') 回落 shim ④node_modules 命中优先。
+/// 返回 (过腿数, 向量过数, 败腿明细)。无 skip 路径。
+fn nodecompat_leg() -> Result<(usize, usize, Vec<String>), String> {
+    let root = probe_dir("nodecompat");
+    let _g = TempDirGuard(root.clone());
+    // 腿 3 夹具：src/m/bare_buffer.js（CJS，require('buffer') 无 node_modules → 回落 shim）。
+    let bare = root.join("src").join("m").join("bare_buffer.js");
+    std::fs::create_dir_all(bare.parent().expect("parent")).map_err(|e| format!("mkdir: {e}"))?;
+    std::fs::write(
+        &bare,
+        "const B = require('buffer');\nmodule.exports = { hex: B.from('abc').toString('hex') };\n",
+    )
+    .map_err(|e| format!("write bare_buffer: {e}"))?;
+    let bare_spec = versioned_specifier(&bare).map_err(|e| format!("specifier: {e}"))?;
+    let code = NC_PROBE_JS
+        .replace("__AES_KEY__", NC_AES_KEY)
+        .replace("__AES_IV__", NC_AES_IV)
+        .replace("__AES_PT__", NC_AES_PT)
+        .replace("__RC4_KEY__", NC_RC4_KEY_HEX)
+        .replace("__RC4_PT__", NC_RC4_PT_HEX)
+        .replace("__BARE_SPEC__", bare_spec.as_ref());
+    let v = run_probe_js(&root, &code)?;
+
+    // 腿 ①：承诺面向量（16 条，逐条命名便于 detail 定位败项）。
+    let vectors: [(&str, bool); 16] = [
+        ("crypto.md5", v["md5"] == "900150983cd24fb0d6963f7d28e17f72"),
+        (
+            "crypto.sha1",
+            v["sha1"] == "a9993e364706816aba3e25717850c26c9cd0d89d",
+        ),
+        (
+            "crypto.sha256",
+            v["sha256"] == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        ),
+        (
+            "crypto.hmac(rfc4231-case1)",
+            v["hmac"] == "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7",
+        ),
+        (
+            "crypto.pbkdf2Sync(rfc7914-c1)",
+            v["pbkdf2"] == "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b",
+        ),
+        ("crypto.randomBytes(32)", v["rndLen"] == 32),
+        // 加密侧含 PKCS#7 填充块：前 4 块逐字 NIST F.2.1 + 恰一个填充块。
+        (
+            "crypto.aesCt(nist-f21)",
+            v["aesCt"]
+                .as_str()
+                .is_some_and(|s| s.len() == NC_AES_CT.len() + 32 && s.starts_with(NC_AES_CT)),
+        ),
+        ("crypto.aesDecrypt(nist-f21)", v["aesPt"] == NC_AES_PT),
+        ("crypto.rc4(ct)", v["rc4"] == NC_RC4_CT),
+        ("crypto.rc4(decrypt-back)", v["rc4Back"] == "Plaintext"),
+        ("buffer.from-hex", v["bufHex"] == "616263"),
+        ("buffer.writeReadUInt32LE", v["bufLE"] == 1),
+        ("buffer.concat", v["bufConcatLen"] == 7),
+        ("buffer.isBuffer", v["bufIsBuffer"] == true),
+        ("buffer.byteLength", v["bufByteLength"] == 3),
+        (
+            "zlib.deflateInflateRaw",
+            v["zlibBack"] == "hello world hello world",
+        ),
+    ];
+    let mut failed: Vec<String> = Vec::new();
+    let mut vectors_ok = 0usize;
+    for (name, ok) in vectors {
+        if ok {
+            vectors_ok += 1;
+        } else {
+            failed.push(format!("surface:{name}"));
+        }
+    }
+    let surface_ok = usize::from(failed.is_empty());
+
+    // 腿 ②：未承诺成员 throw 文案逐字。
+    let throws_ok = v["gzMsg"] == NC_THROW_COPY && v["ctorMsg"] == NC_THROW_COPY_CTOR;
+    if !throws_ok {
+        failed.push(format!(
+            "throws: gzMsg={:?} ctorMsg={:?}",
+            v["gzMsg"], v["ctorMsg"]
+        ));
+    }
+
+    // 腿 ③：裸名回落 shim。
+    let bare_ok = v["bareHex"] == "616263";
+    if !bare_ok {
+        failed.push(format!("bare: bareHex={:?}", v["bareHex"]));
+    }
+
+    // 腿 ④：node_modules 优先（独立 temp root，node_modules/buffer 命中包标志）。
+    let pkg_root = probe_dir("nodecompat-pkg");
+    let _pg = TempDirGuard(pkg_root.clone());
+    for (rel, content) in [
+        (
+            "node_modules/buffer/package.json",
+            r#"{"name":"buffer","main":"index.js"}"#,
+        ),
+        (
+            "node_modules/buffer/index.js",
+            "module.exports = { ojMarker: \"pkg\" };\n",
+        ),
+        (
+            "src/m/pkg_buffer.js",
+            "const B = require('buffer');\nmodule.exports = B.ojMarker;\n",
+        ),
+    ] {
+        let p = pkg_root.join(rel);
+        std::fs::create_dir_all(p.parent().expect("parent"))
+            .map_err(|e| format!("mkdir {rel}: {e}"))?;
+        std::fs::write(&p, content).map_err(|e| format!("write {rel}: {e}"))?;
+    }
+    let pkg_spec = versioned_specifier(&pkg_root.join("src").join("m").join("pkg_buffer.js"))
+        .map_err(|e| format!("specifier: {e}"))?;
+    let pkg_code = format!(
+        "(async () => {{ try {{ const pkg = (await import(\"{pkg_spec}\")).default; \
+         json.ok({{ marker: pkg }}); }} catch (e) {{ json.fail(1, String(e && e.message || e)); }} }})\
+         ().catch((e) => json.fail(1, String(e && e.message || e)));"
+    );
+    let pkg_ok = matches!(run_probe_js(&pkg_root, &pkg_code)?, ref m if m["marker"] == "pkg");
+    if !pkg_ok {
+        failed.push("pkg: marker != \"pkg\"".to_string());
+    }
+
+    Ok((
+        surface_ok + usize::from(throws_ok) + usize::from(bare_ok) + usize::from(pkg_ok),
+        vectors_ok,
+        failed,
+    ))
+}
+
+/// 腿①②③探针体（占位符经 replace 填充——向量常量只在 Rust 侧预置，期望值
+/// 不进 JS）：crypto 6 成员 + buffer 基本面 + zlib 往返 + throw 文案捕获 +
+/// 裸名 require 回落。全 ASCII（ext 硬校验不涉，但保持仓库纪律）。
+const NC_PROBE_JS: &str = r#"(async () => {
+  const out = {};
+  try {
+    const nc = (await import("node:crypto")).default;
+    const z = (await import("node:zlib")).default;
+    const { Buffer } = await import("node:buffer");
+    const hexOf = (u8) => Buffer.from(u8).toString("hex");
+    const bytes = (hex) => Buffer.from(hex, "hex");
+    out.md5 = nc.createHash("md5").update("abc").digest("hex");
+    out.sha1 = nc.createHash("sha1").update("abc").digest("hex");
+    out.sha256 = nc.createHash("sha256").update("abc").digest("hex");
+    out.hmac = nc.createHmac("sha256", bytes("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b")).update("Hi There").digest("hex");
+    out.pbkdf2 = hexOf(nc.pbkdf2Sync("password", "salt", 1, 32, "sha256"));
+    out.rndLen = nc.randomBytes(32).length;
+    const key = bytes("__AES_KEY__");
+    const iv = bytes("__AES_IV__");
+    const e = nc.createCipheriv("aes-128-cbc", key, iv);
+    out.aesCt = hexOf(Buffer.concat([e.update(bytes("__AES_PT__")), e.final()]));
+    // NIST 官方向量是裸 CBC（无填充）；shim 两侧固定 PKCS#7，decrypt 侧吃本腿
+    // 产出的含填充密文，期望值由 Rust 断言回裸 PT——两个方向各有独立预置期望。
+    const d = nc.createDecipheriv("aes-128-cbc", key, iv);
+    out.aesPt = hexOf(Buffer.concat([d.update(bytes(out.aesCt)), d.final()]));
+    const rc = nc.createCipheriv("rc4", bytes("__RC4_KEY__"));
+    out.rc4 = hexOf(Buffer.concat([rc.update(bytes("__RC4_PT__")), rc.final()]));
+    const rd = nc.createDecipheriv("rc4", bytes("__RC4_KEY__"));
+    out.rc4Back = Buffer.concat([rd.update(bytes(out.rc4)), rd.final()]).toString();
+    out.bufHex = Buffer.from("abc").toString("hex");
+    const a4 = Buffer.alloc(4);
+    a4.writeUInt32LE(1);
+    out.bufLE = a4.readUInt32LE(0);
+    out.bufConcatLen = Buffer.concat([Buffer.from("abc"), a4]).length;
+    out.bufIsBuffer = Buffer.isBuffer(a4) === true && Buffer.isBuffer({}) === false;
+    out.bufByteLength = Buffer.byteLength("abc", "utf8");
+    out.zlibBack = z.inflateRawSync(z.deflateRawSync("hello world hello world")).toString();
+    let gz = null, ctor = null;
+    try { z.gzipSync; } catch (err) { gz = err.message; }
+    try { z.constructor; } catch (err) { ctor = err.message; }
+    out.gzMsg = gz;
+    out.ctorMsg = ctor;
+    const bare = (await import("__BARE_SPEC__")).default;
+    out.bareHex = bare.hex;
+    json.ok(out);
+  } catch (err) {
+    json.fail(1, String(err && err.message || err));
+  }
+})().catch((e) => json.fail(1, String(e && e.message || e)));
+"#;
 
 #[cfg(test)]
 #[path = "probe_cmd_tests.rs"]

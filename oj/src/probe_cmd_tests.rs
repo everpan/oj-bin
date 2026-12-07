@@ -191,3 +191,21 @@ fn probe_budget_fails_fast_leg_passes() {
     assert_eq!(o.metrics["budget_ms"], 100);
     assert!(o.metrics["killed_within_ms"].as_u64().is_some());
 }
+
+/// probe-nodecompat（REQ-U3/U8）：shim 承诺面验收四腿全过 ——
+/// 承诺面向量（crypto/buffer/zlib）、未承诺成员 throw 文案逐字、裸名回落 shim、
+/// node_modules 优先；metrics 冻结两键 surface_ok=4 / vectors_ok=16。
+#[test]
+fn probe_nodecompat_legs_pass() {
+    let o = probe_nodecompat();
+    assert_eq!(o.verdict, Verdict::Pass, "detail={}", o.detail);
+    assert_eq!(o.metrics["surface_ok"], 4);
+    assert_eq!(o.metrics["vectors_ok"], 16);
+}
+
+/// probe_defs 注册：nodecompat 在表（四探针，顺序即呈现顺序）。
+#[test]
+fn probe_defs_registry_includes_nodecompat() {
+    let names: Vec<&str> = probe_defs().iter().map(|(n, _)| *n).collect();
+    assert_eq!(names, ["bundle", "worker", "budget", "nodecompat"]);
+}
