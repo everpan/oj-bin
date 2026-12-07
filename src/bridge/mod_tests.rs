@@ -35,15 +35,17 @@ fn vendor_sql_parser_js_is_7bit_ascii() {
 
 /// 回归护栏：懒加载 ESM 必须注册且内嵌（不得依赖构建机路径）。
 /// 顺序无关，但 impl 必须在场（bootstrap 门面拉取的就是它）。
-/// v0.1.150 P1a 起另含 node:buffer/crypto/zlib shim 四文件（shim_modules_registered_in_lazy_table 专测）。
+/// v0.1.150 P1a 起另含 node:buffer/crypto/zlib shim 四文件（shim_modules_registered_in_lazy_table 专测）；
+/// v0.1.151 P2 起含 blob chunk helper（blob_chunks_impl.js，REQ-U5）。
 #[test]
 fn bridge_lazy_esm_source_is_embedded() {
     let lazy = BRIDGE_LAZY_ESM.clone();
-    assert_eq!(lazy.len(), 6);
+    assert_eq!(lazy.len(), 7);
     assert!(lazy.iter().all(|f| f.is_runtime_loadable()));
     let specs: Vec<_> = lazy.iter().map(|f| f.specifier).collect();
     assert!(specs.contains(&"ext:bridge_ext/vendor_sql_parser.js"));
     assert!(specs.contains(&"ext:bridge_ext/sql_parse_impl.js"));
+    assert!(specs.contains(&"ext:bridge_ext/blob_chunks_impl.js"));
     // vendor 源可直接 load（内嵌非路径），且与磁盘文件逐字一致。
     let vendor = lazy
         .iter()

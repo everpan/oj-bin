@@ -10,7 +10,7 @@
     clippy::type_complexity
 )]
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -51,7 +51,9 @@ pub trait BlobBackend: Send + Sync {
     async fn put_stream_finish(&self, _upload_id: u64) -> BridgeResult<()> {
         Err("blob backend does not support streaming upload (ABI 10 required)".into())
     }
-    /// 失败清理（s3 abort multipart 防 orphan parts；local 删临时文件）。幂等友好。
+    /// 失败清理（s3 abort multipart 防 orphan parts；local 删临时文件）。未知 id
+    /// 幂等成功；**已 finish 的会话 abort = Err**（不复写已转正对象；s3 complete 后
+    /// NoSuchUpload 同语义，REQ-U5）。
     async fn put_stream_abort(&self, _upload_id: u64) -> BridgeResult<()> {
         Err("blob backend does not support streaming upload (ABI 10 required)".into())
     }
@@ -196,9 +198,17 @@ pub struct LocalBlob {
     name: String,
     /// 流式上传会话（ABI 10；upload_id → 会话）。会话体经 tokio Mutex 独占
     /// （chunk 写盘跨 await，std MutexGuard 不可过界）；std Mutex 只护表本身。
+    /// finish 后条目保留为**墓碑**（finished=true）——abort-after-finish = Err；
+    /// 墓碑按 FIFO 淘汰（`FINISHED_TOMBSTONE_CAP`），淘汰后的老 id 退回幂等成功。
     uploads: std::sync::Mutex<HashMap<u64, Arc<tokio::sync::Mutex<LocalPutSession>>>>,
+    /// finish 到达顺序（墓碑淘汰队列，与 uploads 同锁纪律）。
+    finished_order: std::sync::Mutex<VecDeque<u64>>,
     next_upload: std::sync::atomic::AtomicU64,
 }
+
+/// 墓碑上限：~400B/条 × 1024 ≈ 0.4MB 封顶；窗口外 abort 的老 id 幂等成功（无害——
+/// abort 对已转正对象本就不做任何事，Err 只服务「立即 abort」的调用方排错）。
+const FINISHED_TOMBSTONE_CAP: usize = 1024;
 
 /// LocalBlob 流式上传会话：写 `<root>/.oj-tmp-upload-{pid}-{id}`，finish rename 转正。
 /// **Drop 守卫**：finish 未跑（abort / 宿主崩溃除外——崩溃留残骸由部署清理）即删临时文件。
@@ -239,6 +249,7 @@ impl LocalBlob {
             base_url: base_url.trim_end_matches('/').to_string(),
             name: name.to_string(),
             uploads: std::sync::Mutex::new(HashMap::new()),
+            finished_order: std::sync::Mutex::new(VecDeque::new()),
             next_upload: std::sync::atomic::AtomicU64::new(0),
         })
     }
@@ -446,69 +457,95 @@ impl BlobBackend for LocalBlob {
 
     async fn put_stream_finish(&self, upload_id: u64) -> BridgeResult<()> {
         use tokio::io::AsyncWriteExt;
+        // 条目**不移除**：成功后保留为 finished 墓碑（abort-after-finish = Err，REQ-U5）；
+        // 失败路径移除会话（finished=false）→ Arc 释放时 Drop 守卫删临时文件。
         let s = {
-            let mut m = self.uploads.lock().unwrap();
-            m.remove(&upload_id)
+            let m = self.uploads.lock().unwrap();
+            m.get(&upload_id)
+                .cloned()
                 .ok_or_else(|| format!("blob put_stream_finish: unknown upload {upload_id}"))?
         };
-        let mut g = s.lock().await;
-        let mut file = g
-            .file
-            .take()
-            .ok_or_else(|| format!("blob put_stream_finish: upload {upload_id} already closed"))?;
-        file.flush()
-            .await
-            .map_err(|e| format!("blob put_stream_finish: {e}"))?;
-        file.sync_all()
-            .await
-            .map_err(|e| format!("blob put_stream_finish: {e}"))?;
-        drop(file);
-        // 目标父目录可能不存在（object_store put 自建目录；rename 不会）→ 先建。
-        if let Some(dir) = g.final_path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("blob put_stream_finish: {e}"))?;
-        }
-        std::fs::rename(&g.tmp, &g.final_path)
-            .map_err(|e| format!("blob put_stream_finish: {e}"))?;
-        // ct sidecar：与 put() 同语义（显式给的且与推断不同才写；否则清掉旧 sidecar）。
-        let key = g.key.clone();
-        match g
-            .ct
-            .as_deref()
-            .filter(|ct| infer_content_type(&key).as_deref() != Some(*ct))
-        {
-            Some(ct) => {
-                let p = self.ct_path(&key);
-                if let Some(dir) = p.parent() {
-                    std::fs::create_dir_all(dir).map_err(|e| format!("blob ct dir: {e}"))?;
+        let res: BridgeResult<()> = async move {
+            let mut g = s.lock().await;
+            let mut file = g.file.take().ok_or_else(|| {
+                format!("blob put_stream_finish: upload {upload_id} already closed")
+            })?;
+            file.flush()
+                .await
+                .map_err(|e| format!("blob put_stream_finish: {e}"))?;
+            file.sync_all()
+                .await
+                .map_err(|e| format!("blob put_stream_finish: {e}"))?;
+            drop(file);
+            // 目标父目录可能不存在（object_store put 自建目录；rename 不会）→ 先建。
+            if let Some(dir) = g.final_path.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| format!("blob put_stream_finish: {e}"))?;
+            }
+            std::fs::rename(&g.tmp, &g.final_path)
+                .map_err(|e| format!("blob put_stream_finish: {e}"))?;
+            // ct sidecar：与 put() 同语义（显式给的且与推断不同才写；否则清掉旧 sidecar）。
+            let key = g.key.clone();
+            match g
+                .ct
+                .as_deref()
+                .filter(|ct| infer_content_type(&key).as_deref() != Some(*ct))
+            {
+                Some(ct) => {
+                    let p = self.ct_path(&key);
+                    if let Some(dir) = p.parent() {
+                        std::fs::create_dir_all(dir).map_err(|e| format!("blob ct dir: {e}"))?;
+                    }
+                    std::fs::write(p, ct).map_err(|e| format!("blob ct write: {e}"))?;
                 }
-                std::fs::write(p, ct).map_err(|e| format!("blob ct write: {e}"))?;
-            }
-            None => {
-                let _ = std::fs::remove_file(self.ct_path(&key));
-            }
-        }
-        // 原始文件名 sidecar（显式给才写；没有则清掉旧值，避免改名后继承）。
-        match g.filename.take() {
-            Some(name) => {
-                let p = self.filename_path(&key);
-                if let Some(dir) = p.parent() {
-                    std::fs::create_dir_all(dir).map_err(|e| format!("blob filename dir: {e}"))?;
+                None => {
+                    let _ = std::fs::remove_file(self.ct_path(&key));
                 }
-                std::fs::write(p, name).map_err(|e| format!("blob filename write: {e}"))?;
             }
-            None => {
-                let _ = std::fs::remove_file(self.filename_path(&key));
+            // 原始文件名 sidecar（显式给才写；没有则清掉旧值，避免改名后继承）。
+            match g.filename.take() {
+                Some(name) => {
+                    let p = self.filename_path(&key);
+                    if let Some(dir) = p.parent() {
+                        std::fs::create_dir_all(dir)
+                            .map_err(|e| format!("blob filename dir: {e}"))?;
+                    }
+                    std::fs::write(p, name).map_err(|e| format!("blob filename write: {e}"))?;
+                }
+                None => {
+                    let _ = std::fs::remove_file(self.filename_path(&key));
+                }
             }
+            g.finished = true; // Drop 守卫不再删（tmp 已 rename 走，此处防御语义）
+            Ok(())
         }
-        g.finished = true; // Drop 守卫不再删（tmp 已 rename 走，此处防御语义）
-        Ok(())
+        .await;
+        if res.is_ok() {
+            // 墓碑登记 + FIFO 淘汰超限老墓碑（淘汰的会话 finished=true，Drop 不删 tmp）。
+            let mut order = self.finished_order.lock().unwrap();
+            order.push_back(upload_id);
+            while order.len() > FINISHED_TOMBSTONE_CAP {
+                let old = order.pop_front().unwrap();
+                self.uploads.lock().unwrap().remove(&old);
+            }
+        } else {
+            self.uploads.lock().unwrap().remove(&upload_id);
+        }
+        res
     }
 
     async fn put_stream_abort(&self, upload_id: u64) -> BridgeResult<()> {
-        // remove 后（在途 chunk 释放 Arc 时）Drop 守卫删临时文件；未知 id 幂等成功。
-        let s = self.uploads.lock().unwrap().remove(&upload_id);
+        // 已 finish 的墓碑 → Err（REQ-U5：不复写已转正对象；s3 NoSuchUpload 同语义）；
+        // 未知 id（未开过/墓碑已淘汰）幂等成功（trait 契约）。
+        let s = self.uploads.lock().unwrap().get(&upload_id).cloned();
         if let Some(s) = s {
             let mut g = s.lock().await;
+            if g.finished {
+                return Err(
+                    format!("blob put_stream_abort: upload {upload_id} already finished").into(),
+                );
+            }
+            // active 会话：remove 后（在途 chunk 释放 Arc 时）Drop 守卫删临时文件。
+            self.uploads.lock().unwrap().remove(&upload_id);
             g.file.take(); // 先关句柄；finished 保持 false → 会话释放时 Drop 守卫删 tmp
         }
         Ok(())
@@ -952,6 +989,71 @@ pub async fn op_blob_read_range(
     let b = { backend_named(&state.borrow(), &name)? };
     let (offset, len) = (num_to_u64(offset, "offset")?, num_to_u64(len, "len")?);
     b.read_range(&key, offset, len)
+        .await
+        .map_err(|e| JsErrorBox::generic(e.to_string()))
+}
+
+// ---- REQ-U5（v0.1.151 P2）chunk 写侧：ABI 10 put_stream 族首个 JS 面（此前只有
+// 服务端 PUT 直传/导出在用）。薄包 backend_named + trait；错误信封同 read_range
+// （直接抛 op 文案，不走 blobUnwrap 结构化信封）----
+
+/// blob.putStreamOpen(key, contentType?) -> uploadId（BigInt 会话句柄，JS 侧不透明）。
+#[op2]
+#[bigint]
+pub async fn op_blob_put_stream_open(
+    state: Rc<RefCell<OpState>>,
+    #[string] name: String,
+    #[string] key: String,
+    #[string] content_type: Option<String>,
+) -> Result<u64, JsErrorBox> {
+    let b = { backend_named(&state.borrow(), &name)? };
+    b.put_stream_open(&key, content_type.as_deref())
+        .await
+        .map_err(|e| JsErrorBox::generic(e.to_string()))
+}
+
+/// blob.putStreamChunk(uploadId, bytes)：逐块追加。**8MiB/笔上限**在触碰后端之前
+/// 判（冻结文案，docs/devkit 错误表对齐）——超限会话留给调用方 abort 清理。
+#[op2]
+pub async fn op_blob_put_stream_chunk(
+    state: Rc<RefCell<OpState>>,
+    #[string] name: String,
+    #[bigint] upload_id: u64,
+    #[buffer] bytes: JsBuffer,
+) -> Result<(), JsErrorBox> {
+    if bytes.len() > 8 * 1024 * 1024 {
+        return Err(JsErrorBox::generic(
+            "blob put_stream_chunk: chunk exceeds 8MiB limit".to_string(),
+        ));
+    }
+    let b = { backend_named(&state.borrow(), &name)? };
+    b.put_stream_chunk(upload_id, &bytes)
+        .await
+        .map_err(|e| JsErrorBox::generic(e.to_string()))
+}
+
+/// blob.putStreamFinish(uploadId)：提交（local = 临时文件转正 + ct sidecar）。
+#[op2]
+pub async fn op_blob_put_stream_finish(
+    state: Rc<RefCell<OpState>>,
+    #[string] name: String,
+    #[bigint] upload_id: u64,
+) -> Result<(), JsErrorBox> {
+    let b = { backend_named(&state.borrow(), &name)? };
+    b.put_stream_finish(upload_id)
+        .await
+        .map_err(|e| JsErrorBox::generic(e.to_string()))
+}
+
+/// blob.putStreamAbort(uploadId)：失败清理（local 删临时文件）。
+#[op2]
+pub async fn op_blob_put_stream_abort(
+    state: Rc<RefCell<OpState>>,
+    #[string] name: String,
+    #[bigint] upload_id: u64,
+) -> Result<(), JsErrorBox> {
+    let b = { backend_named(&state.borrow(), &name)? };
+    b.put_stream_abort(upload_id)
         .await
         .map_err(|e| JsErrorBox::generic(e.to_string()))
 }

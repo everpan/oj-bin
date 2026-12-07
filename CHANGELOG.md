@@ -22,8 +22,13 @@
 `docs/superpowers/plans/2026-12-08-p2-wasm-channel.md`）**：
 
 - `probe-wasm` 探针（REQ-U4）：oj runtime 内 WebAssembly 装载/实例化/线性内存验收。
-- blob chunk 通道（REQ-U5 收口）：put_stream 族 ops + bootstrap 方法 + readChunks/writeChunks
-  helper；`probe-channel` 48MiB heapBudget 往返验收。
+- blob chunk 通道（REQ-U5 收口）：put_stream 族 ops + bootstrap 方法（`putStreamOpen` 返回
+  不透明 BigInt uploadId）+ `readChunks`/`writeChunks` lazy helper
+  （`ext:bridge_ext/blob_chunks_impl.js`，`createLazyLoader` 通道；read 默认 4MiB/块，短读即停；
+  write 逐笔过 op、失败 abort 原样重抛）；**8MiB/笔上限**（op 层冻结文案
+  `blob put_stream_chunk: chunk exceeds 8MiB limit`）；**行为变更：local 后端 finish 后 abort
+  由幂等成功改为 Err `already finished`**（不复写已转正对象；与 s3 NoSuchUpload 同语义，
+  墓碑 FIFO 淘汰上限 1024）；`probe-channel` 48MiB heapBudget 往返验收。
 - pbkdf2 keylen 1MiB 闸（P1a 台账升级条件兑现）。
 
 ## v0.1.150（未发布）

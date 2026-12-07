@@ -19,6 +19,10 @@ import {
   op_blob_copy,
   op_blob_move,
   op_blob_read_range,
+  op_blob_put_stream_open,
+  op_blob_put_stream_chunk,
+  op_blob_put_stream_finish,
+  op_blob_put_stream_abort,
   op_blob_register,
   op_blob_unregister,
   op_blob_ping,
@@ -907,6 +911,18 @@ globalThis.blob = (name) => ({
   // readRange(key, offset, len) -> Uint8Array; short read is truncated at EOF
   // (empty array when offset is past the end).
   readRange: (key, offset, len) => op_blob_read_range(String(name), String(key), Number(offset), Number(len)),
+  // ---- streaming write (REQ-U5, v0.1.151 P2): session upload (the ABI 10 face
+  // behind the server's direct-PUT route, now callable from handlers). Open
+  // returns an opaque BigInt uploadId (pass it back unchanged); each chunk must
+  // stay <= 8MiB (the op rejects a bigger one with "blob put_stream_chunk:
+  // chunk exceeds 8MiB limit" -- or use readChunks/writeChunks, which loop
+  // these for you; see ext:bridge_ext/blob_chunks_impl.js). finish commits,
+  // abort discards (temp cleanup; abort after finish errors instead of
+  // clobbering the object).
+  putStreamOpen: (key, ct) => op_blob_put_stream_open(String(name), String(key), ct === undefined ? null : String(ct)),
+  putStreamChunk: (uploadId, bytes) => op_blob_put_stream_chunk(String(name), BigInt(uploadId), bytes),
+  putStreamFinish: (uploadId) => op_blob_put_stream_finish(String(name), BigInt(uploadId)),
+  putStreamAbort: (uploadId) => op_blob_put_stream_abort(String(name), BigInt(uploadId)),
   // ---- dynamic backend registration (REQ-A v0.1.147; tenant scope is derived
   // server-side from the request, never from caller input) ----
   // register(name, cfg): cfg = {driver:"s3", endpoint?, bucket, region?,

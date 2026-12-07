@@ -699,6 +699,10 @@ deno_core::extension!(
         blob::op_blob_copy,
         blob::op_blob_move,
         blob::op_blob_read_range,
+        blob::op_blob_put_stream_open,
+        blob::op_blob_put_stream_chunk,
+        blob::op_blob_put_stream_finish,
+        blob::op_blob_put_stream_abort,
         blob_dynamic::op_blob_register,
         blob_dynamic::op_blob_unregister,
         blob_dynamic::op_blob_ping,
@@ -896,6 +900,17 @@ static BRIDGE_LAZY_ESM: std::sync::LazyLock<Vec<deno_core::ExtensionFileSource>>
                 deno_core::ascii_str_include!(concat!(
                     env!("CARGO_MANIFEST_DIR"),
                     "/src/bridge/shims/node_zlib_impl.js"
+                )),
+            ),
+            // blob chunk 通道 helper（REQ-U5，v0.1.151 P2）：readChunks/writeChunks
+            // 循环体（readRange / putStream* 之上的 lazy 面）。小文件走
+            // ascii_str_include! 零拷贝常量——非 ASCII 编译期即 fail。消费通道 =
+            // core.createLazyLoader（sql_parse_impl 先例）。
+            deno_core::ExtensionFileSource::new(
+                "ext:bridge_ext/blob_chunks_impl.js",
+                deno_core::ascii_str_include!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/src/bridge/blob_chunks_impl.js"
                 )),
             ),
         ]

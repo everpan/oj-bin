@@ -576,3 +576,246 @@ async fn local_url_caps_answered_before_key_validation() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+// ---------------------------------------------------------------------------
+// REQ-U5（v0.1.151 P2）chunk 写侧：put_stream ops JS 面 + lazy helper
+// （readChunks / writeChunks）。两条 Rust 直呼腿走 run_with（op 信封 + 冻结文案）；
+// 三条 JS 通道腿走 lazy 探针通道（P1a node_compat_tests 先例：自建 runtime +
+// LocalBlob 装配 + core.createLazyLoader 拉 ext:bridge_ext/blob_chunks_impl.js）。
+// ---------------------------------------------------------------------------
+
+/// LocalBlob 装配为 "default" 后端的裸 Bridge（run_with / 探针 runtime 共用）。
+fn blob_bridge(root: &std::path::Path) -> Bridge {
+    let local = LocalBlob::new(root, "/v1/api").unwrap();
+    Bridge::with_dbs_and_loader(
+        std::collections::HashMap::new(),
+        Arc::new(InMemoryKV::new()),
+        SchemaRegistry::new(),
+        false,
+        None,
+        Extras {
+            blobs: Some(registry_with_default(Arc::new(local))),
+            ..Default::default()
+        },
+    )
+}
+
+/// blob 探针 runtime：装配 LocalBlob（temp root）+ spawn_runtime（与池同一入口）。
+fn blob_probe_runtime() -> (std::path::PathBuf, deno_core::JsRuntime) {
+    let root = tmp_root();
+    let b = blob_bridge(&root);
+    let rt = crate::bridge::runtime::spawn_runtime(&b.stable(), false, None);
+    (root, rt)
+}
+
+/// 经 createLazyLoader 通道评估探针模块（探针体须 7-bit ASCII——ext 模块硬校验）。
+/// 该通道只支持同步求值（deno_core 硬约束：lazy load 不支持 TLA），探针把 await
+/// 工作包进 async IIFE、结果落 globalThis.__blobProbe，Rust 侧随后跑事件循环把
+/// 在途 op 排空再取回（run_shim_probe 同形 + event loop 腿）。
+async fn run_blob_probe(rt: &mut deno_core::JsRuntime, probe_body: &str) -> Value {
+    let spec = "ext:bridge_ext/blob_probe.js";
+    rt.lazy_load_es_module_with_code(spec, probe_body.to_string())
+        .expect("probe module must load+evaluate");
+    rt.run_event_loop(deno_core::PollEventLoopOptions::default())
+        .await
+        .expect("probe event loop");
+    let global = rt
+        .execute_script("blob_probe_read.js", "globalThis.__blobProbe")
+        .expect("probe must publish __blobProbe");
+    deno_core::scope!(scope, rt);
+    let s = deno_core::v8::Local::new(scope, global)
+        .to_string(scope)
+        .expect("__blobProbe must be a string")
+        .to_rust_string_lossy(scope);
+    serde_json::from_str(&s).expect("probe payload must be valid JSON")
+}
+
+/// 8MiB/笔上限（op 层，触碰后端之前判，冻结文案逐字）：8MiB+1 拒且对象未转正；
+/// 8MiB 恰好放行（边界是 `>` 不是 `>=`）。
+#[tokio::test(flavor = "current_thread")]
+async fn put_stream_chunk_over_limit_rejects() {
+    let root = tmp_root();
+    let b = blob_bridge(&root);
+    let cap = b
+        .run_with(
+            r#"
+                (async () => {
+                    const LIMIT = 8 * 1024 * 1024;
+                    const id = await blob.putStreamOpen("up/big.bin");
+                    let err = "";
+                    try {
+                        await blob.putStreamChunk(id, new Uint8Array(LIMIT + 1));
+                    } catch (e) {
+                        err = e.message; // 冻结文案在 message 上，逐字校验
+                    }
+                    let gone = "";
+                    try { await blob.get("up/big.bin"); gone = "present"; } catch (_) { gone = "absent"; }
+                    await blob.putStreamAbort(id); // 清理拒收会话的临时文件
+                    // 恰好 8MiB 放行（冻结上限是排除式的）
+                    const id2 = await blob.putStreamOpen("up/exact.bin");
+                    await blob.putStreamChunk(id2, new Uint8Array(LIMIT));
+                    await blob.putStreamFinish(id2);
+                    const exact = (await blob.readRange("up/exact.bin", 0, LIMIT)).length;
+                    return json.ok({ err, gone, exact });
+                })().catch((e) => json.fail(500, String(e)));
+                "#,
+            RequestInfo::default(),
+        )
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_slice(&cap.body).unwrap();
+    assert_eq!(v["code"], 0, "{v}");
+    assert_eq!(
+        v["data"]["err"], "blob put_stream_chunk: chunk exceeds 8MiB limit",
+        "frozen oversize copy: {v}"
+    );
+    assert_eq!(
+        v["data"]["gone"], "absent",
+        "oversize chunk must not commit: {v}"
+    );
+    assert_eq!(
+        v["data"]["exact"],
+        8 * 1024 * 1024,
+        "8MiB exactly passes: {v}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// finish 后 abort = Err（REQ-U5 台账项：不复写已转正对象；s3 NoSuchUpload 同语义），
+/// 且 key 可 get、内容原样。
+#[tokio::test(flavor = "current_thread")]
+async fn abort_after_finish_is_error_and_key_intact() {
+    let root = tmp_root();
+    let b = blob_bridge(&root);
+    let cap = b
+        .run_with(
+            r#"
+                (async () => {
+                    const id = await blob.putStreamOpen("up/keep.bin");
+                    await blob.putStreamChunk(id, new Uint8Array([1, 2, 3, 4]));
+                    await blob.putStreamFinish(id);
+                    let abortErr = "";
+                    try { await blob.putStreamAbort(id); } catch (e) { abortErr = String(e); }
+                    const content = Array.from(await blob.get("up/keep.bin")).join(",");
+                    return json.ok({ abortErr, content });
+                })().catch((e) => json.fail(500, String(e)));
+                "#,
+            RequestInfo::default(),
+        )
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_slice(&cap.body).unwrap();
+    assert_eq!(v["code"], 0, "{v}");
+    assert!(
+        v["data"]["abortErr"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("already finished"),
+        "abort after finish must error: {v}"
+    );
+    assert_eq!(
+        v["data"]["content"], "1,2,3,4",
+        "key intact after reject: {v}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 短读即停：7MiB 载荷 + 4MiB chunk → 两块 [4MiB, 3MiB]（短块仍 yield，done:false），
+/// 第三次 next done:true。
+#[tokio::test(flavor = "current_thread")]
+async fn read_chunks_stops_on_short_read() {
+    let (_root, mut rt) = blob_probe_runtime();
+    let v = run_blob_probe(
+        &mut rt,
+        r#"import { core } from "ext:core/mod.js";
+const h = core.createLazyLoader("ext:bridge_ext/blob_chunks_impl.js")();
+(async () => {
+  const M = 1024 * 1024;
+  const payload = new Uint8Array(7 * M);
+  for (let i = 0; i < payload.length; i++) payload[i] = i & 0xff;
+  await globalThis.blob.put("rc/src.bin", payload);
+  const it = h.readChunks("rc/src.bin", { chunkBytes: 4 * M });
+  const r1 = await it.next();
+  const r2 = await it.next();
+  const r3 = await it.next();
+  globalThis.__blobProbe = JSON.stringify({
+    l1: r1.value.length, l2: r2.value.length,
+    d1: r1.done === false, d2: r2.done === false, d3: r3.done === true,
+    b0: r1.value[0], bl: r1.value[4 * M - 1], s0: r2.value[0], sl: r2.value[3 * M - 1],
+  });
+})();"#,
+    )
+    .await;
+    assert_eq!(v["l1"], 4 * 1024 * 1024, "first block is 4MiB: {v}");
+    assert_eq!(
+        v["l2"],
+        3 * 1024 * 1024,
+        "second block is the 3MiB tail: {v}"
+    );
+    assert_eq!(v["d1"], true, "full block keeps going: {v}");
+    assert_eq!(
+        v["d2"], true,
+        "short block still yields (done on NEXT next): {v}"
+    );
+    assert_eq!(v["d3"], true, "third next is done: {v}");
+    // 内容抽查：pattern i & 0xff 在两块的首尾字节
+    assert_eq!(v["b0"], 0);
+    assert_eq!(v["bl"], 255);
+    assert_eq!(v["s0"], 0);
+    assert_eq!(v["sl"], 255);
+}
+
+/// 流式往返：writeChunks 3 笔（1MiB/2MiB/0.5MiB）→ readChunks 全量 → 滚动 FNV-1a
+/// 校验和相等 + bytes 计数正确（逐笔过 op，不整段进 helper）。
+#[tokio::test(flavor = "current_thread")]
+async fn write_chunks_roundtrip_streaming() {
+    let (_root, mut rt) = blob_probe_runtime();
+    let v = run_blob_probe(
+        &mut rt,
+        r#"import { core } from "ext:core/mod.js";
+const h = core.createLazyLoader("ext:bridge_ext/blob_chunks_impl.js")();
+(async () => {
+  const M = 1024 * 1024;
+  const mk = (n, a, b) => { const u = new Uint8Array(n); for (let i = 0; i < n; i++) u[i] = (i * a + b) & 0xff; return u; };
+  const c1 = mk(M, 7, 1), c2 = mk(2 * M, 13, 5), c3 = mk(M / 2, 29, 11);
+  const fnv = (u8, s) => { let x = s >>> 0; for (let i = 0; i < u8.length; i++) { x ^= u8[i]; x = Math.imul(x, 16777619) >>> 0; } return x >>> 0; };
+  const SEED = 2166136261;
+  const srcSum = fnv(c3, fnv(c2, fnv(c1, SEED)));
+  const w = await h.writeChunks("wc/out.bin", [c1, c2, c3]);
+  let sum = SEED, total = 0;
+  for await (const blk of h.readChunks("wc/out.bin", { chunkBytes: M })) {
+    sum = fnv(blk, sum);
+    total += blk.length;
+  }
+  globalThis.__blobProbe = JSON.stringify({
+    bytes: w.bytes, total, srcTotal: c1.length + c2.length + c3.length, srcSum, sum,
+  });
+})();"#,
+    )
+    .await;
+    let total = 3 * 1024 * 1024 + 512 * 1024;
+    assert_eq!(v["bytes"], total, "writeChunks counts bytes: {v}");
+    assert_eq!(v["total"], total, "readChunks reassembles full length: {v}");
+    assert_eq!(v["srcTotal"], total);
+    assert_eq!(v["sum"], v["srcSum"], "rolling FNV-1a must match: {v}");
+}
+
+/// bootstrap blob global 四方法冒烟（typeof === function；懒加载 helper 通道同场）。
+#[tokio::test(flavor = "current_thread")]
+async fn blob_global_methods_present() {
+    let (_root, mut rt) = blob_probe_runtime();
+    let v = run_blob_probe(
+        &mut rt,
+        r#"import { core } from "ext:core/mod.js";
+const g = globalThis.blob;
+globalThis.__blobProbe = JSON.stringify({
+  open: typeof g.putStreamOpen, chunk: typeof g.putStreamChunk,
+  fin: typeof g.putStreamFinish, abort: typeof g.putStreamAbort,
+});"#,
+    )
+    .await;
+    assert_eq!(v["open"], "function", "{v}");
+    assert_eq!(v["chunk"], "function", "{v}");
+    assert_eq!(v["fin"], "function", "{v}");
+    assert_eq!(v["abort"], "function", "{v}");
+}
