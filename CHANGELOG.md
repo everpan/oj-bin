@@ -23,9 +23,20 @@
 
 - blob.readChunks / blob.writeChunks 暴露为 blob global 方法——handler/worker 通用可达
   （v0.1.151「仅探针可达」披露解除）。
-- sheet 轴框架侧：oj-plugin-ffi SheetVtable 提案（caps + 二进制安全 call 面）+ TYPED_AXES
-  装配 + `sheet.*` 抛错桩 + 保留名 generic fail-fast（插件缺位时零行为，分发管道待
-  oj-office 追认后落地）。
+- sheet 轴框架侧（P1.5 提案态，spec §5.8）：oj-plugin-ffi **SheetVtable 提案**冻结
+  ABI 面——两字段 `caps: u64`（首槽偏移 0，能力协商字；bit0 = 基础 open/inspect/apply
+  语义占位，后续位随追认任务分配，宿主可零调用读协商位）+ `call(op: RString,
+  args: RVec<u8>) -> FfiFuture`（**二进制安全** RPC 面，载荷字节进出，拒绝 JSON-string
+  通道——1.33× base64 反模式；插件侧实现须经 `catch_future` 收敛 panic）；
+  `sheet` 进 TYPED_AXES（第 10 轴：装配槽 / `provides` / xtask `PRECHECK_AXES` 第五处
+  同步）+ mini-sheet 夹具（单轴 sheet cdylib，钉槽位探测与 provides 路径）；
+  **`sheet.*` 恒抛错桩**（冻结文案 `sheet axis not provided (plugin oj-xlsx-sheet
+  missing or not enabled)`——bootstrap Proxy 任何属性访问/调用即抛，fail loud 不读
+  undefined）；**保留名 generic fail-fast**：插件 `generic(sheet)` 声明装配期整包拒载
+  （冻结文案 `[oj-plugin] '<plugin>': axis 'sheet' is reserved for the typed sheet axis
+  (generic declaration not allowed)`，mgmt/predict 收编同口径）。插件缺位时零行为，
+  **op 词表与载荷编码待 oj-office 追认后冻结——分发管道随追认任务落地，勿写 sheet
+  消费代码**。
 
 ## v0.1.151（未发布）
 

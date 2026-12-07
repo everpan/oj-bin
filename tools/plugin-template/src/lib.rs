@@ -1,8 +1,8 @@
 //! 泛型轴插件开发模板：`cache` 轴（进程内 HashMap，仅作范式载体，生产请替换实现）。
 //!
 //! 范式四契约（违反任一条即加载失败 / 调用出错 / 触发 UB）：
-//! 1. 轴名小写，且避开宿主 9 个保留类型化轴：es / db / blob / bus / kv / auth /
-//!    mq / mail / ldap —— 之外的任意名字自动走泛型通道，零宿主改动；
+//! 1. 轴名小写，且避开宿主 10 个保留类型化轴：es / db / blob / bus / kv / auth /
+//!    mq / mail / ldap / sheet —— 之外的任意名字自动走泛型通道，零宿主改动；
 //! 2. vtable 必须静态可寻址（`static` + `oj_plugin_entry!` 展开时取地址）；
 //! 3. vtable 方法必须用 `catch_future` / `catch_void` 收敛 panic —— 不跨界展开
 //!    （跨界 unwind 跨 cdylib 边界是 UB）；
@@ -107,5 +107,5 @@ fn validate_cfg(cfg: &str) -> Result<(), RString> {
 }
 
 // config: "cache" 声明配置键（宏里必须前置）；generic(cache) 声明泛型轴
-//（裸 `cache => &VT` 是类型化 kind 臂——9 个保留轴才用；generic(...) 必须带括号）。
+//（裸 `cache => &VT` 是类型化 kind 臂——10 个保留轴才用；generic(...) 必须带括号）。
 oj_plugin_entry!(init, config: "cache", generic(cache) => &CACHE_VT);

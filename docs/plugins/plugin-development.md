@@ -165,7 +165,7 @@ oj_plugin_entry!(init, config: "cache", kv => &KV_VT, generic(cache) => &CACHE_V
 规则与红线：
 
 - **`config: "<key>"` 必须前置**（单独宏规则避免与轴名 ident 歧义）。
-- `axis => &VT` 是类型化 kind 臂（9 个保留轴才用）；`generic(name) => &VT` 是泛型
+- `axis => &VT` 是类型化 kind 臂（10 个保留轴才用）；`generic(name) => &VT` 是泛型
   kind 臂——泛型轴**必须写 `generic(...)`**：裸名字按类型化 kind 进清单，旧宿主会
   把 `GenericVtable` 当类型化 vtable 解释（UB）。
 - **轴名手写小写**：per-axis 符号强制 `:lower`，但自报清单 `stringify!` 原样——
@@ -184,9 +184,9 @@ oj_plugin_entry!(init, config: "cache", kv => &KV_VT, generic(cache) => &CACHE_V
 
 ## 5. 类型化轴 vs 泛型轴：选择与协议设计
 
-| | 类型化轴（9 槽） | 泛型轴（v0.1.54 起） |
+| | 类型化轴（10 槽） | 泛型轴（v0.1.54 起） |
 |---|---|---|
-| 轴名 | 只能是 es/db/blob/bus/kv/auth/mq/mail/ldap | 任意小写名（**避开 9 个保留名**） |
+| 轴名 | 只能是 es/db/blob/bus/kv/auth/mq/mail/ldap/sheet | 任意小写名（**避开 10 个保留名**；`sheet` 撞名装配期 fail-fast——typed sheet 轴保留名，v0.1.152） |
 | 宿主改动 | 加新类型化轴要改宿主（`TYPED_AXES` + `Registrations` + `fill_typed_slot`） | **零宿主改动、零 ABI 变更** |
 | JS 调用面 | 宿主装配的全局对象（`db`/`kv`/`mail`…，签名由宿主全局类定义） | `axis("name").op(...args, opts?)` Proxy |
 | 入参校验 | 宿主白名单层（如 ldap/mail 的宿主 `validate_call`）+ 插件纵深 | **插件全权负责**（宿主只查表转发） |

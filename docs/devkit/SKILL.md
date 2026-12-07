@@ -215,7 +215,7 @@ oj（only-js）是一个低代码后端框架：你用 JS/TS 写 handler，框�
 | `axis("x")` 报 `unknown generic axis '<x>'` | 轴没装上（插件未加载/ABI 不匹配）或名字拼错——报错里的 available 列表即当前已注册泛型轴；确认插件在 `plugins:` 清单或扫描目录里 |
 | 打包发行版（deploy.sh / npm 启动器）启动报 `no auth plugin loaded`（插件文件齐全）或 `oj serve --daemon` 秒退 | v0.1.55 及更早：glibc 打包形态进程映像是 ld-linux，`current_exe()` 指向加载器，插件发现候选与 daemon re-exec 全部落空——升 v0.1.56+；临时绕法：显式 `OJ_PLUGINS_DIR` |
 | `oj serve --daemon` 报 `daemon child (pid N) exited during startup: …` | 子进程启动期失败（config / 证书 / 插件 / 端口任一环节），**真因即冒号后内容**——父进程已从「假成功」改为带因并非零退出，按报错修配置即可；若真因不可捕获（子进程被 kill -9 / 段错误），提示转 server logs 目录 |
-| 泛型轴插件撞名（插件作者） | 泛型轴名**避开 9 个保留名**（es/db/blob/bus/kv/auth/mq/mail/ldap）——撞名的泛型轴会被宿主按名字直接当成定型后端处理；同名泛型轴多插件提供 → 装配期 fail-fast |
+| 泛型轴插件撞名（插件作者） | 泛型轴名**避开 10 个保留名**（es/db/blob/bus/kv/auth/mq/mail/ldap/sheet）——撞名的泛型轴会被宿主按名字直接当成定型后端处理；**`sheet` 例外：generic 声明装配期整包拒载**（v0.1.152 保留名 fail-fast，见上）；同名泛型轴多插件提供 → 装配期 fail-fast |
 | `ldap.search` 报 size limit | 服务端返回上限（AD 默认 1000 条）——换 `axis("ldap").search_paged(base, { pageSize: 500 })` |
 | ldap 查询结果对不上 | `scope` 默认 `sub`（整棵子树）；只查下一层要显式 `scope: "one"`；`filter` 记得 RFC 4515 转义用户输入 |
 | `ldap:` 段改了不生效并报错双配置 | 同时写了顶层 `ldap:` 段与非空 `plugins.ldap` 透传——二选一（透传静默胜出，装配期报错拦截） |
@@ -505,6 +505,8 @@ oj（only-js）是一个低代码后端框架：你用 JS/TS 写 handler，框�
 | 想用 `readChunks`/`writeChunks` helper 却 import 不到 | **不用 import**——v0.1.152 起 helper 是 **blob global 方法**（`blob.writeChunks(key, chunks, opts?)` / `blob.readChunks(key, opts?)`，handler/worker 通用；v0.1.151 的 lazy 内嵌通道仅探针可达，**已接线解除**）。仍是 **async** 形态（`for await (const blk of blob.readChunks(key))` 消费；`writeChunks` 接受同步/异步 iterable，async function* 产块）；helper 固定走 **default 后端面**——命名实例（`blob("s3")`）直用 putStream 族 + readRange 写同款循环（骨架照抄场景 89）；语义由 `probe-channel` 探针钉住（v0.1.151） |
 | wasm 大线性内存没触发 `js heap limit exceeded` 以为没事 | V8 heap guard **只盯 JS 堆**，`WebAssembly.Memory` 的 backing store 不在其中——`Memory({initial:N}).grow(N)` 多大的线性内存都不触发堆闸（堆闸只拦得住 JS 侧搬运的字节）；页数预算自己管，`--wasm-max-mem-pages` 进程级 flag 登记为边界不启用；装载/线性内存面由 `oj probe runtime wasm` 验收（v0.1.151） |
 | `pbkdf2Sync` 派生超长 key 抛 `pbkdf2: keylen exceeds 1MiB limit` | keylen 上限 **1 MiB**（排除式 `>`，恰好 1 MiB 放行）——单笔派生大分配防线（v0.1.151）；需要更多派生材料分段派生再拼接（v0.1.151） |
+| 插件装不上，报 `axis 'sheet' is reserved for the typed sheet axis (generic declaration not allowed)`（v0.1.152） | `sheet` 是 typed 表格轴**保留名**（TYPED_AXES 第 10 轴）：插件经 `generic(sheet)` 声明 → **装配期整包拒载**（fail-fast，防追认任务接线后遮蔽 typed 轴；mgmt/predict 收编同口径）——泛型轴改名即可；保留名共 10 个（es/db/blob/bus/kv/auth/mq/mail/ldap/sheet），`sheet` 是唯一 generic 声明也拒的 |
+| handler 里 `sheet.*` 全部抛 `sheet axis not provided (plugin oj-xlsx-sheet missing or not enabled)`（v0.1.152） | 预期**抛错桩**：轴名已保留但分发管道未接线（op 词表与载荷编码待 oj-office 追认）——**op 词表冻结前勿写 sheet 消费代码**（抛错桩即信号）；见 api-manual §6「sheet 轴」 |
 | blob 全部细节（配置/动态注册/分片/预签名/错误码表/MinIO 配方） | 已收敛进独立单册 `blob-guide.md`（随 devkit 发布）——本表只留高频陷阱，逐 API 语义以其为准（v0.1.147） |
 
 ## 手册

@@ -1,8 +1,9 @@
 # oj 插件开发模板（泛型轴）
 
 可拷贝起手的 cdylib 插件骨架：一个 `cache` 泛型轴（进程内 HashMap，仅作范式载体）。
-按本模板可**零宿主改动**开发新轴——泛型轴名只要不撞宿主 9 个保留类型化轴
-（`es` / `db` / `blob` / `bus` / `kv` / `auth` / `mq` / `mail` / `ldap`），
+按本模板可**零宿主改动**开发新轴——泛型轴名只要不撞宿主 10 个保留类型化轴
+（`es` / `db` / `blob` / `bus` / `kv` / `auth` / `mq` / `mail` / `ldap` / `sheet`
+——`sheet` 撞名装配期 fail-fast，v0.1.152），
 自动走泛型通道，JS 侧经 `axis()` 全局调用。
 
 > 模板 crate **不进 workspace members**（它不是构建目标，是被拷贝的骨架）。
@@ -65,7 +66,7 @@ plugins:
 
 ## 范式四契约（违反任一条 = 加载失败 / 调用出错 / UB）
 
-1. **轴名小写**，且避开宿主保留的 9 个类型化轴（见上）。宏不做小写兜底，
+1. **轴名小写**，且避开宿主保留的 10 个类型化轴（见上）。宏不做小写兜底，
    自报清单原样进 `oj_plugin_axes()`。
 2. **vtable 必须静态可寻址**：`static VT: GenericVtable = ...;`，宏展开时取地址。
    堆上 vtable = 悬垂指针。
@@ -97,7 +98,7 @@ oj_plugin_entry!(init, config: "cache", kv => &KV_VT, generic(cache) => &CACHE_V
 ```
 
 - `config: "<key>"` 声明插件的配置键，**宏里必须前置**（单独规则避免与轴名歧义）。
-- `kv => &VT` 是类型化 kind 臂（9 个保留轴才用）；`generic(cache) => &VT` 是
+- `kv => &VT` 是类型化 kind 臂（10 个保留轴才用）；`generic(cache) => &VT` 是
   泛型 kind 臂。泛型轴必须写 `generic(...)`——裸名字会被当成类型化 kind，
   loader 会把 `GenericVtable` 当类型化 vtable 用，行为未定义。
 - 宏生成：`oj_plugin_abi_version` / `oj_plugin_init`（内置 catch_unwind）/
@@ -167,6 +168,6 @@ axis("cache").set("k", { any: "json" }); // {"ok":true}
   `<exe>/plugins` > `<workspace_root>/bin/plugins`，各拼 `<host-triple>/`。
 - **宿主最低版本**：泛型轴通道（`axis()` + `oj_plugin_axes`）与 config key 自报
   是 v0.1.54 起的新能力——在 `desc` 里注明（骨架已含）。旧宿主（无
-  `oj_plugin_axes`，逐轴 dlsym 只探 9 个类型化名）能加载本插件、init 会执行，
+  `oj_plugin_axes`，逐轴 dlsym 只探 10 个类型化名）能加载本插件、init 会执行，
   但 `cache` 轴不可达——dlsym 表里没有这个名字；要 JS 可调必须新宿主。
   版本号以 CHANGELOG 为准（已对齐 v0.1.54）。

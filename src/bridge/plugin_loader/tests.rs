@@ -747,7 +747,7 @@ fn legacy_plugin_without_axes_symbol_loads_via_fallback() {
     );
 }
 
-/// 泛型轴插件：greet 经自报清单进 generic_axes；不在 9 个类型化轴内 → kv 槽 None。
+/// 泛型轴插件：greet 经自报清单进 generic_axes；不在 10 个类型化轴内 → kv 槽 None。
 #[test]
 fn generic_axis_plugin_reports_greet_axis() {
     let _g = ENV_LOCK.lock().unwrap();

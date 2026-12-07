@@ -50,6 +50,16 @@ serve/exec/test 的 handler 与 worker 里直呼可达（lazy 首调装载——
 回归）；helper 固定走 **default 后端面**，命名实例用 putStream 族 + readRange 等价展开
 （场景 89 骨架已换 helper 直用形态；api-manual §6 速查两行、SKILL 陷阱行改可用态）。
 
+v0.1.152 同批：**sheet 轴框架侧（P1.5 提案态）**——oj-plugin-ffi `SheetVtable` 提案冻结
+ABI 面（`caps: u64` **首槽**能力协商字 + `call(op, args: RVec<u8>) -> FfiFuture`
+**二进制安全** RPC 面，拒绝 JSON-string 通道），`sheet` 进 TYPED_AXES 成第 10 个保留
+轴名；**`sheet.*` 当前为抛错桩**——任何属性访问/调用即抛 `sheet axis not provided
+(plugin oj-xlsx-sheet missing or not enabled)`，分发管道待 oj-office 追认（op 词表与
+载荷编码未冻结），**勿写 sheet 消费代码**；插件 `generic(sheet)` 保留名声明装配期整包
+拒载（`[oj-plugin] '<plugin>': axis 'sheet' is reserved for the typed sheet axis
+(generic declaration not allowed)`）。api-manual 增 §6「sheet 轴」节 + 全局表行 +
+§13 两行 + 轴计数 9→10，SKILL 增陷阱两行。
+
 v0.1.151 已落地部分：**P2 框架侧——blob chunk 通道 + probe-wasm/channel + pbkdf2
 keylen 闸**——① REQ-U5 chunk 通道：`blob.putStreamOpen(key, contentType?)` 返回
 **不透明 BigInt uploadId**（原样回传）→ `putStreamChunk(uploadId, bytes)` 逐笔追加

@@ -1875,7 +1875,7 @@ cat data/exports/note.txt                                   # jail 根下真实�
 ## 场景 27：泛型轴插件调用——`axis(name)`（v0.1.54）
 
 > 何时抄我：装了一个声明**泛型轴**的插件（如 oj-ldap 迁移版、`tools/plugin-template`
-> 做的 cache 轴），handler 里要调它的 op。泛型轴不占 9 个类型化轴槽、零 ABI 变更——
+> 做的 cache 轴），handler 里要调它的 op。泛型轴不占 10 个类型化轴槽、零 ABI 变更——
 > 插件作者侧范式见仓库 `tools/plugin-template/README.md`。
 
 ### ① 装配（config.yaml）

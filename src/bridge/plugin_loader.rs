@@ -145,8 +145,8 @@ pub struct Registrations {
 pub struct LoadedPlugin {
     pub descriptor: PluginDescriptor,
     pub registrations: Registrations,
-    /// 泛型轴：清单轴名不在 TYPED_AXES（vtable 按 GenericVtable 解释；撞保留名
-    /// 的按 typed 解释，故此处必然是非保留名）。
+    /// 泛型轴：kind = GENERIC 的声明落此 vec（vtable 按 GenericVtable 解释）——
+    /// 轴名撞保留名（如 sheet）也在此，由装配层 fail-fast 拒绝。
     pub generic_axes: Vec<(String, &'static oj_plugin_ffi::GenericVtable)>,
     /// init 前探测的声明配置段键（oj_plugin_config_key；旧插件 None）。
     pub config_key: Option<String>,
