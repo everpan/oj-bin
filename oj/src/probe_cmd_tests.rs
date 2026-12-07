@@ -174,13 +174,35 @@ fn probe_bundle_import_passes() {
     assert!(o.metrics["cold_load_ms"].as_u64().is_some());
 }
 
-/// probe-worker：roundtrip / budget(kind=budget) / overweight 拒 / 死后名额释放 四腿。
+/// probe-worker 原 4 腿（roundtrip / budget(kind=budget) / overweight 拒 / 死后
+/// 名额释放）：直调 worker_base_legs——不串 T6 新腿（两腿各自独立直调，见下），
+/// 本用例保持秒级（否则整探针测试被迫 10s+）。
 #[test]
 fn probe_worker_legs_pass() {
-    let o = probe_worker();
-    assert_eq!(o.verdict, Verdict::Pass, "detail={}", o.detail);
-    assert_eq!(o.metrics["legs_passed"], 4);
-    assert_eq!(o.metrics["live_after"], 0);
+    match worker_base_legs() {
+        Ok((failed, budget_ms, live_after)) => {
+            assert!(failed.is_empty(), "failed legs: {failed:?}");
+            assert!(budget_ms > 0, "budget 腿应实测耗时: {budget_ms}");
+            assert_eq!(live_after, 0, "死后名额应归零");
+        }
+        Err(e) => panic!("worker base legs: {e}"),
+    }
+}
+
+/// T6 OOM 回收腿直调（spec §5.1 冻结验收）：64MiB heap worker 投递深爬升 →
+/// 工单落 Err(kind=oom) → 名额释放 → 同 manager 可再 spawn；主进程存活 =
+/// 本用例返回本身（任何 panic 即 fail）。
+#[test]
+fn probe_worker_oom_leg() {
+    worker_oom_leg().unwrap_or_else(|e| panic!("oom leg: {e}"));
+}
+
+/// T6 主 loop 延迟腿直调（spec §5.1 冻结验收）：10s 紧死循环 worker 期间，
+/// 探针自身 runtime 的 20ms tick 最大延迟 < 500ms。
+#[test]
+fn probe_worker_main_loop_latency_leg() {
+    let ms = worker_latency_leg().unwrap_or_else(|e| panic!("latency leg: {e}"));
+    assert!(ms < 500, "max_tick_ms should stay < 500, got {ms}");
 }
 
 /// probe-budget：100ms 任务级预算杀掉死等 loop_body，注册表 Failed 含 timeout (100ms)。

@@ -351,7 +351,9 @@ pub struct WorkLimits {
     pub max_workers: usize,
     /// 单笔工单看门狗（post 未指定 budget 时的缺省；entry 装载期亦用此自臂）。
     pub budget: Duration,
-    /// 单条消息（载荷或回包）字节上限。
+    /// 单条消息（载荷或回包）字节上限。实际生效的**投递口**闸 =
+    /// min(本值, worker 生效堆限额/2)——heap 50% 前置闸（v0.1.150 P1a，spec §5.1）；
+    /// worker 无生效限额时即本值。
     pub max_message_bytes: u64,
     /// 全部 in-flight 工单字节总上限（slab 记账口径）。
     pub max_slab_bytes: u64,
@@ -460,6 +462,11 @@ struct WorkerCore {
     recv: Arc<RecvBuffer>,
     /// 最近活动时刻（post 与 dispatch 完成各更新一次；sweep_idle 依据）。
     last_active: Mutex<Instant>,
+    /// spawn 链生效堆限额（显式参 → limits.default_heap；worker_main 里更后端的
+    /// stable 回落在生产装配与 default_heap 同源——同一 server.js_heap_limit 注入
+    /// 两处）。heap 50% 前置闸（post overweight 判定）取值处；None = 不限额 →
+    /// 闸仅 max_message_bytes。
+    heap: Option<usize>,
 }
 
 struct WorkerEntry {
@@ -564,6 +571,7 @@ impl WorkerManager {
             slab: Arc::new(WorkSlab::with_cap(self.limits.max_slab_bytes)),
             recv: Arc::new(RecvBuffer::with_cap(self.limits.max_slab_bytes)),
             last_active: Mutex::new(Instant::now()),
+            heap: heap_limit.or(self.limits.default_heap),
         });
         let thread = std::thread::Builder::new()
             .name(format!("oj-worker-{id}"))
@@ -622,8 +630,9 @@ impl WorkerManager {
         }
     }
 
-    /// 投递工单。门禁序：dead → Dead / busy → Busy / 消息超限 → Overweight /
-    /// slab 满 → Overweight（spec：slab 满与消息超限同归 overweight 语义）。
+    /// 投递工单。门禁序：dead → Dead / busy → Busy / 消息超限（heap 50% 前置闸：
+    /// min(max_message_bytes, 生效堆/2)）→ Overweight / slab 满 → Overweight
+    /// （spec：slab 满与消息超限同归 overweight 语义）。
     /// busy 先置位再入队（杜绝「worker 先清位、post 后置位」的丢位竞态）。
     pub fn post(
         &self,
@@ -645,15 +654,20 @@ impl WorkerManager {
         {
             return Err(PostError::Busy);
         }
+        // heap 50% 前置闸（v0.1.150 P1a，spec §5.1）：判定阈值 =
+        // min(max_message_bytes, 生效堆/2)——消息先于 handler 在堆上爬高，投递口
+        // 前置拦掉一半堆量级；None 限额 → 仅 max_message_bytes。生产缺省
+        // 256MiB/128MiB 下 min 后仍是 128MiB，行为零漂移。
+        let msg_cap = match core.heap {
+            Some(h) => self.limits.max_message_bytes.min(h as u64 / 2),
+            None => self.limits.max_message_bytes,
+        };
         let len = payload_len(&payload);
-        if len > self.limits.max_message_bytes {
+        if len > msg_cap {
             core.busy.store(false, Ordering::SeqCst);
             return Err(PostError::Overweight(env(
                 ErrorKind::Overweight,
-                format!(
-                    "worker message overweight (got={len}, limit={})",
-                    self.limits.max_message_bytes
-                ),
+                format!("worker message overweight (got={len}, limit={msg_cap})"),
             )));
         }
         let seq = core.slab.post(&payload).map_err(|b| {

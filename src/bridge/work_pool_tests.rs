@@ -1231,3 +1231,106 @@ async fn js_post_after_terminate_reports_terminated() {
     );
     mgr.shutdown_join();
 }
+
+// ===== T6（v0.1.150 P1a）：heap 50% 前置闸（spec §5.1）=====
+
+/// heap 64MiB + msg 缺省 128MiB → 闸 = min(128MiB, 64MiB/2) = 32MiB：40MiB 消息
+/// 被拒 overweight，limit 数字 = 实际生效的 min 值（33554432）；worker 不受伤可续收。
+#[tokio::test(flavor = "current_thread")]
+async fn heap_half_gate_blocks_early() {
+    let mgr = WorkerManager::new(
+        make_bridge(),
+        work_limits(2000, 60_000, 128 * 1024 * 1024, 2),
+    );
+    let entry = write_entry(ECHO_ENTRY);
+    // 显式 heap 限额 spawn（spawn_worker 助手钉死 None，这里直调持锁）。
+    let id = {
+        let _g = crate::bridge::transpile::TRANSPILE_TEST_LOCK
+            .lock()
+            .unwrap();
+        mgr.spawn(&entry, Some(64 * 1024 * 1024))
+            .expect("spawn with explicit heap limit")
+    };
+    // 40MiB 载荷 + 4（json null 记账口径）> 32MiB 闸 → 拒（先于 slab/handler）。
+    match mgr.post(id, bin_payload(40 * 1024 * 1024), None) {
+        Err(PostError::Overweight(env)) => {
+            assert_eq!(env.kind, ErrorKind::Overweight);
+            assert!(
+                env.message.contains("got=41943044"),
+                "got 应为载荷实长: {env:?}"
+            );
+            assert!(
+                env.message.contains("limit=33554432"),
+                "limit 应为生效的 min(msg, heap/2) 值: {env:?}"
+            );
+        }
+        other => panic!("expected Overweight at heap/2 gate, got {other:?}"),
+    }
+    // 闸只拦投递口：worker 未受伤，小消息照常往返。
+    let ticket = mgr
+        .post(id, json_payload(serde_json::json!({ "x": 1 })), None)
+        .expect("post after gate reject");
+    let reply = within_5s(ticket.result()).await.expect("reply");
+    assert_eq!(reply.json, serde_json::json!({ "echo": 1 }));
+    mgr.shutdown_join();
+}
+
+/// 缺省配置闸不变（钉子）：生产缺省 = heap 256MiB + msg 128MiB →
+/// min(128MiB, 256MiB/2) = 128MiB，与旧判定（仅 msg）逐字节同值——存量零漂移。
+/// WorkCfg 无 heap 键，等比缩小版（÷16）经装配链等价物构造：default_heap=16MiB
+///（生产装配注入 server.js_heap_limit 的同一入口）+ msg=8MiB → 闸 = min(8MiB,
+/// 16MiB/2) = 8MiB——7MiB 过 / 9MiB 拒（limit=8388608），与缺省 127MiB 过 /
+/// 129MiB 拒同构。heap ≥ 2×msg 时 heap/2 不收缩闸值，此即「行为不变」判据本身，
+/// 故本用例实现前后同绿（特征钉，非行为变更测试）。
+#[tokio::test(flavor = "current_thread")]
+async fn default_config_gate_unchanged() {
+    let limits = WorkLimits {
+        default_heap: Some(16 * 1024 * 1024),
+        max_message_bytes: 8 * 1024 * 1024,
+        ..work_limits(2000, 60_000, 8 * 1024 * 1024, 2)
+    };
+    let mgr = WorkerManager::new(make_bridge(), limits);
+    // 小回包 entry（不回显 7MiB 载荷，recv/slab 闸不掺和本用例的判定）。
+    let entry = write_entry(
+        "globalThis.onmessage = (e) => { void e.message; postMessage({ ok: true }); };",
+    );
+    let id = spawn_worker(&mgr, &entry); // spawn(None) → default_heap 16MiB 生效
+    // 7MiB < 8MiB 闸：过并往返。
+    let ticket = mgr
+        .post(id, bin_payload(7 * 1024 * 1024 - 4), None)
+        .expect("7MiB below default gate should pass");
+    let reply = within_5s(ticket.result()).await.expect("reply");
+    assert_eq!(reply.json, serde_json::json!({ "ok": true }));
+    // 9MiB > 8MiB 闸：拒，limit = 生效 min 值 8388608。回包路由先于 busy 释放
+    //（op_work_reply 在 dispatch 内 complete，busy 在循环尾清位）——有界 Busy
+    // 重试（reply_wins_over_handler_error 先例），钉「闸值」不钉时点。
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match mgr.post(id, bin_payload(9 * 1024 * 1024), None) {
+            Err(PostError::Overweight(env)) => {
+                assert!(env.message.contains("got=9437188"), "{env:?}");
+                assert!(env.message.contains("limit=8388608"), "{env:?}");
+                break;
+            }
+            Err(PostError::Busy) => {}
+            other => panic!("expected Overweight at default gate, got {other:?}"),
+        }
+        assert!(
+            Instant::now() < deadline,
+            "9MiB post never judged within 5s"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // worker 仍在，可续收（同样绕开 busy 释放窗口）。
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match mgr.post(id, json_payload(serde_json::json!({ "x": 2 })), None) {
+            Ok(_) => break,
+            Err(PostError::Busy) => {}
+            other => panic!("worker should keep serving, got {other:?}"),
+        }
+        assert!(Instant::now() < deadline, "trailing post never accepted");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    mgr.shutdown_join();
+}

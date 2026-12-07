@@ -351,140 +351,290 @@ fn bundle_leg(root: &std::path::Path, file: &std::path::Path) -> Result<(u64, u6
     r.map(|()| (bytes, cold_ms)).map_err(|e| (bytes, e))
 }
 
-// ===== probe-worker：worker isolate 执行体四腿 =====
+// ===== probe-worker：worker isolate 执行体六腿 =====
 
-fn probe_worker() -> ProbeOutcome {
-    let r = off_runtime(|| {
-        let tmp = probe_dir("worker");
-        let _g = TempDirGuard(tmp.clone());
-        let echo = tmp.join("echo.js");
-        let hang = tmp.join("hang.js");
-        (|| -> Result<(Vec<&'static str>, u64, usize), String> {
-            std::fs::write(
-                &echo,
-                "globalThis.onmessage = (e) => { postMessage({ echo: e.message.x }); };\n",
-            )
-            .map_err(|e| format!("write echo entry: {e}"))?;
-            std::fs::write(&hang, "globalThis.onmessage = () => { for (;;) {} };\n")
-                .map_err(|e| format!("write hang entry: {e}"))?;
+/// 原 4 腿（roundtrip / budget / overweight 拒 / 死后名额释放）：抽成独立函数——
+/// probe_worker（ProbeFn）与 probe_worker_legs_pass（不串 T6 新腿、保持秒级）共用。
+/// 返回 (败腿名列表, budget 腿实测毫秒, 名额归零观测值)。
+#[allow(clippy::too_many_lines)]
+fn worker_base_legs() -> Result<(Vec<&'static str>, u64, usize), String> {
+    let tmp = probe_dir("worker");
+    let _g = TempDirGuard(tmp.clone());
+    let echo = tmp.join("echo.js");
+    let hang = tmp.join("hang.js");
+    std::fs::write(
+        &echo,
+        "globalThis.onmessage = (e) => { postMessage({ echo: e.message.x }); };\n",
+    )
+    .map_err(|e| format!("write echo entry: {e}"))?;
+    std::fs::write(&hang, "globalThis.onmessage = () => { for (;;) {} };\n")
+        .map_err(|e| format!("write hang entry: {e}"))?;
 
-            let make = inmemory_make();
-            // 主 manager：默认 limits，但 max_workers 钳到 1——「死后名额释放」腿只有
-            // 在并发上限 1 时才有证明力（>1 时 spawn 成功不能区分名额是否真释放）。
-            let mut limits = WorkLimits::from_cfg(&WorkCfg::default(), None);
-            limits.max_workers = 1;
-            let mgr = WorkerManager::new(make.clone(), limits);
-            // 小消息上限的第二个 manager：overweight 拒绝腿。
-            let small = WorkerManager::new(
-                make,
-                WorkLimits {
-                    max_message_bytes: 16,
-                    ..WorkLimits::from_cfg(&WorkCfg::default(), None)
-                },
+    let make = inmemory_make();
+    // 主 manager：默认 limits，但 max_workers 钳到 1——「死后名额释放」腿只有
+    // 在并发上限 1 时才有证明力（>1 时 spawn 成功不能区分名额是否真释放）。
+    let mut limits = WorkLimits::from_cfg(&WorkCfg::default(), None);
+    limits.max_workers = 1;
+    let mgr = WorkerManager::new(make.clone(), limits);
+    // 小消息上限的第二个 manager：overweight 拒绝腿。
+    let small = WorkerManager::new(
+        make,
+        WorkLimits {
+            max_message_bytes: 16,
+            ..WorkLimits::from_cfg(&WorkCfg::default(), None)
+        },
+    );
+    let rt = probe_runtime();
+    let legs = rt.block_on(async {
+        let mut failed: Vec<&'static str> = Vec::new();
+        // 腿 1 roundtrip：echo 往返。
+        let mut budget_ms = 0u64;
+        match mgr.spawn(&echo, None) {
+            Ok(id) => {
+                let payload = WorkPayload {
+                    json: serde_json::json!({ "x": 1 }),
+                    bytes: None,
+                };
+                match mgr.post(id, payload, None) {
+                    Ok(ticket) => match within_5s(ticket.result()).await {
+                        Ok(reply) if reply.json["echo"] == 1 => {}
+                        _ => failed.push("roundtrip"),
+                    },
+                    Err(_) => failed.push("roundtrip: post 拒"),
+                }
+                mgr.terminate(id);
+            }
+            Err(_) => failed.push("roundtrip: spawn"),
+        }
+        // 腿 2 budget：死循环 entry 按 300ms 任务级预算杀，信封 kind=budget。
+        match mgr.spawn(&hang, None) {
+            Ok(id) => {
+                let t0 = Instant::now();
+                let payload = WorkPayload {
+                    json: serde_json::Value::Null,
+                    bytes: None,
+                };
+                match mgr.post(id, payload, Some(Duration::from_millis(300))) {
+                    Ok(ticket) => match within_5s(ticket.result()).await {
+                        Err(env) if env.kind == ErrorKind::Budget => {
+                            budget_ms = t0.elapsed().as_millis() as u64;
+                        }
+                        _ => failed.push("budget(kind!=budget)"),
+                    },
+                    Err(_) => failed.push("budget: post 拒"),
+                }
+                mgr.terminate(id);
+            }
+            Err(_) => failed.push("budget: spawn"),
+        }
+        // 腿 3 overweight：100 字节载荷 > 16 字节上限 → post 拒 Overweight。
+        match small.spawn(&echo, None) {
+            Ok(id) => {
+                let big = WorkPayload {
+                    json: serde_json::Value::Null,
+                    bytes: Some(vec![0u8; 100]),
+                };
+                match small.post(id, big, None) {
+                    Err(PostError::Overweight(env)) if env.kind == ErrorKind::Overweight => {}
+                    _ => failed.push("overweight(未被拒)"),
+                }
+                small.terminate(id);
+            }
+            Err(_) => failed.push("overweight: spawn"),
+        }
+        // 腿 4 死后名额释放：budget 腿杀掉的 worker 名额归零（deadline 轮询），
+        // 同 manager 再 spawn 成功。live_after 钉在轮询点（respawn 只为证明名额
+        // 可再取用，随后 terminate 收场）。
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while mgr.live() > 0 {
+            assert!(
+                Instant::now() < deadline,
+                "probe: worker slot not freed within 5s"
             );
-            let rt = probe_runtime();
-            let legs = rt.block_on(async {
-                let mut failed: Vec<&'static str> = Vec::new();
-                // 腿 1 roundtrip：echo 往返。
-                let mut budget_ms = 0u64;
-                match mgr.spawn(&echo, None) {
-                    Ok(id) => {
-                        let payload = WorkPayload {
-                            json: serde_json::json!({ "x": 1 }),
-                            bytes: None,
-                        };
-                        match mgr.post(id, payload, None) {
-                            Ok(ticket) => match within_5s(ticket.result()).await {
-                                Ok(reply) if reply.json["echo"] == 1 => {}
-                                _ => failed.push("roundtrip"),
-                            },
-                            Err(_) => failed.push("roundtrip: post 拒"),
-                        }
-                        mgr.terminate(id);
-                    }
-                    Err(_) => failed.push("roundtrip: spawn"),
-                }
-                // 腿 2 budget：死循环 entry 按 300ms 任务级预算杀，信封 kind=budget。
-                match mgr.spawn(&hang, None) {
-                    Ok(id) => {
-                        let t0 = Instant::now();
-                        let payload = WorkPayload {
-                            json: serde_json::Value::Null,
-                            bytes: None,
-                        };
-                        match mgr.post(id, payload, Some(Duration::from_millis(300))) {
-                            Ok(ticket) => match within_5s(ticket.result()).await {
-                                Err(env) if env.kind == ErrorKind::Budget => {
-                                    budget_ms = t0.elapsed().as_millis() as u64;
-                                }
-                                _ => failed.push("budget(kind!=budget)"),
-                            },
-                            Err(_) => failed.push("budget: post 拒"),
-                        }
-                        mgr.terminate(id);
-                    }
-                    Err(_) => failed.push("budget: spawn"),
-                }
-                // 腿 3 overweight：100 字节载荷 > 16 字节上限 → post 拒 Overweight。
-                match small.spawn(&echo, None) {
-                    Ok(id) => {
-                        let big = WorkPayload {
-                            json: serde_json::Value::Null,
-                            bytes: Some(vec![0u8; 100]),
-                        };
-                        match small.post(id, big, None) {
-                            Err(PostError::Overweight(env))
-                                if env.kind == ErrorKind::Overweight => {}
-                            _ => failed.push("overweight(未被拒)"),
-                        }
-                        small.terminate(id);
-                    }
-                    Err(_) => failed.push("overweight: spawn"),
-                }
-                // 腿 4 死后名额释放：budget 腿杀掉的 worker 名额归零（deadline 轮询），
-                // 同 manager 再 spawn 成功。live_after 钉在轮询点（respawn 只为证明名额
-                // 可再取用，随后 terminate 收场）。
-                let deadline = Instant::now() + Duration::from_secs(5);
-                while mgr.live() > 0 {
-                    assert!(
-                        Instant::now() < deadline,
-                        "probe: worker slot not freed within 5s"
-                    );
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                let live_after = mgr.live();
-                if let Ok(id) = mgr.spawn(&echo, None) {
-                    mgr.terminate(id);
-                } else {
-                    failed.push("reslot: respawn 失败");
-                }
-                (failed, budget_ms, live_after)
-            });
-            mgr.shutdown_join();
-            small.shutdown_join();
-            drop(rt);
-            Ok(legs)
-        })()
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let live_after = mgr.live();
+        if let Ok(id) = mgr.spawn(&echo, None) {
+            mgr.terminate(id);
+        } else {
+            failed.push("reslot: respawn 失败");
+        }
+        (failed, budget_ms, live_after)
     });
-    let (failed, budget_ms, live_after) = match r {
+    mgr.shutdown_join();
+    small.shutdown_join();
+    drop(rt);
+    Ok(legs)
+}
+
+/// 腿 5 OOM 回收（spec §5.1 冻结验收，v0.1.150 P1a T6）：64MiB heap worker 投递
+/// ~200MiB 逻辑体积的**逐笔小分配**爬升（每步一个新数组对象，不赌单笔巨型分配——
+/// runtime.rs 已知边界：单个 > 限额的分配可能 FatalProcessOutOfMemory）→
+/// near-heap-limit 回调 terminate → 工单落 Err(kind=oom) → isolate 丢弃、名额
+/// 释放 → 同 manager 再 spawn 成功。主进程存活 = 本腿返回本身（panic 即 fail）。
+fn worker_oom_leg() -> Result<(), String> {
+    let tmp = probe_dir("worker-oom");
+    let _g = TempDirGuard(tmp.clone());
+    let bloat = tmp.join("bloat.js");
+    std::fs::write(
+        &bloat,
+        "globalThis.onmessage = () => { const a = []; for (let i = 0; i < 5000000; i++) { a.push([i, i + 1]); } postMessage({ len: a.length }); };\n",
+    )
+    .map_err(|e| format!("write bloat entry: {e}"))?;
+    let echo = tmp.join("echo.js");
+    std::fs::write(
+        &echo,
+        "globalThis.onmessage = (e) => { postMessage({ echo: e.message.x }); };\n",
+    )
+    .map_err(|e| format!("write echo entry: {e}"))?;
+    let mut limits = WorkLimits::from_cfg(&WorkCfg::default(), None);
+    // 名额上限 1：「再 spawn 成功」才是名额已释放的证明。
+    limits.max_workers = 1;
+    let mgr = WorkerManager::new(inmemory_make(), limits);
+    let rt = probe_runtime();
+    let mut outcome = rt.block_on(async {
+        let id = mgr
+            .spawn(&bloat, Some(64 * 1024 * 1024))
+            .map_err(|e| format!("spawn: {e}"))?;
+        let payload = WorkPayload {
+            json: serde_json::json!({ "x": 0 }),
+            bytes: None,
+        };
+        // 10s per-post 预算兜底：OOM 未及触发时以 kind=budget 显式失败（不悬挂）。
+        let ticket = mgr
+            .post(id, payload, Some(Duration::from_secs(10)))
+            .map_err(|e| format!("post: {e}"))?;
+        let env = match within_5s(ticket.result()).await {
+            Err(env) => env,
+            Ok(reply) => return Err(format!("expected oom envelope, got ok: {:?}", reply.json)),
+        };
+        if env.kind != ErrorKind::Oom {
+            return Err(format!("kind != oom: {env:?}"));
+        }
+        Ok(())
+    });
+    // isolate 丢弃 → 名额释放（deadline 轮询）；同 manager 再 spawn 成功。
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while mgr.live() > 0 {
+        if Instant::now() >= deadline {
+            outcome = Err("oom slot not freed within 5s".into());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if outcome.is_ok() {
+        match mgr.spawn(&echo, None) {
+            Ok(id) => mgr.terminate(id),
+            Err(e) => outcome = Err(format!("respawn after oom: {e}")),
+        }
+    }
+    mgr.shutdown_join();
+    drop(rt);
+    outcome
+}
+
+/// 腿 6 主 loop 延迟（spec §5.1 冻结验收）：10s 紧死循环 worker（per-post budget
+/// 15s 兜底）独占自己的线程与 isolate 期间，探针自身 runtime 以 20ms 间隔 tick 计
+/// 最大 tick 延迟——worker 忙不得拖慢主 loop；10s 后 terminate 收场。返回
+/// max_tick_ms（verdict 判据 max_tick_ms < 500 由 probe_worker / 直调测试裁定）。
+fn worker_latency_leg() -> Result<u64, String> {
+    let tmp = probe_dir("worker-latency");
+    let _g = TempDirGuard(tmp.clone());
+    let hang = tmp.join("hang.js");
+    std::fs::write(&hang, "globalThis.onmessage = () => { for (;;) {} };\n")
+        .map_err(|e| format!("write hang entry: {e}"))?;
+    let mut limits = WorkLimits::from_cfg(&WorkCfg::default(), None);
+    limits.max_workers = 1;
+    let mgr = WorkerManager::new(inmemory_make(), limits);
+    let rt = probe_runtime();
+    let r = rt.block_on(async {
+        let id = mgr.spawn(&hang, None).map_err(|e| format!("spawn: {e}"))?;
+        let payload = WorkPayload {
+            json: serde_json::Value::Null,
+            bytes: None,
+        };
+        let ticket = mgr
+            .post(id, payload, Some(Duration::from_secs(15)))
+            .map_err(|e| format!("post: {e}"))?;
+        let mut max_tick = 0u64;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            let t0 = Instant::now();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let ms = t0.elapsed().as_millis() as u64;
+            if ms > max_tick {
+                max_tick = ms;
+            }
+        }
+        // 收场：跨线程 terminate 忙者即时收敛（终审#4 同路径），ticket Drop =
+        // mark_cancel（已完成槽位 no-op）。
+        mgr.terminate(id);
+        drop(ticket);
+        Ok(max_tick)
+    });
+    mgr.shutdown_join();
+    drop(rt);
+    r
+}
+
+/// 六腿聚合（败腿名列表 / budget 腿实测 ms / 名额归零观测 / 主 loop max_tick_ms /
+/// 败腿明细）。
+type WorkerProbeLegs = (Vec<&'static str>, u64, usize, Option<u64>, Vec<String>);
+
+/// ProbeFn：base 4 腿 + T6 两腿（spec §5.1 验收），共 6 腿。新腿是独立腿函数
+/// （自管 manager/rt/临时目录），可被 probe_cmd_tests 直调。
+fn probe_worker() -> ProbeOutcome {
+    let r = off_runtime(|| -> Result<WorkerProbeLegs, String> {
+        let (mut failed, budget_ms, live_after) = worker_base_legs()?;
+        let mut details: Vec<String> = Vec::new();
+        if let Err(e) = worker_oom_leg() {
+            failed.push("oom");
+            details.push(format!("oom: {e}"));
+        }
+        let max_tick_ms = match worker_latency_leg() {
+            Ok(ms) if ms < 500 => Some(ms),
+            Ok(ms) => {
+                failed.push("latency");
+                details.push(format!("latency: max_tick_ms={ms} (>=500)"));
+                None
+            }
+            Err(e) => {
+                failed.push("latency");
+                details.push(format!("latency: {e}"));
+                None
+            }
+        };
+        Ok((failed, budget_ms, live_after, max_tick_ms, details))
+    });
+    let (failed, budget_ms, live_after, max_tick_ms, details) = match r {
         Ok(Ok(v)) => v,
         Ok(Err(e)) => return ProbeOutcome::fail(serde_json::json!({}), e),
         // off_runtime Err = 探针线程 panic（挂死护栏 assert 等）→ fail verdict。
         Err(e) => return ProbeOutcome::fail(serde_json::json!({}), e),
     };
-    let legs_passed = 4 - failed.len();
+    let legs_passed = 6 - failed.len();
     let metrics = serde_json::json!({
         "legs_passed": legs_passed,
         "budget_ms": budget_ms,
         "live_after": live_after,
+        "max_tick_ms": max_tick_ms,
     });
     if failed.is_empty() {
         ProbeOutcome::pass(
             metrics,
-            "4/4 legs：roundtrip / budget(kind=budget) / overweight 拒 / 死后名额释放",
+            format!(
+                "6/6 legs：roundtrip / budget(kind=budget) / overweight 拒 / 死后名额释放 / \
+                 OOM 回收(kind=oom) / 主 loop 延迟(max_tick_ms={}<500)",
+                max_tick_ms.unwrap_or(0)
+            ),
         )
     } else {
-        ProbeOutcome::fail(metrics, format!("failed legs: {}", failed.join(", ")))
+        let mut d = format!("failed legs: {}", failed.join(", "));
+        for e in &details {
+            d.push_str("; ");
+            d.push_str(e);
+        }
+        ProbeOutcome::fail(metrics, d)
     }
 }
 

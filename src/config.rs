@@ -1421,7 +1421,10 @@ pub struct WorkCfg {
     pub max_workers: usize,
     /// 单笔工单看门狗（毫秒），到期强杀（信封 kind = terminated）。
     pub budget_ms: u64,
-    /// 单条消息（载荷或回包）字节上限（信封 kind = overweight）。
+    /// 单条消息（载荷或回包）字节上限（信封 kind = overweight）。实际生效的
+    /// 投递口闸 = min(本值, worker 生效堆限额/2)——heap 50% 前置闸（v0.1.150 P1a，
+    /// spec §5.1）：worker 无生效限额时即本值；缺省 128MiB 恰为缺省堆 256MiB 之半，
+    /// 行为不变。
     pub max_message_bytes: u64,
     /// 全部 in-flight 工单字节总上限（WorkSlab 记账口径，见 bridge::work_pool）。
     pub max_slab_bytes: u64,
