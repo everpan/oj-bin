@@ -282,9 +282,19 @@ fn probe_cdp_skips_without_resolved_path() {
 }
 
 /// 有 Chrome 的机器上（本仓 CI 之外的本机）probe-cdp 全过 + metrics 三键；无 Chrome
-/// 的机器上 verdict 必为 skip（skip 管道真值——任何环境都不 fail）。
+/// 的机器上 verdict 必为 skip（skip 管道真值——任何环境都不 fail）。真 Chrome 五腿
+/// 不进默认测试面（评审 R1 门控纪律）：`#[ignore]` + `OJ_TEST_CHROME=1` 门。
 #[test]
+#[ignore = "真 Chrome 探针腿：OJ_TEST_CHROME=1 时 cargo test --release -p oj --lib -- --ignored"]
 fn probe_cdp_verdict_never_fail() {
+    if std::env::var("OJ_TEST_CHROME")
+        .ok()
+        .filter(|s| s == "1")
+        .is_none()
+    {
+        eprintln!("skip: OJ_TEST_CHROME=1 未设（CI 无 Chrome 不红）");
+        return;
+    }
     // 走真门面（probe_cdp → 解析路径 → skip 或五腿），不复制解析逻辑。
     let o = probe_cdp();
     if find_chrome().is_none() {
@@ -296,7 +306,7 @@ fn probe_cdp_verdict_never_fail() {
         );
     } else {
         assert_eq!(o.verdict, Verdict::Pass, "detail={}", o.detail);
-        assert_eq!(o.metrics["targets_leaked"], 0);
+        assert_eq!(o.metrics["legs_failed"], 0);
         assert!(
             o.metrics["pdf_bytes"].as_u64().unwrap_or(0) > 4,
             "pdf_bytes={:?}",

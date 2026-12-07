@@ -684,10 +684,14 @@ impl ChromeManager {
         // 父进程侧收回子进程两端并 drop（= close），杜绝泄漏副本。
         drop(unsafe { std::fs::File::from_raw_fd(fd3_src) });
         drop(unsafe { std::fs::File::from_raw_fd(fd4_src) });
-        unix_pipe::set_nonblocking(&host_write)
-            .map_err(|e| ChromeError::Launch(format!("nonblock write end: {e}")))?;
-        unix_pipe::set_nonblocking(&host_read)
-            .map_err(|e| ChromeError::Launch(format!("nonblock read end: {e}")))?;
+        let nonblock = unix_pipe::set_nonblocking(&host_write)
+            .and_then(|()| unix_pipe::set_nonblocking(&host_read));
+        if let Err(e) = nonblock {
+            // 同形孤儿击杀（评审 R1）：早退前不留常驻 Chrome。
+            kill_group(pid);
+            let _ = child.wait();
+            return Err(ChromeError::Launch(format!("nonblock: {e}")));
+        }
         if let Some(stderr) = child.stderr.take() {
             spawn_stderr_tail(stderr, tail2);
         }
@@ -735,35 +739,53 @@ impl ChromeManager {
         };
         let (tx, rx) = std::sync::mpsc::sync_channel::<Result<String, String>>(1);
         std::thread::Builder::new()
-            .name("oj-chrome-wsurl".into())
+            .name("oj-chrome-stderr".into())
             .spawn(move || {
                 use std::io::BufRead;
                 let reader = std::io::BufReader::new(stderr);
                 let mut last = String::new();
+                let mut found = false;
                 for line in reader.lines() {
                     match line {
                         Ok(l) => {
+                            if found {
+                                continue; // URL 已回执：只续排空（评审 R1——stderr 64KiB
+                                // 内核缓冲无人读会反向阻塞 Chrome 冻结全部 rpc）
+                            }
                             if let Some(url) = l.trim().strip_prefix("DevTools listening on ") {
                                 let _ = tx.send(Ok(url.trim().to_string()));
-                                return;
+                                found = true;
+                                continue;
                             }
                             last = l;
                         }
                         Err(e) => {
-                            let _ = tx.send(Err(format!("stderr read: {e}")));
+                            if !found {
+                                let _ = tx.send(Err(format!("stderr read: {e}")));
+                            }
                             return;
                         }
                     }
                 }
-                let _ = tx.send(Err(format!(
-                    "chrome exited before DevTools listening (last stderr: {last})"
-                )));
+                if !found {
+                    let _ = tx.send(Err(format!(
+                        "chrome exited before DevTools listening (last stderr: {last})"
+                    )));
+                }
             })
             .map_err(|e| ChromeError::Launch(format!("stderr thread: {e}")))?;
-        let url = rx
-            .recv_timeout(Duration::from_secs(15))
-            .map_err(|_| ChromeError::Launch("chrome: DevTools listening not seen in 15s".into()))?
-            .map_err(ChromeError::Launch)?;
+        let url = match rx.recv_timeout(Duration::from_secs(15)) {
+            Ok(r) => r.map_err(ChromeError::Launch)?,
+            // 启动超时孤儿击杀（评审 R1）：child 尚未移交，先杀组再收尸——不留常驻 Chrome。
+            Err(_) => {
+                kill_group(pid);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(ChromeError::Launch(
+                    "chrome: DevTools listening not seen in 15s".into(),
+                ));
+            }
+        };
         self.register_instance(inst, pid);
         #[cfg(not(unix))]
         {
@@ -1425,14 +1447,26 @@ async fn send_raw(core: &Core, inst: u64, msg: &str) -> Result<(), String> {
     r
 }
 
+/// 单次写操作上界：Chrome 存活但不读 fd3 时 pipe writable() 永不就绪，泵单写者
+/// 会被拖死（shutdown_join 挂死）——超时即 Err → fail_instance 走既有 funnel 杀组解封。
+const WRITE_DEADLINE: Duration = Duration::from_secs(30);
+
 async fn write_half(w: &mut WriteHalf, msg: &str) -> Result<(), String> {
     match w {
         #[cfg(unix)]
         WriteHalf::Pipe(afd) => {
             let mut data = msg.as_bytes().to_vec();
             data.push(0);
+            let t0 = Instant::now();
             while !data.is_empty() {
-                let mut guard = afd.writable().await.map_err(|e| e.to_string())?;
+                let budget = WRITE_DEADLINE.saturating_sub(t0.elapsed());
+                if budget.is_zero() {
+                    return Err("chrome: pipe write timed out".into());
+                }
+                let mut guard = tokio::time::timeout(budget, afd.writable())
+                    .await
+                    .map_err(|_| "chrome: pipe write timed out".to_string())?
+                    .map_err(|e| e.to_string())?;
                 match guard.try_io(|inner| {
                     let mut f = inner.get_ref();
                     f.write(&data)
@@ -1449,11 +1483,13 @@ async fn write_half(w: &mut WriteHalf, msg: &str) -> Result<(), String> {
         }
         WriteHalf::Port(sink) => {
             use futures::SinkExt;
-            sink.send(tokio_tungstenite::tungstenite::Message::text(
+            let send = sink.send(tokio_tungstenite::tungstenite::Message::text(
                 msg.to_string(),
-            ))
-            .await
-            .map_err(|e| e.to_string())
+            ));
+            tokio::time::timeout(WRITE_DEADLINE, send)
+                .await
+                .map_err(|_| "chrome: ws write timed out".to_string())?
+                .map_err(|e| e.to_string())
         }
     }
 }

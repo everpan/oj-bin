@@ -1293,7 +1293,7 @@ fn cdp_leg(path: Option<String>, mut cfg: ChromeCfg) -> ProbeOutcome {
     let metrics = serde_json::json!({
         "transport": transport,
         "pdf_bytes": pdf_bytes,
-        "targets_leaked": usize::from(!failed.is_empty()),
+        "legs_failed": failed.len(),
     });
     if failed.is_empty() {
         ProbeOutcome::pass(
