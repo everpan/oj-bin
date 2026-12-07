@@ -267,3 +267,49 @@ fn probe_defs_registry_six_probes() {
         ]
     );
 }
+
+// ===== probe-cdp（v0.1.153 P4 T1：函数体 + skip 管道首次真用；T3 注册 probe_defs）=====
+
+/// 无解析路径（None）→ skip verdict + detail 说明 CHROME_PATH/chrome.path（skip
+/// 管道契约：不占 pass/fail，退出码 3 或 --allow-missing 豁免后 0——由 runner 层
+/// 既有用例覆盖）。不经 env，全机确定性。
+#[test]
+fn probe_cdp_skips_without_resolved_path() {
+    let o = cdp_leg(None, ChromeCfg::default());
+    assert_eq!(o.verdict, Verdict::Skip, "detail={}", o.detail);
+    assert!(o.detail.contains("CHROME_PATH"), "detail={}", o.detail);
+    assert_eq!(o.metrics, serde_json::json!({}), "skip 无量测值");
+}
+
+/// 有 Chrome 的机器上（本仓 CI 之外的本机）probe-cdp 全过 + metrics 三键；无 Chrome
+/// 的机器上 verdict 必为 skip（skip 管道真值——任何环境都不 fail）。
+#[test]
+fn probe_cdp_verdict_never_fail() {
+    // 走真门面（probe_cdp → 解析路径 → skip 或五腿），不复制解析逻辑。
+    let o = probe_cdp();
+    if find_chrome().is_none() {
+        assert_eq!(
+            o.verdict,
+            Verdict::Skip,
+            "无 Chrome 环境必须 skip: {}",
+            o.detail
+        );
+    } else {
+        assert_eq!(o.verdict, Verdict::Pass, "detail={}", o.detail);
+        assert_eq!(o.metrics["targets_leaked"], 0);
+        assert!(
+            o.metrics["pdf_bytes"].as_u64().unwrap_or(0) > 4,
+            "pdf_bytes={:?}",
+            o.metrics["pdf_bytes"]
+        );
+    }
+}
+
+/// probe_defs 注册表不动（wasm/channel 六探针仍注册态；cdp 函数体 T3 注册——
+/// 第七位注册时本断言同步 +1）。
+#[test]
+fn probe_defs_registry_six_probes_unchanged_after_cdp_body() {
+    let names: Vec<&str> = probe_defs().iter().map(|(n, _)| *n).collect();
+    assert_eq!(names.len(), 6);
+    assert!(!names.contains(&"cdp"), "cdp 未注册（T3）");
+}

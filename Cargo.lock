@@ -4316,7 +4316,7 @@ dependencies = [
 
 [[package]]
 name = "oj"
-version = "0.1.152"
+version = "0.1.153"
 dependencies = [
  "async-trait",
  "axum",

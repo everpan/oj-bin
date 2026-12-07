@@ -16,6 +16,49 @@
 
 详见 `docs/devkit/README.md`「版本同步要求」。
 
+## v0.1.153（未发布，未打标签）
+
+**P4 框架侧·一期（计划 `docs/superpowers/plans/2026-12-08-p4-cdp.md` Task 1；
+`chrome.*` JS 全局与 `chrome:` config 接线在 Task 2，本节随 Task 3 收口补全）**：
+
+- CDP 客户端底座 `src/bridge/cdp.rs`（REQ-U7a）：双通道传输——unix 主路径
+  `--remote-debugging-pipe`（fd3=宿主写命令 / fd4=Chrome 写协议消息，`pre_exec`
+  dup2，父进程死则 Chrome 读到 EOF 自杀；**帧语义经真 Chrome 冒烟核实：逐条
+  JSON 文本 + NUL（0x00）分隔，无长度前缀**——Chromium `devtools_pipe_handler.cc`
+  ASCIIZ 模式逐字节扫描 0u 分段，两侧对称）；`portMode`/非 unix 落
+  `--remote-debugging-port=0`（stderr 解析 `DevTools listening on ws://…` →
+  tokio-tungstenite，每条 text 帧即完整 JSON，归一化补 NUL 进同一增量解析器）。
+  专属泵线程（own current_thread runtime，空闲停靠 = tokio mpsc recv）进程级单例；
+  pending 表 FfiGuard 语义（awaiter drop = 取消标记，pump 迟到写结果 = no-op 并
+  回收槽位；实例级死亡 funnel 只落该实例的 pending，并发实例不互踩）；Chrome 进程
+  `process_group(0)` + 显式 `kill(-pgid, SIGKILL)` + waitpid 收尸。
+- `ChromeManager` API（T2 依赖冻结）：`new(cfg, root)` / `launch` / `navigate` /
+  `evaluate`（`EvalOutcome` = JSON 值 + 异常形态区分）/ `print_to_pdf` /
+  `set_script_execution_disabled` / `close_target` / `shutdown_join`；错误
+  `ChromeError::{NoChrome, Launch, Transport, Timeout, PayloadOverLimit{got,limit},
+  TargetClosed}`（NoChrome 冻结文案 `chrome: no Chrome/Chromium found (set
+  chrome.path or CHROME_PATH)`）。断线/崩溃退避重拉（500ms 起 ×2，最多 3 次）→
+  熔断 `Launch`；profile = serve 生命周期目录下 per-instance 子目录（并发实例共享
+  同一 user-data-dir 会撞 Chrome ProcessSingleton——真 Chrome 实测），spawn 前
+  sweep 上次残留；体积闸：evaluate 返回 > 10MiB、printToPDF 输出 > 256MiB →
+  `PayloadOverLimit`（冻结文案 `chrome: payload exceeds <n>MiB limit`，n = 闸值
+  MiB 数）；sandbox 默认保留（默认参数**不含** `--no-sandbox`，容器场景经
+  `chrome.args` 显式声明——登记在 devkit，随 T3 落）。
+- `probe-cdp` 探针函数体（第七探针，**本版未注册进 `probe_defs`**——Task 3 注册，
+  六探针注册表与本版冒烟均不受影响）：无 Chrome（候选查找落空）→ **skip verdict
+  （exit 3 skip 管道首次真用；detail 说明 set CHROME_PATH/chrome.path，CI 门禁
+  `--allow-missing cdp` 后 0）**；有 Chrome → 五腿 launch → navigate（data: URL）→
+  evaluate("1+1")===2 → `setScriptExecutionDisabled(true)` 后页面脚本失效 →
+  re-enable 恢复（marker 7）→ printToPDF 非空 %PDF → close + shutdown_join。
+  **真 Chrome 冒烟核实的两个边界**：① disable 后 `Runtime.evaluate` 仍可用、页面
+  脚本不执行——失效判定唯页面级 marker 可观测；② `Emulation` 是 per-session 的，
+  同实例导航复用同一 tab 会话（每次换 tab 会静默复位脚本开关）；导航就绪用
+  `document.readyState` 轮询（pipe 通道比事件更稳，不受 `Page.enable` 域缺席影响）。
+- 测试：帧层单元（完整/截断/拼接/损坏/在途超限 + JSON-RPC id 匹配/事件不误伤 +
+  pending 取消无泄漏 + 单实例死亡不牵连 + 体积闸文案逐字）无 Chrome 全跑；真
+  Chrome 集成腿 `#[ignore]` + `OJ_TEST_CHROME=1` 门（五腿 + shutdown 不挂死 +
+  `concurrent_targets_no_crossfire` 两实例并发 evaluate 各自返回）。
+
 ## v0.1.152（未发布）
 
 **P3 接线项 + P1.5 框架侧（计划

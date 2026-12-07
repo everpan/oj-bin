@@ -31,6 +31,7 @@ pub mod blob_meta;
 pub mod broker;
 mod bus;
 pub mod bus_backend;
+pub mod cdp;
 pub mod cert;
 pub mod client_db;
 mod crypto;

@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use deno_core::PollEventLoopOptions;
 use only_js::bridge::blob::registry_with_default;
+use only_js::bridge::cdp::{ChromeCfg, ChromeManager, find_chrome};
 use only_js::bridge::task_pool::{TaskEntry, TaskEventLog, TaskPool, TaskRegistry, TaskStatus};
 use only_js::bridge::work_pool::{
     BridgeMake, ErrorKind, PostError, WorkLimits, WorkPayload, WorkerManager,
@@ -70,6 +71,15 @@ impl ProbeOutcome {
     fn fail(metrics: serde_json::Value, detail: impl Into<String>) -> Self {
         Self {
             verdict: Verdict::Fail,
+            metrics,
+            detail: detail.into(),
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))] // T3 注册 probe-cdp 后解除
+    fn skip(metrics: serde_json::Value, detail: impl Into<String>) -> Self {
+        Self {
+            verdict: Verdict::Skip,
             metrics,
             detail: detail.into(),
         }
@@ -258,6 +268,25 @@ fn off_runtime<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Res
         };
         format!("probe panicked: {msg}")
     })
+}
+
+/// off_runtime 的有界版（进程/外部系统类探针防挂死；真腿成立时等价 off_runtime）。
+/// 超时线程不 join（登记：探针 fail 即 CI 红，泄漏线程随进程退出收场——挂死进程
+/// 本身就是 fail 证据，不赌线程能被回收）。
+#[cfg_attr(not(test), allow(dead_code))] // T3 注册 probe-cdp 后解除
+fn off_runtime_deadline<T: Send + 'static>(
+    secs: u64,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("oj-probe-bounded".into())
+        .spawn(move || {
+            let _ = tx.send(f());
+        })
+        .map_err(|e| format!("spawn probe thread: {e}"))?;
+    rx.recv_timeout(Duration::from_secs(secs))
+        .map_err(|_| format!("probe leg did not settle within {secs}s"))
 }
 
 /// temp 目录清理守卫（含 unwind 路径）：作用域结束 / panic 均尽力 remove_dir_all。
@@ -1215,6 +1244,152 @@ fn probe_channel() -> ProbeOutcome {
     } else {
         ProbeOutcome::fail(metrics, format!("failed legs: {}", failed.join("; ")))
     }
+}
+
+// ===== probe-cdp：CDP 全链路五腿 + 无 Chrome skip（REQ-U7，v0.1.153 P4；
+// T3 注册 probe_defs——本任务交函数体 + skip 管道首次真用）=====
+
+/// 含内联脚本的 data: URL 页面（脚本置 window.__marker=7）——setScriptExecutionDisabled
+/// 的失效判定（真 Chrome 冒烟核实：disable 后 Runtime.evaluate 仍可用、页面脚本不执行，
+/// 唯 marker 可观测）。纯文本 data: URL（无空格/无转义），免 base64 依赖。
+#[cfg_attr(not(test), allow(dead_code))] // T3 注册 probe-cdp 后解除
+fn cdp_marker_page() -> String {
+    "data:text/html,<html><body><script>window.__marker=7</script><p>oj</p></body></html>"
+        .to_string()
+}
+
+/// ProbeFn：无 Chrome（候选查找落空）→ skip（CI 门禁：exit 3 未豁免 / --allow-missing
+/// cdp 后 0）；有 Chrome → 五腿 launch → navigate → evaluate(1+1)===2 → disable 失效
+/// → re-enable 恢复 → printToPDF %PDF → close + shutdown_join。
+#[cfg_attr(not(test), allow(dead_code))] // T3 注册 probe_defs 后解除
+fn probe_cdp() -> ProbeOutcome {
+    let cfg = ChromeCfg::default();
+    let path = cfg.path.clone().or_else(find_chrome);
+    cdp_leg(path, cfg)
+}
+
+/// 探针腿主体（path 可注入：None = 无 Chrome → skip verdict，单测不经 env 钉死）。
+#[cfg_attr(not(test), allow(dead_code))] // T3 注册 probe_defs 后解除
+fn cdp_leg(path: Option<String>, mut cfg: ChromeCfg) -> ProbeOutcome {
+    let Some(path) = path else {
+        return ProbeOutcome::skip(
+            serde_json::json!({}),
+            "no Chrome/Chromium found — set CHROME_PATH (or chrome.path); probe skipped \
+             (CI gate: exit 3 unless --allow-missing cdp)",
+        );
+    };
+    cfg.path = Some(path);
+    let transport = if cfg.port_mode_effective() {
+        "port"
+    } else {
+        "pipe"
+    };
+    let r = off_runtime_deadline(60, move || cdp_legs(cfg));
+    let (pdf_bytes, failed) = match r {
+        Err(e) => (0, vec![e]),
+        Ok(Err(e)) => (0, vec![e]),
+        Ok(Ok((pdf_bytes, failed))) => (pdf_bytes, failed),
+    };
+    let metrics = serde_json::json!({
+        "transport": transport,
+        "pdf_bytes": pdf_bytes,
+        "targets_leaked": usize::from(!failed.is_empty()),
+    });
+    if failed.is_empty() {
+        ProbeOutcome::pass(
+            metrics,
+            "5/5 legs：launch → navigate(data: URL) → evaluate(1+1)===2 → \
+             setScriptExecutionDisabled(true) 后页面脚本失效（marker undefined）→ \
+             re-enable 恢复（marker 7）→ printToPDF %PDF → close + shutdown_join",
+        )
+    } else {
+        ProbeOutcome::fail(metrics, format!("failed legs: {}", failed.join("; ")))
+    }
+}
+
+/// 五腿聚合（marker_page 腿内三过导航共享一个 Chrome 实例）。返回 (pdf 字节数, 败腿)。
+#[cfg_attr(not(test), allow(dead_code))] // T3 注册 probe_defs 后解除
+fn cdp_legs(cfg: ChromeCfg) -> Result<(u64, Vec<String>), String> {
+    let root = probe_dir("cdp");
+    let _g = TempDirGuard(root.clone());
+    let mgr = ChromeManager::new(cfg, root);
+    let mut failed: Vec<String> = Vec::new();
+    let id = mgr
+        .launch()
+        .map_err(|e| format!("launch: {e}"))
+        .inspect_err(|_| {
+            mgr.shutdown_join();
+        })?;
+    let mut pdf_bytes = 0u64;
+    let mut leg = |name: &'static str, r: Result<(), String>| {
+        if let Err(e) = r {
+            failed.push(format!("{name}: {e}"));
+        }
+    };
+    // 腿 1+2：launch（上面）+ navigate（data: URL，内联脚本置 marker）。
+    leg(
+        "navigate",
+        mgr.navigate(id, &cdp_marker_page())
+            .map_err(|e| e.to_string()),
+    );
+    // 腿 3：evaluate("1+1") === 2。
+    leg(
+        "evaluate",
+        (|| -> Result<(), String> {
+            let out = mgr
+                .evaluate(id, "1+1", Duration::from_secs(5))
+                .map_err(|e| e.to_string())?;
+            if out.value != 2 {
+                return Err(format!("1+1 != 2: {}", out.value));
+            }
+            Ok(())
+        })(),
+    );
+    // 腿 4：disable → 页面脚本失效（marker undefined）。
+    leg(
+        "script_disabled",
+        (|| -> Result<(), String> {
+            mgr.set_script_execution_disabled(id, true)
+                .map_err(|e| e.to_string())?;
+            mgr.navigate(id, &cdp_marker_page())
+                .map_err(|e| e.to_string())?;
+            let out = mgr
+                .evaluate(id, "window.__marker", Duration::from_secs(5))
+                .map_err(|e| e.to_string())?;
+            if out.value != serde_json::Value::Null {
+                return Err(format!("marker 应 undefined（脚本未失效）: {}", out.value));
+            }
+            mgr.set_script_execution_disabled(id, false)
+                .map_err(|e| e.to_string())?;
+            mgr.navigate(id, &cdp_marker_page())
+                .map_err(|e| e.to_string())?;
+            let out = mgr
+                .evaluate(id, "window.__marker", Duration::from_secs(5))
+                .map_err(|e| e.to_string())?;
+            if out.value != 7 {
+                return Err(format!("re-enable 后 marker 应为 7: {}", out.value));
+            }
+            Ok(())
+        })(),
+    );
+    // 腿 5：printToPDF 非空 %PDF 头。
+    leg(
+        "print_to_pdf",
+        (|| -> Result<(), String> {
+            let pdf = mgr
+                .print_to_pdf(id, serde_json::json!({}))
+                .map_err(|e| e.to_string())?;
+            if !pdf.starts_with(b"%PDF") {
+                return Err(format!("pdf header: {:?}", &pdf[..pdf.len().min(4)]));
+            }
+            pdf_bytes = pdf.len() as u64;
+            Ok(())
+        })(),
+    );
+    // 收场：close + shutdown_join（不挂死；失败记入败腿）。
+    leg("close", mgr.close_target(id).map_err(|e| e.to_string()));
+    mgr.shutdown_join();
+    Ok((pdf_bytes, failed))
 }
 
 #[cfg(test)]
