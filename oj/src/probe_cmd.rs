@@ -85,6 +85,7 @@ pub fn probe_defs() -> Vec<(&'static str, ProbeFn)> {
         ("worker", probe_worker as ProbeFn),
         ("budget", probe_budget as ProbeFn),
         ("nodecompat", probe_nodecompat as ProbeFn),
+        ("wasm", probe_wasm as ProbeFn),
     ]
 }
 
@@ -945,6 +946,106 @@ const NC_PROBE_JS: &str = r#"(async () => {
   }
 })().catch((e) => json.fail(1, String(e && e.message || e)));
 "#;
+
+// ===== probe-wasm：V8 内建 WebAssembly 装载/实例化/线性内存验收（REQ-U4，v0.1.151 P2）=====
+
+/// 手工规范最小 wasm 模块：导出无参函数 `run` 返回 i32 42。逐段注释按 WebAssembly
+/// 二进制规范（§Binary Format：LEB128 段 id + payload size 前缀）手工推导；
+/// instantiate 通过即自证字节正确（探针唯一裁判）。
+const WASM_RUN_42: [u8; 36] = [
+    // preamble：magic "\0asm" + 二进制版本 1。
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    // type 段（id=0x01，payload 5 字节）：vec 含 1 个 functype——0x60 形式，
+    // 参数 vec 空（0x00），结果 vec 1 项（0x01）类型 i32（0x7f）。
+    0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
+    // func 段（id=0x03，payload 2 字节）：vec 含 1 个函数索引 → 类型 [0]。
+    0x03, 0x02, 0x01, 0x00,
+    // export 段（id=0x07，payload 7 字节）：vec 含 1 条——name 长度 3（LEB）"run"
+    // （72 75 6e），kind 0x00 = func，索引 0x00。
+    0x07, 0x07, 0x01, 0x03, 0x72, 0x75, 0x6e, 0x00, 0x00,
+    // code 段（id=0x0a，payload 6 字节）：vec 含 1 个函数体——body size 4（LEB），
+    // 局部 vec 空（0x00），`i32.const 42`（0x41 0x2a，SLEB128），`end`（0x0b）。
+    0x0a, 0x06, 0x01, 0x04, 0x00, 0x41, 0x2a, 0x0b,
+];
+
+/// 两腿探针体：字节常量点进 JS（占位符 replace，与 nodecompat 同型——期望值
+/// 只在 Rust 侧预置）。全 ASCII。
+const WASM_PROBE_JS: &str = r#"(async () => {
+  const out = {};
+  try {
+    const { instance } = await WebAssembly.instantiate(new Uint8Array([__WASM_BYTES__]));
+    out.run = instance.exports.run();
+    const mem = new WebAssembly.Memory({ initial: 1 });
+    out.growRet = mem.grow(1);
+    out.memPages = mem.buffer.byteLength / 65536;
+    json.ok(out);
+  } catch (err) {
+    json.fail(1, String(err && err.message || err));
+  }
+})().catch((e) => json.fail(1, String(e && e.message || e)));
+"#;
+
+/// 腿①：手工字节模块 instantiate → `exports.run() === 42`（装载 + 实例化 +
+/// 执行三面一次覆盖）。腿②：`WebAssembly.Memory({initial:1}).grow(1)` →
+/// `buffer.byteLength === 131072`（2 页 × 64KiB，线性内存面）。
+/// 返回 (exports_ok, mem_pages, 败腿明细)。无 skip 路径。
+fn wasm_leg() -> Result<(bool, u64, Vec<String>), String> {
+    let root = probe_dir("wasm");
+    let _g = TempDirGuard(root.clone());
+    let code = WASM_PROBE_JS.replace(
+        "__WASM_BYTES__",
+        &WASM_RUN_42
+            .iter()
+            .map(u8::to_string)
+            .collect::<Vec<_>>()
+            .join(","),
+    );
+    let v = run_probe_js(&root, &code)?;
+    let mut failed: Vec<String> = Vec::new();
+    let exports_ok = v["run"] == 42;
+    if !exports_ok {
+        failed.push(format!("exports: run={:?} (expect 42)", v["run"]));
+    }
+    let mem_pages = v["memPages"].as_u64().unwrap_or(0);
+    if mem_pages != 2 {
+        failed.push(format!("memory: mem_pages={mem_pages} (expect 2)"));
+    }
+    Ok((exports_ok, mem_pages, failed))
+}
+
+fn probe_wasm() -> ProbeOutcome {
+    let r = off_runtime(wasm_leg);
+    match r {
+        Err(e) => ProbeOutcome::fail(serde_json::json!({}), e),
+        Ok(Err(e)) => ProbeOutcome::fail(
+            serde_json::json!({
+                "wasm_bytes": WASM_RUN_42.len(),
+                "exports_ok": false,
+                "mem_pages": 0,
+            }),
+            e,
+        ),
+        Ok(Ok((exports_ok, mem_pages, failed))) => {
+            let metrics = serde_json::json!({
+                "wasm_bytes": WASM_RUN_42.len(),
+                "exports_ok": exports_ok,
+                "mem_pages": mem_pages,
+            });
+            if failed.is_empty() {
+                ProbeOutcome::pass(
+                    metrics,
+                    format!(
+                        "2/2 legs：手工字节模块 instantiate → run()===42 / \
+                         Memory(initial:1).grow(1) → buffer.byteLength={}（2 页×64KiB）",
+                        mem_pages * 65536
+                    ),
+                )
+            } else {
+                ProbeOutcome::fail(metrics, format!("failed legs: {}", failed.join("; ")))
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 #[path = "probe_cmd_tests.rs"]

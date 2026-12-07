@@ -16,6 +16,16 @@
 
 详见 `docs/devkit/README.md`「版本同步要求」。
 
+## v0.1.151（未发布）
+
+**P2 框架侧（engine 内置 P2 的本仓部分，计划
+`docs/superpowers/plans/2026-12-08-p2-wasm-channel.md`）**：
+
+- `probe-wasm` 探针（REQ-U4）：oj runtime 内 WebAssembly 装载/实例化/线性内存验收。
+- blob chunk 通道（REQ-U5 收口）：put_stream 族 ops + bootstrap 方法 + readChunks/writeChunks
+  helper；`probe-channel` 48MiB heapBudget 往返验收。
+- pbkdf2 keylen 1MiB 闸（P1a 台账升级条件兑现）。
+
 ## v0.1.150（未发布）
 
 **P1a 框架侧（engine 内置 P1 的本仓部分，计划

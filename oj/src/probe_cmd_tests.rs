@@ -225,9 +225,21 @@ fn probe_nodecompat_legs_pass() {
     assert_eq!(o.metrics["vectors_ok"], 16);
 }
 
-/// probe_defs 注册：nodecompat 在表（四探针，顺序即呈现顺序）。
+/// probe-wasm（REQ-U4，v0.1.151 P2）：WebAssembly 是 V8 内建——手工字节模块
+/// instantiate → run()===42 + Memory(initial:1).grow(1) 线性内存 2 页。
+/// metrics 冻结三键 wasm_bytes/exports_ok/mem_pages。
 #[test]
-fn probe_defs_registry_includes_nodecompat() {
+fn probe_wasm_legs_pass() {
+    let o = probe_wasm();
+    assert_eq!(o.verdict, Verdict::Pass, "detail={}", o.detail);
+    assert_eq!(o.metrics["wasm_bytes"], 36);
+    assert_eq!(o.metrics["exports_ok"], true);
+    assert_eq!(o.metrics["mem_pages"], 2);
+}
+
+/// probe_defs 注册：五探针（wasm 第五位，顺序即呈现顺序）。
+#[test]
+fn probe_defs_registry_five_probes() {
     let names: Vec<&str> = probe_defs().iter().map(|(n, _)| *n).collect();
-    assert_eq!(names, ["bundle", "worker", "budget", "nodecompat"]);
+    assert_eq!(names, ["bundle", "worker", "budget", "nodecompat", "wasm"]);
 }
