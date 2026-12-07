@@ -1041,6 +1041,15 @@ async fn worker_main(
     mut rx: tokio::sync::mpsc::UnboundedReceiver<Inbound>,
     report: std::sync::mpsc::SyncSender<Result<(), String>>,
 ) -> ErrorEnvelope {
+    // 0) base_dir 锚（v0.1.150 P1a T5，评审 R1 Minor#1）：显式报错而非静默空
+    // PathBuf（None 仅在 entry 为根/空路径时出现；resolve_worker_entry 产物是
+    // canonicalize 过的文件路径，正常不可达——显式信封守住「空锚当合法」）。
+    let Some(base_dir) = entry.parent().map(Path::to_path_buf) else {
+        return env(
+            ErrorKind::Crashed,
+            format!("worker entry has no parent directory: {}", entry.display()),
+        );
+    };
     // 1) 共享状态：线程内 make 出 Bridge → stable() → 即刻 drop Bridge。
     let stable = { (make)().stable() };
     // 2) isolate：堆限额 spawn(None) 显式参 → limits.default_heap → stable 缺省。
@@ -1151,8 +1160,9 @@ async fn worker_main(
             // 回包方向 overweight 闸（终审#2）：max_message_bytes 语义双向（WorkCfg
             // 注释已如此声明），worker isolate 需要自己的入口口径。
             max_message_bytes: limits.max_message_bytes,
-            // 嵌套 spawn 的 spec 锚 = 本 worker entry 目录（v0.1.150 T5，裁决 2）。
-            base_dir: entry.parent().map(Path::to_path_buf).unwrap_or_default(),
+            // 嵌套 spawn 的 spec 锚 = 本 worker entry 目录（v0.1.150 T5，裁决 2；
+            // 入口处已显式校验 Some，此处 unwrap 语义安全）。
+            base_dir,
         });
     }
 
