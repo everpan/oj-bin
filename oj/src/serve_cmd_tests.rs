@@ -611,6 +611,26 @@ fn predict_axis_overlap_with_mgmt_axes_fails_fast() {
     assert!(ok.generic.is_empty() && ok.mgmt_generic.is_empty());
 }
 
+/// P1.5（spec §5.8）：`sheet` 自本版起为 typed sheet 轴保留名——generic 声明名 sheet
+/// 若静默落公开 axis() 面，追认任务接线后会与 typed 轴遮蔽 → 装配期 fail-fast
+///（先例：predict/mgmt 重叠检查同口径），文案逐字冻结。
+#[test]
+fn generic_sheet_declaration_fails_fast() {
+    let loaded = vec![gen_plugin("oj-some-office", "sheet")];
+    let err = build_registries(&Config::default(), &loaded)
+        .err()
+        .expect("generic sheet declaration must fail-fast");
+    assert!(
+        err.contains(
+            "[oj-plugin] 'oj-some-office': axis 'sheet' is reserved for the typed sheet axis \
+             (generic declaration not allowed)"
+        ),
+        "{err}"
+    );
+    // 正向：同名 typed 轴声明不受影响（Registrations.sheet 由 loader 填，不经此检查）。
+    assert!(build_registries(&Config::default(), &[]).is_ok());
+}
+
 /// timeout_ms=0 会让 tokio timeout 恒立即触发（网关静默全废）→ 装配期 fail-fast。
 #[test]
 fn predict_timeout_ms_zero_fails_fast() {

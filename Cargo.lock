@@ -4562,6 +4562,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "oj-plugin-test-mini-sheet"
+version = "0.1.0"
+dependencies = [
+ "oj-plugin-ffi",
+]
+
+[[package]]
 name = "oj-predict"
 version = "0.1.0"
 dependencies = [

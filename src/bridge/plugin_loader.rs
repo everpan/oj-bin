@@ -137,6 +137,9 @@ pub struct Registrations {
     pub mq: Option<&'static oj_plugin_ffi::MqVtable>,        // mq 命名客户端（spec 2026-09-07）
     pub mail: Option<&'static oj_plugin_ffi::MailVtable>,    // mail 投递（spec 2026-09-15）
     pub ldap: Option<&'static oj_plugin_ffi::LdapVtable>,    // ldap 目录/鉴权（oj-ldap 轴）
+    // sheet 表格轴（P1.5 提案 v0.1.152，op 词表待 oj-office 追认——spec §5.8）。
+    // 本版只冻结 ABI 面：槽位照常探测填写，分发管道随追认任务落地（`sheet.*` 恒抛错桩）。
+    pub sheet: Option<&'static oj_plugin_ffi::SheetVtable>,
 }
 
 pub struct LoadedPlugin {
@@ -626,10 +629,11 @@ fn reject_unlocked_files(
     }
 }
 
-/// 宿主认识的类型化轴（9 个）。清单按名匹配的右值表 + 回退逐轴 dlsym 共用。
+/// 宿主认识的类型化轴（10 个；P1.5 起 sheet 为保留名——generic 声明同名在装配层
+/// 拒绝）。清单按名匹配的右值表 + 回退逐轴 dlsym 共用。
 /// pub(crate)：crate 内部实现细节（评审 M2/M4——非公共契约，xtask 不再 import）。
 pub(crate) const TYPED_AXES: &[&str] = &[
-    "es", "db", "blob", "bus", "kv", "auth", "mq", "mail", "ldap",
+    "es", "db", "blob", "bus", "kv", "auth", "mq", "mail", "ldap", "sheet",
 ];
 
 /// init 成功后轴探测：`oj_plugin_axes()` 自报清单优先；缺符号回落逐轴 dlsym
@@ -721,6 +725,7 @@ fn fill_typed_slot(r: &mut Registrations, axis: &str, vt: *const std::ffi::c_voi
         "mq" => r.mq = Some(unsafe { &*(vt as *const oj_plugin_ffi::MqVtable) }),
         "mail" => r.mail = Some(unsafe { &*(vt as *const oj_plugin_ffi::MailVtable) }),
         "ldap" => r.ldap = Some(unsafe { &*(vt as *const oj_plugin_ffi::LdapVtable) }),
+        "sheet" => r.sheet = Some(unsafe { &*(vt as *const oj_plugin_ffi::SheetVtable) }),
         _ => unreachable!("TYPED_AXES 与 fill_typed_slot 分支不同步"),
     }
 }
@@ -741,6 +746,7 @@ impl Registrations {
             "mq" => self.mq.is_some(),
             "mail" => self.mail.is_some(),
             "ldap" => self.ldap.is_some(),
+            "sheet" => self.sheet.is_some(),
             _ => return None,
         })
     }

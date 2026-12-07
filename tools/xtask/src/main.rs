@@ -359,7 +359,7 @@ fn check(name: &str) -> Result<(), String> {
     // → 预检渲染缺轴（可读报错面），plugin_loader 测试 `given_axes_table_when_provides_*`
     // 钉 TYPED_AXES 与 provides 同步。
     const PRECHECK_AXES: &[&str] = &[
-        "es", "db", "blob", "bus", "kv", "auth", "mq", "mail", "ldap",
+        "es", "db", "blob", "bus", "kv", "auth", "mq", "mail", "ldap", "sheet",
     ];
     let mut provided: Vec<&str> = Vec::with_capacity(PRECHECK_AXES.len());
     for a in PRECHECK_AXES {

@@ -1259,6 +1259,19 @@ globalThis.predict = {
   run: (opts) => op_predict_run(ojStringify(opts ?? {})),
 };
 
+// ----- sheet: typed spreadsheet axis (P1.5 proposal, ABI frozen; spec section 5.8) -----
+// The host recognizes the sheet plugin axis (oj-xlsx-sheet) but the dispatch pipeline
+// is NOT wired yet (op vocabulary + payload codec pending oj-office adoption), so the
+// global is a stub: every property access and every call throws the frozen copy --
+// a handler referencing sheet must fail loud, never read undefined. Kept ASCII
+// (bootstrap must stay 7-bit).
+function ojSheetMissing() {
+  throw new Error("sheet axis not provided (plugin oj-xlsx-sheet missing or not enabled)");
+}
+globalThis.sheet = new Proxy(ojSheetMissing, {
+  get: () => ojSheetMissing(),
+});
+
 // ----- vars: deployment-time constants (config `vars:` section) -----
 // Synchronous read (no I/O -- the table is frozen at assembly). FAIL-CLOSED: only keys
 // declared under `vars:` are readable, anything else returns null; there is no "read

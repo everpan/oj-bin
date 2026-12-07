@@ -273,6 +273,22 @@ async fn http_module_is_frozen_and_rejects_writes() {
     assert_eq!(v["data"]["version"], "9.9.9", "{v}");
 }
 
+/// sheet 轴未接线（P1.5 框架侧交付：分发管道待 oj-office 追认）：`sheet` 属性访问
+/// 与调用恒抛冻结文案——追认任务接线前，handler 引用 sheet 不得静默得 undefined。
+#[tokio::test(flavor = "current_thread")]
+async fn sheet_global_throws_frozen_copy() {
+    let (b, _) = new_bridge();
+    const MSG: &str = "sheet axis not provided (plugin oj-xlsx-sheet missing or not enabled)";
+    // 属性访问（sheet.open）/ 裸调用（sheet()）/ 方法调用（sheet.apply(...)）三形态全抛。
+    for script in ["sheet.open;", "sheet();", "sheet.apply(globalThis, [])"] {
+        let e = b
+            .run_with(script, RequestInfo::default())
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains(MSG), "{script}: {e}");
+    }
+}
+
 /// blob 未配置（Extras 缺省）：JS 侧 blob.* 报 "blob not configured"。
 #[tokio::test(flavor = "current_thread")]
 async fn blob_not_configured_errors() {

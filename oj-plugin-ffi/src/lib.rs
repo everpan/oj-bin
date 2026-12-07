@@ -19,6 +19,7 @@ pub mod ldap;
 pub mod mail;
 pub mod mq;
 pub mod path_util;
+pub mod sheet;
 
 pub use auth::AuthGuardVtable;
 pub use blob::BlobBackendVtable;
@@ -35,6 +36,7 @@ pub use mq::{MqMessage, MqVtable};
 // re-export：oj_plugin_entry! 展开内经 $crate::paste::paste! 拼接轴符号名，
 // 使用方（插件 crate）无需自带 paste 依赖。
 pub use paste;
+pub use sheet::SheetVtable;
 
 pub type RString = stabby::string::String;
 pub type RVec<T> = stabby::vec::Vec<T>;
@@ -263,9 +265,12 @@ mod tests {
     // 零轴用法由 tests/entry_good.rs（独立测试二进制）覆盖。
     // 假轴名 fakea/fakeb 避免撞真轴/宿主符号；auth 臂走 axis::helper ——
     // 文档推荐的裸传形态经宏展开编译钉死（宏改动时此形态静默失效即测试红）。
+    // sheet 臂（P1.5）：真 SheetVtable 走裸传形态——插件侧
+    // `oj_plugin_entry!(init, sheet => &VT)` 可用由此钉死（宏对轴名是插件供给的
+    // ident，无宿主侧枚举表；新轴零宏改动即证）。
     mod macro_smoke {
         use super::{FAKE_A, FAKE_B, FakeVt};
-        use crate::{AuthGuardVtable, RResult, RString};
+        use crate::{AuthGuardVtable, RResult, RString, SheetVtable};
 
         extern "C" fn stub_verify(
             _: RString,
@@ -279,10 +284,19 @@ mod tests {
             verify: stub_verify,
         };
 
+        extern "C" fn stub_sheet_call(_: crate::RString, _: crate::RVec<u8>) -> crate::FfiFuture {
+            unreachable!()
+        }
+        static SHEET_VT: SheetVtable = SheetVtable {
+            caps: 1,
+            call: stub_sheet_call,
+        };
+
         oj_plugin_entry!(
             test_axes_init,
             fakea => &FAKE_A,
             fakeb => &FAKE_B,
+            sheet => &SHEET_VT,
             auth => crate::axis::auth(&AUTH_VT)
         );
 
@@ -299,12 +313,18 @@ mod tests {
             let a: Sym = oj_plugin_axis_fakea;
             let b: Sym = oj_plugin_axis_fakeb;
             let c: Sym = oj_plugin_axis_auth;
+            let s: Sym = oj_plugin_axis_sheet;
             unsafe {
                 assert_eq!(a(), &FAKE_A as *const FakeVt as *const std::ffi::c_void);
                 assert_eq!(b(), &FAKE_B as *const FakeVt as *const std::ffi::c_void);
                 // helper 形态：符号返回值 == helper 擦除结果（同址非空）
                 assert_eq!(c(), crate::axis::auth(&AUTH_VT));
                 assert!(!c().is_null());
+                // sheet 裸传形态：符号返回真 vtable 地址。
+                assert_eq!(
+                    s(),
+                    &SHEET_VT as *const SheetVtable as *const std::ffi::c_void
+                );
             }
         }
     }

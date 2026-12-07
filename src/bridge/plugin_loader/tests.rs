@@ -146,6 +146,20 @@ fn mini_generic_plugin_dir() -> PathBuf {
     .clone()
 }
 
+/// mini-sheet（单轴 sheet 夹具；与 mini/mini-kv/... 各占独立目录，避免 scan 计数断言翻倍）。
+fn mini_sheet_plugin_dir() -> PathBuf {
+    static ONCE: OnceLock<PathBuf> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        fixture_plugin_dir(
+            "oj-plugin-test-mini-sheet",
+            "oj_plugin_test_mini_sheet",
+            "mini-sheet",
+            "test-plugins-sheet",
+        )
+    })
+    .clone()
+}
+
 // ---- 路径解析 ----
 
 #[test]
@@ -523,6 +537,41 @@ fn probe_finds_mail_axis_and_zero_axis_mini_misses_it() {
     .unwrap();
     assert!(mmail.registrations.mail.is_some());
     assert_eq!(mmail.descriptor.abi_version, oj_plugin_ffi::ABI_VERSION);
+}
+
+/// sheet 第 10 轴回归钉（P1.5，spec §5.8）：TYPED_AXES 含 sheet + provides("sheet")
+/// 非 None——四处同步漏改即红（provides 兜底注释点名的跨 crate 漂移回归）。
+#[test]
+fn sheet_axis_in_typed_axes_and_provides() {
+    assert!(TYPED_AXES.contains(&"sheet"), "sheet 未进 TYPED_AXES");
+    let r = Registrations::default();
+    assert_eq!(r.provides("sheet"), Some(false), "sheet 缺 provides 分支");
+}
+
+/// sheet 第 10 轴行为级覆盖（同 mail 先例）：真装载导出 `oj_plugin_axis_sheet` 的
+/// cdylib，走自报清单 → classify_axes typed 臂 → fill_typed_slot("sheet") 全链路
+///（臂写错类型即滥用未定义转型，本用例一并钉住）；零轴 mini 的 sheet 槽保持 None。
+#[test]
+fn probe_finds_sheet_axis_and_zero_axis_mini_misses_it() {
+    let _g = ENV_LOCK.lock().unwrap();
+    clear_mini_hooks();
+    let mini = super::load_one(
+        &mini_plugin_dir().join(ffi::plugin_file_name("mini")),
+        None,
+        host_context(),
+        &no_cfg,
+    )
+    .unwrap();
+    assert!(mini.registrations.sheet.is_none());
+    let msheet = super::load_one(
+        &mini_sheet_plugin_dir().join(ffi::plugin_file_name("mini-sheet")),
+        None,
+        host_context(),
+        &no_cfg,
+    )
+    .unwrap();
+    assert!(msheet.registrations.sheet.is_some());
+    assert_eq!(msheet.descriptor.abi_version, oj_plugin_ffi::ABI_VERSION);
 }
 
 /// `Registrations::provides` 的 one-hot 守护：只把 mail 槽置 `Some`，`provides` 必须

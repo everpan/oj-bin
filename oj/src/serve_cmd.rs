@@ -1940,6 +1940,16 @@ fn build_registries(cfg: &Config, loaded: &[LoadedPlugin]) -> Result<Registries,
     let mut predict_generic = Vec::new();
     for p in loaded {
         for (axis, vt) in &p.generic_axes {
+            // P1.5（spec §5.8）：`sheet` 是 typed sheet 轴保留名——generic 声明若静默落
+            // 公开 axis() 面，追认任务接线后会与 typed 轴遮蔽；装配期 fail-fast
+            //（先例：predict/mgmt 重叠检查同口径）。文案逐字冻结（api-manual 错误表）。
+            if axis == "sheet" {
+                return Err(format!(
+                    "[oj-plugin] '{}': axis '{axis}' is reserved for the typed sheet axis \
+                     (generic declaration not allowed)",
+                    &p.descriptor.name[..]
+                ));
+            }
             if let Some(prev) = seen.insert(axis, &p.descriptor.name[..]) {
                 return Err(format!(
                     "plugins conflict: generic axis '{axis}' provided by both '{prev}' and '{}' \
