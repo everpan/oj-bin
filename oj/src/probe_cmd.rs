@@ -1055,6 +1055,9 @@ fn probe_wasm() -> ProbeOutcome {
 
 /// 4MiB/块 × 12 笔 = 48MiB 验收代理；heapLimit 128MiB = < 2× 代理（决议冻结：
 /// V8 峰值以「验收代理」度量——判据绑 fired 标志，非「跑完没崩」）。
+/// 判据边界（终审负例实测）：guard 只盯 JS 堆——48MiB 全量攒单 Uint8Array
+/// （backing store 驻留）再写出 fired=false 照样过；typed-array 载荷驻留不在判据内，
+/// 同 §13 wasm 行。
 const CHANNEL_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const CHANNEL_CHUNKS: usize = 12;
 const CHANNEL_TOTAL_BYTES: u64 = (CHANNEL_CHUNK_BYTES * CHANNEL_CHUNKS) as u64;

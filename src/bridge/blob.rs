@@ -458,15 +458,19 @@ impl BlobBackend for LocalBlob {
     async fn put_stream_finish(&self, upload_id: u64) -> BridgeResult<()> {
         use tokio::io::AsyncWriteExt;
         // 条目**不移除**：成功后保留为 finished 墓碑（abort-after-finish = Err，REQ-U5）；
-        // 失败路径移除会话（finished=false）→ Arc 释放时 Drop 守卫删临时文件。
+        // 失败路径只移除非墓碑会话（finished=false）→ Arc 释放时 Drop 守卫删临时文件；
+        // 墓碑失败（二次 finish 的 already closed）保墓碑，否则 abort-after-finish
+        // 退化为幂等成功。
         let s = {
             let m = self.uploads.lock().unwrap();
             m.get(&upload_id)
                 .cloned()
                 .ok_or_else(|| format!("blob put_stream_finish: unknown upload {upload_id}"))?
         };
-        let res: BridgeResult<()> = async move {
-            let mut g = s.lock().await;
+        // finished 快照先于任何 take（锁整段持有，失败臂据此决定是否移除）。
+        let mut g = s.lock().await;
+        let tombstone = g.finished;
+        let res: BridgeResult<()> = async {
             let mut file = g.file.take().ok_or_else(|| {
                 format!("blob put_stream_finish: upload {upload_id} already closed")
             })?;
@@ -527,7 +531,7 @@ impl BlobBackend for LocalBlob {
                 let old = order.pop_front().unwrap();
                 self.uploads.lock().unwrap().remove(&old);
             }
-        } else {
+        } else if !tombstone {
             self.uploads.lock().unwrap().remove(&upload_id);
         }
         res

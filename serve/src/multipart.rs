@@ -45,7 +45,9 @@ pub(crate) static CANCEL_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic
 /// 流式上传会话守卫（v0.1.84）：pump future 被丢弃（客户端断连/超时取消）时
 /// Drop fire `put_stream_abort`——s3 multipart 不 abort 会留 orphan parts 烧钱，
 /// 且插件侧会话条目永久泄漏（v0.1.38 起两路 pump 只覆盖显式错误路径）。
-/// 显式 abort/finish 前先 `disarm()`；abort 本身幂等（未知 id 返回 Err 被丢弃）。
+/// 显式 abort/finish 前先 `disarm()`；Guard 兜底 abort 的结果照 v0.1.151 墓碑语义
+/// 两态皆弃：未知 id（未开过/墓碑已淘汰）= Ok 幂等；finish 后的墓碑 = Err
+/// （不复写已转正对象）——Guard 只负责清在途会话的临时文件。
 pub(crate) struct PutStreamGuard {
     blob: Arc<dyn BlobBackend>,
     upload_id: u64,

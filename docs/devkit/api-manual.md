@@ -4188,7 +4188,7 @@ pass/fail/skip 与量测值。给迁移/升级/发布流水线当机器可判的
 | `budget` | 任务级看门狗预算：长预算任务不被池级闸杀、超预算落 Failed |
 | `nodecompat`（v0.1.150） | node shim 承诺面验收：crypto/buffer/zlib 三模块逐成员（官方测试向量：md5/sha1/sha256、RFC 4231 HMAC、RFC 7914、NIST SP 800-38A AES-CBC、RC4 经典向量）+ 未承诺成员 throw 文案逐字 + 裸名回落 shim + node_modules 优先 |
 | `wasm`（v0.1.151） | `WebAssembly` 两腿：手工字节模块 `instantiate` → `exports.run() === 42`（装载/实例化/执行三面一次覆盖）+ `WebAssembly.Memory({initial:1}).grow(1)` → `buffer.byteLength` 2 页×64KiB（线性内存面）。metrics：`wasm_bytes` / `exports_ok` / `mem_pages` |
-| `channel`（v0.1.151） | blob chunk 通道 48MiB 往返（4MiB×12 笔）：helper `writeChunks` 写入 → `readChunks` for await 全量 → 滚动 FNV-1a 校验和相等；**判据绑 heap guard `heap_fired=false`**（探针 runtime 限 128MiB 预算内跑完 = 峰值 < 2× 的诚实代理，非「跑完没崩」）。metrics：`bytes` / `chunk_bytes` / `heap_limit` / `heap_fired` |
+| `channel`（v0.1.151） | blob chunk 通道 48MiB 往返（4MiB×12 笔）：helper `writeChunks` 写入 → `readChunks` for await 全量 → 滚动 FNV-1a 校验和相等；**判据绑 heap guard `heap_fired=false`**（探针 runtime 限 128MiB 预算内跑完，非「跑完没崩」）。**判据边界**：守护的是 JS 编排回路在限内；载荷缓冲驻留（typed-array backing store）不在 heap guard 判据内（同 wasm backing store 边界）——负例对照实测：48MiB 全量攒单 Uint8Array 再逐笔写出，guard 看不见驻留（fired=false）照样跑完；整包一口吞的堆驻留靠 8MiB/笔上限与分块循环纪律防（§13 wasm 行）。metrics：`bytes` / `chunk_bytes` / `heap_limit` / `heap_fired` |
 
 六探针全部**裸跑**（无 config、无插件、无后端，InMemory make，temp 目录合成输入，
 跑完尽力清理）——CI 里直接可用，不需要业务工程目录。
@@ -4478,7 +4478,7 @@ await db.query("select id from account where id = " + id, []);   // 禁止
 | `node:crypto` 报 `pbkdf2: keylen exceeds 1MiB limit`（v0.1.151） | `pbkdf2Sync` 的 keylen 单笔派生大分配防线：上限 **1 MiB**（排除式 `>`，恰好 1 MiB 放行）。真需要更多派生材料就分段派生再拼接 |
 | `blob put_stream_chunk: chunk exceeds 8MiB limit`（v0.1.151） | `blob.putStreamChunk` 单笔 > 8MiB——上限在触碰后端之前判（8 MiB 恰好放行），超限会话留给调用方 `putStreamAbort` 清理。大件走分块循环（helper 同款口径：read 4MiB/块起步），骨架见场景 89 |
 | `blob put_stream_abort: upload N already finished`（v0.1.151 **行为变更**） | local 后端 `putStreamAbort` 在 `putStreamFinish` 之后由幂等成功改为 **Err**——不复写已转正对象（与 s3 NoSuchUpload 同语义）。finish 后保留已终结墓碑（FIFO 上限 1024，~0.4MB 内存封顶）；窗口外的老 id（从未开过 / 墓碑已淘汰）abort 仍幂等成功。`multipartAbort` 的「abort 幂等 = 无未完成分片」口径**不变**（§7 multipart 面，与 putStream 面无关） |
-| `WebAssembly` 线性内存不计 heap guard（v0.1.151 登记边界） | `WebAssembly` 可用（`oj probe runtime wasm` 验收装载/实例化/线性内存两腿），但堆闸——主 isolate 的 `server.js_heap_limit_bytes` 与 worker 的 `heapLimitBytes` 都一样——**只盯 JS 堆，不盯 wasm backing store**：`Memory({initial:N}).grow()` 的线性内存多大都不触发 `js heap limit exceeded`（堆闸只拦得住 JS 侧搬运的字节）。大线性内存的页数预算靠消费侧自律；V8 进程级 flag `--wasm-max-mem-pages` 登记为边界、**不预防性启用**（影响全进程） |
+| `WebAssembly` 线性内存不计 heap guard（v0.1.151 登记边界） | `WebAssembly` 可用（`oj probe runtime wasm` 验收装载/实例化/线性内存两腿），但堆闸——主 isolate 的 `server.js_heap_limit_bytes` 与 worker 的 `heapLimitBytes` 都一样——**只盯 JS 堆，不盯 wasm backing store**：`Memory({initial:N}).grow()` 的线性内存多大都不触发 `js heap limit exceeded`（堆闸只拦得住 JS 侧搬运的字节）。**typed-array 载荷驻留同类**（v0.1.151 终审负例实测）：大 ArrayBuffer 的 backing store 也不在堆闸内——48MiB 全量攒单 Uint8Array 再逐笔写出，128MiB 堆预算 runtime 下 `heap_fired=false` 照样跑完（`probe runtime channel` 判据因此只承诺 JS 编排回路，见 §11 channel 行）。大线性内存的页数预算靠消费侧自律；V8 进程级 flag `--wasm-max-mem-pages` 登记为边界、**不预防性启用**（影响全进程） |
 | 直接 `import('ojshim:…')` 被拒：`'<specifier>' is an internal oj shim namespace; import 'node:<name>' instead`（v0.1.150） | `ojshim:` 是映射层内部产物，不可由项目文件书写/伪造——一律写 `node:<name>` 精确名 |
 | `http.file(i)` 对流式大文件报错（v0.1.38） | > `max_upload` 的 multipart 文件由服务端流式落 blob（字节不进 handler）——报错文案指路 `files[i].key`/`.url`；小文件行为不变 |
 | `bus` 缺省进程内，跨实例不互通 | 需要跨实例广播配 `broker.kind` |

@@ -695,9 +695,9 @@ async fn abort_after_finish_is_error_and_key_intact() {
                     await blob.putStreamChunk(id, new Uint8Array([1, 2, 3, 4]));
                     await blob.putStreamFinish(id);
                     let abortErr = "";
-                    try { await blob.putStreamAbort(id); } catch (e) { abortErr = String(e); }
+                    try { await blob.putStreamAbort(id); } catch (e) { abortErr = e.message; }
                     const content = Array.from(await blob.get("up/keep.bin")).join(",");
-                    return json.ok({ abortErr, content });
+                    return json.ok({ id: String(id), abortErr, content });
                 })().catch((e) => json.fail(500, String(e)));
                 "#,
             RequestInfo::default(),
@@ -706,16 +706,62 @@ async fn abort_after_finish_is_error_and_key_intact() {
         .unwrap();
     let v: Value = serde_json::from_slice(&cap.body).unwrap();
     assert_eq!(v["code"], 0, "{v}");
-    assert!(
-        v["data"]["abortErr"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("already finished"),
-        "abort after finish must error: {v}"
+    let id = v["data"]["id"].as_str().unwrap_or_default();
+    assert_eq!(
+        v["data"]["abortErr"],
+        format!("blob put_stream_abort: upload {id} already finished"),
+        "frozen abort-after-finish copy verbatim: {v}"
     );
     assert_eq!(
         v["data"]["content"], "1,2,3,4",
         "key intact after reject: {v}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// finish→finish→abort 三连（回归钉：二次 finish 走 already closed 失败臂**不得**
+/// 抹掉一次 finish 留下的墓碑——否则 abort 退化为幂等成功、可复写已转正对象）。
+/// 二次 finish = Err（逐字 already closed 文案），abort = Err（逐字冻结文案），
+/// key 内容原样。
+#[tokio::test(flavor = "current_thread")]
+async fn finish_twice_then_abort_is_still_error_and_key_intact() {
+    let root = tmp_root();
+    let b = blob_bridge(&root);
+    let cap = b
+        .run_with(
+            r#"
+                (async () => {
+                    const id = await blob.putStreamOpen("up/tomb.bin");
+                    await blob.putStreamChunk(id, new Uint8Array([5, 6, 7, 8]));
+                    await blob.putStreamFinish(id);
+                    let finish2Err = "";
+                    try { await blob.putStreamFinish(id); } catch (e) { finish2Err = e.message; }
+                    let abortErr = "";
+                    try { await blob.putStreamAbort(id); } catch (e) { abortErr = e.message; }
+                    const content = Array.from(await blob.get("up/tomb.bin")).join(",");
+                    return json.ok({ id: String(id), finish2Err, abortErr, content });
+                })().catch((e) => json.fail(500, String(e)));
+                "#,
+            RequestInfo::default(),
+        )
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_slice(&cap.body).unwrap();
+    assert_eq!(v["code"], 0, "{v}");
+    let id = v["data"]["id"].as_str().unwrap_or_default();
+    assert_eq!(
+        v["data"]["finish2Err"],
+        format!("blob put_stream_finish: upload {id} already closed"),
+        "second finish must fail with frozen already-closed copy: {v}"
+    );
+    assert_eq!(
+        v["data"]["abortErr"],
+        format!("blob put_stream_abort: upload {id} already finished"),
+        "abort after double finish must keep the tombstone error: {v}"
+    );
+    assert_eq!(
+        v["data"]["content"], "5,6,7,8",
+        "key intact after tombstone kept: {v}"
     );
     let _ = std::fs::remove_dir_all(&root);
 }

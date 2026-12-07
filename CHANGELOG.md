@@ -38,8 +38,10 @@
   的幂等口径不变）；helper 为框架内嵌 lazy 通道，**业务 handler 面包装接线在后续任务**
   （业务代码今天用 putStream 族 + readRange 写等价循环，场景 89）；
   `probe-channel` 48MiB heapBudget 往返验收（4MiB×12 笔 + FNV-1a 相等，判据绑 heap guard
-  `heap_fired=false`——128MiB 预算内跑完，metrics
-  `bytes`/`chunk_bytes`/`heap_limit`/`heap_fired`）。
+  `heap_fired=false`——判据守护的是 **JS 编排回路在限内**；载荷缓冲驻留（typed-array
+  backing store）**不在 heap guard 判据内**（同 wasm backing store 边界：终审负例实测
+  48MiB 全量攒单 Uint8Array 再写出 fired=false 照样过，整包驻留靠 8MiB/笔上限 +
+  分块循环纪律防），metrics `bytes`/`chunk_bytes`/`heap_limit`/`heap_fired`）。
 - pbkdf2 keylen 1MiB 闸（P1a 台账升级条件兑现）：`pbkdf2Sync` 的 keylen 上限 1 MiB
   （排除式 `>`，恰好 1 MiB 放行；冻结文案 `pbkdf2: keylen exceeds 1MiB limit`）——
   单笔派生大分配防线。
