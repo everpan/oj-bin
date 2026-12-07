@@ -51,7 +51,7 @@
   靠消费侧自律，进程级 flag `--wasm-max-mem-pages` 登记为边界、不预防性启用。
 - blob chunk 通道（REQ-U5 收口）：put_stream 族 ops + bootstrap 方法（`putStreamOpen` 返回
   不透明 BigInt uploadId）+ `readChunks`/`writeChunks` lazy helper
-  （`ext:bridge_ext/blob_chunks_impl.js`，`createLazyLoader` 通道；read 默认 4MiB/块，短读即停；
+  （`ext:bridge_ext/blob_chunks_impl.js`，`createLazyLoader` 通道；read 默认 4MiB/块，短读块仍产出、下一 next done；
   write 逐笔过 op、失败 abort 原样重抛）；**8MiB/笔上限**（op 层冻结文案
   `blob put_stream_chunk: chunk exceeds 8MiB limit`，恰好 8MiB 放行）；**行为变更：local 后端
   finish 后 abort 由幂等成功改为 Err `already finished`**（完整文案
