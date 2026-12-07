@@ -494,7 +494,12 @@ oj（only-js）是一个低代码后端框架：你用 JS/TS 写 handler，框�
 | handler 抛错/超时了 `w.onerror` 却没触发 | onerror **只收死亡类**（oom/crashed/terminated）；handler/busy/overweight 走 post/recv 的 reject（信封 `{error:true,kind,message,data?}`，按 kind 分流：handler 可重试、budget/oom/crashed/terminated 须重建）（v0.1.149） |
 | 大 ArrayBuffer 过通道被拒 kind=overweight | 通道字节**双闸双向**：单条消息（载荷**与回包**同闸）超 `work.max_message_bytes`（默认 128MiB）、回报缓冲在途总字节超 `work.max_slab_bytes`（默认 256MiB）都落 overweight——分块走 `bytes`（Uint8Array/ArrayBuffer）或调大闸（v0.1.149） |
 | CI 里 `oj probe runtime` 退码非 0 不知道哪来的 | 退码契约冻结：**0=全过 / 1=任一 fail / 3=任一未豁免 skip / 2=用法错**（clap 参数错误、未知探针名、非法 `--format`）——CI 门禁直接按退码分流，勿解析 stdout 文案；`--format json` 单行、只按 `verdict` 分流（metrics 键不冻结）；skip 要放行须显式 `--allow-missing <probe>`（v0.1.149） |
-| 在生产 handler 里调 `new Worker` 报 `worker plane not configured` | **P0 披露**：Worker 面当前未接线 serve/exec——v0.1.149 只交付契约形状（经 `oj probe runtime worker` 与单测验证），`oj serve`/`oj exec` 里 `new Worker` 现抛该错、`work:` 配置段已解析未消费；别在生产 handler 里调，等装配接线落地（v0.1.149） |
+| serve/exec 里 `new Worker` 报 `worker plane not configured` | v0.1.150 起 Worker 面**已接线**：serve handler / `oj exec` / `oj test` 三形态都能 `new Worker`（v0.1.149 的「未接线」披露已解除），`work:` 配置段生效（`max_workers` 全局配额、`budget_ms` 缺省预算、消息/slab 双闸、`idle_ttl_secs` 空闲回收）；该错只剩裸嵌入式 Bridge（不经 `App::from_config`）或旧二进制会抛（v0.1.150） |
+| 裸 `require('buffer')` 拿到的是 npm 包还是 shim 不确定（v0.1.150） | **node_modules 优先**：项目装了同名包即命中包、全程未命中才回落 shim——装包前后同一段代码行为会变（`node:buffer` 前缀则恒走 shim，无歧义） |
+| 照抄 Node 全 API 用 shim，报 `node:<mod>.<name> is not in oj's shim surface (see probe-nodecompat)`（v0.1.150） | 预期白名单拒绝：shim 只承诺逐成员清单（`zlib.gzipSync`、`crypto.scrypt` 等直接 throw，含原型成员）——先看 api-manual §5 承诺表或跑 `oj probe runtime nodecompat`，缺的成员自己补等价实现 |
+| 以为 shim 是完整 Node 内建移植（v0.1.150） | shim 是**薄壳**：`createHash`/`createHmac` 只有 md5/sha1/sha256，cipher 只有 aes-128/192/256-cbc 族 + rc4（**RC4-MD5 不在面**、gcm/ctr 不在面）；zlib 只有 raw deflate 两个 Sync 函数——cbc `update()` 只累积、运算在 `final()` 一次性做，别按流式分块语义用 |
+| worker 消息没超 max_message_bytes 却被拒 overweight（v0.1.150） | overweight 阈值 = **`min(max_message_bytes, 生效堆/2)`**（heap 50% 前置闸）——生效堆 = `heapLimitBytes` 或缺省 `server.js_heap_limit_bytes`，**调小堆会同步收紧消息闸**（如 64MiB 堆 → 32MiB 闸）；缺省 256MiB/128MiB 下行为不变 |
+| shim 拿不到/拿错时的探针口（v0.1.150） | `oj probe runtime nodecompat` 裸跑验收承诺面（官方测试向量：MD5/SHA/HMAC/PBKDF2/AES-CBC/RC4/zlib）+ 未承诺成员 throw 文案 + 裸名回落与 node_modules 优先——CI 可直接当 shim 门禁；`worker` 探针现六腿（补 OOM 回收 / 主 loop 延迟 < 500ms 两腿） |
 | blob 全部细节（配置/动态注册/分片/预签名/错误码表/MinIO 配方） | 已收敛进独立单册 `blob-guide.md`（随 devkit 发布）——本表只留高频陷阱，逐 API 语义以其为准（v0.1.147） |
 
 ## 手册

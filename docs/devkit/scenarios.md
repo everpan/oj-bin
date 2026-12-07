@@ -5604,11 +5604,11 @@ if (summary.fail > 0 || summary.skip > 0) process.exit(1);
 - 探针名没有 `probe-` 前缀：是 `oj probe runtime bundle`（设计文档里的 probe-bundle 是
   内部名），未知名直接退码 2。
 
-## 场景 87：worker 转换任务模式骨架（`post`/`recv`/预算/按 kind 重试，v0.1.149 P0）
+## 场景 87：worker 转换任务模式骨架（`post`/`recv`/预算/按 kind 重试，v0.1.149 P0 契约；v0.1.150 起接线可用）
 
-**当前可用范围（P0 披露，必读）**：Worker 面**未接线 serve/exec**——本骨架是 P0 冻结的
-目标契约形状（接线落地即按此生效），经 `oj probe runtime worker` 验证；现在在生产
-handler 里 `new Worker` 会抛 `worker plane not configured`。CI 验收先用场景 86。
+**可用范围（v0.1.150 更新）**：Worker 面**已接线 serve/exec/test**——生产 handler 里
+`new Worker` 直接可用（`work:` 配置段生效；嵌套 worker 计入同配额）。契约形状与 P0
+一致，经 `oj probe runtime worker`（六腿）验证；CI 验收见场景 86。
 
 主侧消费骨架（转换类作业：单笔工单、按 kind 分流重试）：
 
@@ -5668,3 +5668,85 @@ onmessage = async (e) => {                 // e = { message, bytes? }
   结果落 blob key，勿在 worker 里做按租户的数据操作。
 - `w.terminate()` 即时收敛（在途工单落 kind=terminated）；terminate 后同句柄 post/recv
   报 terminated（非 crashed）。
+
+## 场景 88：node shim 让 officecrypto 类依赖跑进 oj runtime（v0.1.150 P1a）
+
+> 何时抄我：要用的 npm 库（officecrypto、@sheet/crypto 之类 xlsx 解密/加密包，或任何
+> 只依赖少量 Node 内建的纯 JS 库）import 了 `node:crypto` / `node:buffer` / `node:zlib`，
+> 想在 oj handler / worker 里直接跑它。
+
+**vendor 态度先讲清**：oj 对 `node:` 内建是**定向 shim、承诺面即全部**——不是渐进兼容
+层。三个模块逐成员承诺（冻结，`oj probe runtime nodecompat` 钉住）：
+
+| 模块 | 承诺成员 |
+|---|---|
+| `node:crypto` | `createHash`（md5/sha1/sha256）/ `createHmac` / `pbkdf2Sync` / `randomBytes` / `createCipheriv` / `createDecipheriv`（aes-128/192/256-cbc + rc4） |
+| `node:buffer` | `Buffer` 全导出面（feross/buffer 6.0.3 vendor） |
+| `node:zlib` | `inflateRawSync` / `deflateRawSync`（raw deflate only） |
+
+officecrypto 类库的解密核心恰好是「aes-cbc + md5/sha1 派生 key + zlib raw 解压」——
+落在承诺面内，可以直接跑。
+
+配置（无——shim 是编译期内嵌，零配置零插件）：
+
+```yaml
+# config.yaml 不需要任何新段；worker 想用才需要：
+work:
+  max_workers: 2
+```
+
+代码骨架（xlsx 解密：aes-128-cbc + iterateMD5 派生 key，officecrypto 同款流程）：
+
+```ts
+import { createDecipheriv, createHash } from "node:crypto";
+// 或裸名 import { Buffer } from "buffer"; —— node_modules 未装同名包时回落 shim
+import { inflateRawSync } from "node:zlib";
+
+function deriveKey(password: string): Buffer {
+  // officecrypto 口径：iterateMD5 —— sha 系列 md5 迭代 50 次
+  let key = Buffer.from(password, "utf8");
+  for (let i = 0; i < 50; i++) {
+    key = createHash("md5").update(key).digest();
+  }
+  return key.subarray(0, 16); // aes-128-cbc: 16 字节 key
+}
+
+export async function post() {
+  const enc = new Uint8Array(/* 密文 xlsx 字节，如来自 blob */);
+  const decipher = createDecipheriv(
+    "aes-128-cbc",
+    deriveKey("YourPassword"),
+    Buffer.alloc(16, 0),            // iv 16 字节（officecrypto 按 OLE 头取段，此处示例）
+  );
+  const dec = Buffer.concat([decipher.update(enc), decipher.final()]); // 运算在 final() 一次完成
+  // 压缩段用 raw inflate 解开（zip 条目 deflate raw）
+  const xml = inflateRawSync(dec.subarray(0, 64)).length > 0;          // 探一下可用性
+  return { size: dec.length, ok: xml };
+}
+```
+
+worker 里同理可用（shim 与主 isolate 同 loader 面，worker 内 `import "node:crypto"`
+直接工作；重计算挪 worker 走场景 87 骨架）。
+
+验证：
+
+```bash
+./bin/oj probe runtime nodecompat     # 承诺面 + 官方向量，exit 0 = 面 OK
+./bin/oj test                          # 用例里真跑解密链
+```
+
+**常见坑**：
+
+- **裸名 import 的分叉**：`import "buffer"` 在 node_modules 装了同名包时命中包、
+  没装才回落 shim——装包前后行为会变；要 shim 就写 `node:buffer` 精确名。
+- **未承诺成员直接 throw**（文案逐字 `node:zlib.gzipSync is not in oj's shim surface
+  (see probe-nodecompat)`）：照抄 Node 全 API 会炸——库依赖面先核对承诺表；
+  `gzipSync`/`scrypt`/`aes-gcm`/`createCipher`（无 iv 的旧 API）都不在面。
+- **cipher 薄壳语义**：`update()` 只累积返回空 Buffer，运算在 `final()` 一次性做——
+  别按流式分块 update 语义用；PKCS#7 填充固定开（`setAutoPadding` 不承诺）。
+- rc4 无 iv 无填充、key 非空（`rc4: key must not be empty`）；aes key 字节数必须
+  16/24/32（报 `<algo>: key must be N bytes (got M)`）、iv 必须 16 字节。
+- 解密报 `bad decrypt` = key/iv/数据不对或密文截断（padding 校验失败），先核对
+  派生 key 字节。
+- 承诺面之外没有兼容承诺——升级 oj 不会静默扩大面；新成员要显式加（改 shim 面 +
+  `probe-nodecompat` 向量）。

@@ -21,11 +21,43 @@
 **P1a 框架侧（engine 内置 P1 的本仓部分，计划
 `docs/superpowers/plans/2026-12-07-p1a-shim-wiring.md`）**：
 
-- worker 面接线：`new Worker` 在 oj serve / oj exec / oj test 可用（`work:` 配置段生效；
-  换代清扫挂热重载交接；嵌套 worker 计入同 manager 配额）。
-- REQ-U3 node shim：`node:crypto` / `node:buffer` / `node:zlib` 定向 shim（Rust 原语 +
-  vendor Buffer + loader 映射）+ `probe-nodecompat` 探针。
-- heap 50% 前置闸 + probe-worker 补 OOM 回收腿与主 loop 延迟腿（spec §5.1 验收补全）。
+- **worker 面接线（解 v0.1.149 的「P0 交付面披露」）**：`new Worker` 在 oj serve / oj exec /
+  oj test 三形态可用——worker manager 随 Backend 在统一装配点 `assemble_backend` 装配
+  单例（`oj/src/app.rs`；经 `OnceLock<Weak>` 槽注入解「manager→make→槽→manager」强环，
+  嵌套 worker 的 `StableState.work` 烘焙同链），`work:` 配置段生效；manager 跨热更代际
+  存活，reload 换代交接做 `bump_generation` + `sweep_generation` 清扫（钩子上移到放闸
+  之前，消除代际竞态窗口）；**嵌套 worker**（worker 内再 `new Worker`）可用且计入同一
+  manager 配额（`work.max_workers` 全局共享）。裸嵌入式 Bridge（不经 `App::from_config`）
+  无 worker 平面，`new Worker` 仍抛 `worker plane not configured`。spec 解析出的 entry
+  无父目录显式报错 `worker entry has no parent directory: <path>`（替代静默）。冻结文案
+  全部保持逐字：`worker plane not configured` / `worker limit reached (live=N, max=M)` /
+  `worker heapLimitBytes below minimum (32MiB)` / kind=busy / kind=overweight /
+  `worker handler returned without postMessage`。
+- **REQ-U3 node shim**：`node:crypto` / `node:buffer` / `node:zlib` 定向 shim——
+  ① Rust 原语 + op（`src/bridge/node_compat.rs`：sha1/hmac/pbkdf2/aes-cbc/rc4/zlib，
+  冻结错误文案 `unsupported cipher: <algo>` / `rc4: key must not be empty` /
+  `pbkdf2: iterations and keylen must be positive` / `bad decrypt` /
+  `aes-cbc: key must be 16/24/32 bytes (got N)` / `aes-cbc: iv must be 16 bytes (got N)`）；
+  ② vendor feross/buffer 6.0.3（`vendor_buffer.js`，lazy ESM、无 `process` 依赖，
+  Buffer 全导出面）；③ shim 门面三模块逐成员承诺（crypto：createHash[md5/sha1/sha256]/
+  createHmac/pbkdf2Sync/randomBytes/createCipheriv/createDecipheriv[aes-128/192/256-cbc+rc4]；
+  buffer：Buffer 全导出面；zlib：inflateRawSync/deflateRawSync——白名单 Proxy，未承诺成员
+  逐字抛 `node:<mod>.<name> is not in oj's shim surface (see probe-nodecompat)`，
+  含原型成员）；④ loader 映射契约（`src/bridge/module_loader.rs` SHIM_SURFACE）：`node:<name>`
+  精确名短路映射、裸名在 node_modules 全程未命中时回落（**node_modules 优先**，装包前后
+  行为会变）、子路径（`node:crypto/sub`）不映射、直书 `ojshim:` 拒绝（`'<specifier>' is an
+  internal oj shim namespace; import 'node:<name>' instead`）；`Node builtin '<name>' is not
+  available in oj runtime` 语义对 crypto/buffer/zlib 三名收窄，其余内建不变。新增
+  `probe-nodecompat` 探针（官方测试向量验收承诺面 + throw 文案逐字 + 回落规则）。
+- **heap 50% 前置闸（spec §5.1）**：`w.post` 的 overweight 判定阈值 =
+  `min(max_message_bytes, 生效堆/2)`（生效堆 = `heapLimitBytes` 显式值或缺省
+  `server.js_heap_limit_bytes`，未限额时仅 `max_message_bytes`）——生产缺省 256MiB 堆 /
+  128MiB 消息下 min 后仍是 128MiB，**缺省配置行为不变**；调小堆会同步收紧消息闸。
+- **probe-worker 六腿（spec §5.1 验收补全）**：原四腿（roundtrip / budget / overweight 拒 /
+  死后名额释放）之外补 **OOM 回收腿**（64MiB heap worker 逐笔小分配爬升 → near-heap-limit
+  terminate → kind=oom → isolate 丢弃名额释放可再 spawn）与**主 loop 延迟腿**（worker 紧
+  死循环独占线程 10s，探针 runtime 最大 tick 延迟 < 500ms）。`oj probe runtime` 探针共
+  四个：`bundle` / `worker` / `budget` / `nodecompat`。
 - fix(log)：日志时间戳时区对齐操作系统——tracing fmt 层从默认 UTC timer 换 `ChronoLocal`
   （`%Y-%m-%dT%H:%M:%S%.6f%:z`，本地时区 + 显式偏移，RFC3339 可解析）；此前与日志文件名/
   清理逻辑的 `chrono::Local` 自相矛盾（文件名本地、行内 UTC）。
