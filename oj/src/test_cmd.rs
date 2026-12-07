@@ -239,6 +239,15 @@ async fn run_on_runtime(
             .await
             .map_err(|e| format!("ext_boot: {e}"))?;
     }
+    // worker plane 锚点（v0.1.150 P1a T5）：测试文件全量注册后统一执行，逐文件锚
+    // 会过期——以 CWD 为 `new Worker` spec 的 base_dir（manager 已随 assemble_backend
+    // 注入 stable.work，经 from_config 同源）。
+    {
+        let st = rt.op_state();
+        st.borrow_mut()
+            .borrow_mut::<only_js::bridge::ReqState>()
+            .base_dir = std::env::current_dir().ok();
+    }
 
     // 逐个加载 *.test.ts（side esm），执行其顶层 describe/it 完成用例注册。
     let mut seq: u64 = 0;

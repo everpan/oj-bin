@@ -597,6 +597,14 @@ async fn do_reload(
         resume.store(true, std::sync::atomic::Ordering::SeqCst);
         t
     };
+    // worker plane 换代清扫（v0.1.150 P1a T5）：时序锚 = 旧任务池 shutdown_and_join
+    // 之后、App swap 之前。空闲旧代 worker 即时 terminate；忙者消息边界 retire
+    // （dispatch 回到循环顶自葬——P0 语义）；此后新代 spawn 记新代数、名额独立。
+    // manager 跨代同一（热更复用 Backend，StableState.work 烘焙链共享同一 Arc）。
+    if let Some(mgr) = ctx.backend.stable().work.as_ref() {
+        mgr.bump_generation();
+        mgr.sweep_generation(mgr.generation());
+    }
     // 任务管理 API 随新代重建（有池才挂）。
     if let Some(p) = new_tasking.pool.clone() {
         let state = new_app.tasks_api_state(p.registry.clone(), Some(p));

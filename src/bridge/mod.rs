@@ -528,6 +528,10 @@ pub struct ReqState {
     /// 本请求所属模块版本（与 module 同点注入，唯一写点在 checkout_reset；
     /// `http.module.version` 的数据源；None = 无上下文）。
     pub module_version: Option<String>,
+    /// `new Worker` spec 的目录锚（v0.1.150 P1a T5）：任务 / exec 脚本等无模块上下文
+    /// 的 driver 由入口注入**入口文件自身目录**；模块 handler 走 ModuleCtx 反查
+    /// （两者皆缺 = op 报需目录锚错误）。reset 即失效。
+    pub base_dir: Option<std::path::PathBuf>,
     /// 本请求钉住的装配快照（v0.1.122 热装配）：checkout_reset 唯一写点，与 module
     /// 同源取自 run_module 先取的快照——同请求内多次读持同一代，请求中途换代不混代。
     /// 读点：guard/query/db_import 的 registry、modules、tenant 旗标。
@@ -578,6 +582,7 @@ impl ReqState {
         self.ws_sess = None;
         self.module = None;
         self.module_version = None;
+        self.base_dir = None;
         self.assembly = None;
         self.system = false;
         self.stream_tx.borrow_mut().take();
@@ -995,6 +1000,13 @@ impl Bridge {
             Ok(rt) => rt,
             Err(e) => return TaskExit::Crashed(e.to_string()),
         };
+        // worker plane 锚点（v0.1.150 P1a T5）：任务无模块上下文 → `new Worker` 的
+        // base_dir = 任务文件自身目录（spec 相对任务文件解析，与相对 import 同锚）。
+        {
+            let st = rt.op_state();
+            st.borrow_mut().borrow_mut::<ReqState>().base_dir =
+                path.parent().map(|p| p.to_path_buf());
+        }
         let id = match rt
             .load_side_es_module_from_code(&spec, format!("{src}\n"))
             .await

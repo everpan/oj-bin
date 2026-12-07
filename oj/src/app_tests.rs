@@ -1133,3 +1133,66 @@ fn given_kv_plugin_but_no_redis_config_when_kv_is_distributed_then_false() {
     // 真正配置了目标 profile → 分布式 KV。
     assert!(kv_is_distributed(&cfg, "cache"));
 }
+
+// ---- v0.1.150 P1a T5：worker 面 serve 接线 ----
+
+// Given assemble_backend（serve/exec/test 三形态的共同装配点）装出带 work 的 Bridge
+// When 模块 handler 内 `new Worker('./w')` + post 往返
+// Then 回包直达（manager 注入 + ModuleCtx 反查 base_dir 全链可用）
+#[tokio::test(flavor = "current_thread")]
+async fn serve_wiring_new_worker_usable() {
+    let base = std::env::temp_dir().join(format!("oj-serve-work-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let moddir = base.join("src").join("wmod");
+    std::fs::create_dir_all(&moddir).unwrap();
+    std::fs::write(
+        moddir.join("manifest.yaml"),
+        "name: wmod\ndesc: d\nversion: 0.1.0\n",
+    )
+    .unwrap();
+    std::fs::write(
+        moddir.join("api.js"),
+        "export default { get: async () => { const w = new Worker('./w'); const r = await w.post({x: 7}); json.ok({ echo: r.echo }); } };",
+    )
+    .unwrap();
+    std::fs::write(
+        moddir.join("w.js"),
+        "onmessage = (e) => { postMessage({ echo: e.message.x }); };",
+    )
+    .unwrap();
+    let cfg = Config::default();
+    let backend = super::assemble_backend(
+        &cfg,
+        &serde_json::Value::Null,
+        &base,
+        &[(base.join("src"), true)],
+        "/v1/api",
+        true,
+        &ResourceProfiles::default(),
+        None,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    let mgr = backend
+        .stable()
+        .work
+        .clone()
+        .expect("serve 装配应注入 worker manager");
+    let b = backend.make_bridge()();
+    let cap = b
+        .run_module(
+            &moddir.join("api.js"),
+            "get",
+            Default::default(),
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .expect("run_module");
+    let v: serde_json::Value = serde_json::from_slice(&cap.body).unwrap();
+    assert_eq!(v["code"], 0, "{}", v["msg"]);
+    assert_eq!(v["data"], serde_json::json!({ "echo": 7 }), "{}", v);
+    mgr.shutdown_join();
+    let _ = std::fs::remove_dir_all(&base);
+}

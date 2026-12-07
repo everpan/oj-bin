@@ -1151,6 +1151,8 @@ async fn worker_main(
             // 回包方向 overweight 闸（终审#2）：max_message_bytes 语义双向（WorkCfg
             // 注释已如此声明），worker isolate 需要自己的入口口径。
             max_message_bytes: limits.max_message_bytes,
+            // 嵌套 spawn 的 spec 锚 = 本 worker entry 目录（v0.1.150 T5，裁决 2）。
+            base_dir: entry.parent().map(Path::to_path_buf).unwrap_or_default(),
         });
     }
 
@@ -1277,6 +1279,9 @@ struct WorkerRt {
     cur_seq: Option<u64>,
     /// 单条消息（载荷或回包）字节上限（WorkLimits.max_message_bytes 注入）。
     max_message_bytes: u64,
+    /// 本 worker entry 自身目录（v0.1.150 P1a T5）：worker isolate 内嵌套
+    /// `new Worker` 的 base_dir 锚——spawn 时已知 entry 路径，随运行期面注入。
+    base_dir: PathBuf,
 }
 
 /// op_worker_msg_take 的返回形状（bytes 经 ToJsBuffer 序列化为 Uint8Array——
@@ -1384,15 +1389,27 @@ fn work_handle(
     Ok((mgr, wid, budget_ms.map(Duration::from_millis)))
 }
 
-/// base_dir = 当前模块目录：ReqState.module（run_module 注入的模块名）反向查
-/// 装配快照的 modules 表——键即模块目录绝对路径（既有语义，不发明新目录概念）。
+/// base_dir 解析链（v0.1.150 P1a T5 起三锚，先到先得）：
+/// ① worker isolate（嵌套 spawn）：锚 = 本 worker entry 自身目录（spawn 时已知，
+///    随 WorkerRt 注入）——P0 的「worker spec requires module context」报错就此退役，
+///    嵌套 worker 与外层同一 manager（StableState.work 烘焙链），配额天然共享；
+/// ② 任务 / exec 脚本等无模块上下文的 driver：锚 = 入口文件自身目录（run_task /
+///    exec run_script 注入 ReqState.base_dir）；
+/// ③ 模块 handler：ReqState.module（run_module 注入的模块名）反向查装配快照的
+///    modules 表——键即模块目录绝对路径（既有语义，不发明新目录概念）。
 /// `import.meta.url` 不可用：handler 经 `__ojRun`（classic direct eval）执行，
 /// 非模块上下文；ModuleCtx 自身不携带目录，RequestInfo 亦无。
 fn module_base_dir(state: &OpState) -> Result<PathBuf, JsErrorBox> {
+    if let Some(w) = state.try_borrow::<WorkerRt>() {
+        return Ok(w.base_dir.clone());
+    }
     let rs = state.borrow::<ReqState>();
+    if let Some(d) = &rs.base_dir {
+        return Ok(d.clone());
+    }
     let name = rs.module.clone().ok_or_else(|| {
         JsErrorBox::generic(
-            "worker spec requires module context (new Worker runs inside module handlers)",
+            "worker spec requires a directory anchor (module handler, task, or script path)",
         )
     })?;
     let asm = rs
@@ -1411,7 +1428,8 @@ fn module_base_dir(state: &OpState) -> Result<PathBuf, JsErrorBox> {
 }
 
 /// `new Worker(spec, opts?)`：堆限额链（显式值 ≥ 32MiB，缺省 = stable.js_heap_limit，
-/// 256MiB 生产缺省——显式值可高于缺省、不得低于下限）→ 模块目录反查 → spec 解析
+/// 256MiB 生产缺省——显式值可高于缺省、不得低于下限）→ base_dir 三锚解析
+/// （[`module_base_dir`]：worker entry 目录 / 任务·脚本目录 / 模块目录反查）→ spec 解析
 /// （无扩展名 .ts 优先 .js；带扩展名逐字）→ spawn。同步阻塞至 entry 装载回执
 /// （spawn 失败同步可见：EntryNotFound / EntryCrashed / 限额满）。
 #[op2]

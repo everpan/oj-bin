@@ -1793,6 +1793,12 @@ pub async fn assemble_backend(
         ownership_deny,
         allow_as_tenant: cfg.tenant.allow_as_tenant,
     })));
+    // worker plane 槽（v0.1.150 P1a T5）：闭包读 Weak（manager 建成回填后 upgrade）
+    // ——解「manager→make→槽→manager」强环；嵌套 worker 的 StableState.work 烘焙链
+    // 由此拿回同一 manager。
+    let work_slot: Arc<
+        std::sync::OnceLock<std::sync::Weak<only_js::bridge::work_pool::WorkerManager>>,
+    > = Arc::new(std::sync::OnceLock::new());
     let make_bridge_of = {
         let (dbs, kv, loader, es, bus) = (
             dbs.clone(),
@@ -1801,6 +1807,7 @@ pub async fn assemble_backend(
             es.clone(),
             bus.clone(),
         );
+        let work_slot = work_slot.clone();
         let blobs = blobs.clone();
         let kafkas = kafkas.clone();
         let rabbits = rabbits.clone();
@@ -1939,11 +1946,28 @@ pub async fn assemble_backend(
                     generic_axes: Some(generic_axes.clone()),
                     // ojInfo() 数据源：与 StableState.oj_info 同一 Arc（`oj info` CLI 同源）。
                     oj_info: Some(oj_info.clone()),
-                    // worker plane：serve 侧接线在 v0.1.149 后续任务（None = new Worker 抛 not configured）。
-                    work: None,
+                    // worker plane（v0.1.150 P1a T5）：manager 经槽注入（Weak upgrade）——
+                    // serve/exec/test 三形态同一装配点，None 仅在 manager 建成前不可达。
+                    work: work_slot.get().and_then(std::sync::Weak::upgrade),
                 },
             )
         }
+    };
+    // worker plane（v0.1.150 P1a T5）：manager 随 Backend 装配单例——serve / exec /
+    // test 三形态同一份（本函数是共同装配点；热更复用 Backend 不重建，manager 天然
+    // 跨代存活，do_reload 只做 bump+sweep）。`work:` 配置（cfg.work）在此转换为
+    // 运行期预算面；default_heap = server.js_heap_limit（worker 显式缺省同源）。
+    let make_bridge_of: Arc<
+        dyn Fn(Option<Arc<std::sync::atomic::AtomicBool>>) -> Bridge + Send + Sync,
+    > = Arc::new(make_bridge_of);
+    let work_mgr = {
+        let f = make_bridge_of.clone();
+        let mgr = only_js::bridge::work_pool::WorkerManager::new(
+            Arc::new(move || f(None)),
+            only_js::bridge::work_pool::WorkLimits::from_cfg(&cfg.work, js_heap_limit),
+        );
+        let _ = work_slot.set(Arc::downgrade(&mgr));
+        mgr
     };
     // 共享 StableState：与 actor 工厂同一组后端 Arc（StableState 唯一构造点——
     // 原 from_config 尾部的组装段迁入，「单一 StableState」不变量由此得到唯一载体）。
@@ -2015,14 +2039,14 @@ pub async fn assemble_backend(
         reload: reload_slot,
         // bridge.call 派发槽（v0.1.131）：与 make_bridge 的 Extras.dispatch 同一 Arc。
         dispatch: dispatch_slot.clone(),
-        generic_axes, // 与 make_bridge 的 Extras.generic_axes 同一 Arc。
-        oj_info,      // 与 make_bridge 的 Extras.oj_info 同一 Arc（ojInfo() 数据源）。
-        work: None,   // worker plane：serve 侧接线在 v0.1.149 后续任务。
+        generic_axes,         // 与 make_bridge 的 Extras.generic_axes 同一 Arc。
+        oj_info,              // 与 make_bridge 的 Extras.oj_info 同一 Arc（ojInfo() 数据源）。
+        work: Some(work_mgr), // worker plane（v0.1.150 P1a T5）：与 Extras.work 同一 manager。
     });
     Ok(Backend {
         stable,
         auth_guard: auth,
-        make_bridge_of: Arc::new(make_bridge_of),
+        make_bridge_of, // 已是 Arc<dyn Fn(Option<…>) -> Bridge>（worker 槽接线时统一包 Arc）。
         input_contracts,
     })
 }

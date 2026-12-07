@@ -467,9 +467,22 @@ async fn no_reply_at_boundary_yields_handler_error() {
     assert_eq!(err.message, "worker handler returned without postMessage");
     assert_eq!(mgr.live(), 1, "名额不丢");
     // busy 已释放：下一条可收（不再 Busy），同样在边界落 handler 错误而非悬挂。
-    let t2 = mgr
-        .post(id, json_payload(serde_json::json!({ "x": 2 })), None)
-        .expect("second post 应成功（busy 已释放）");
+    // busy 清位在 dispatch 循环尾、回包路由在 dispatch 内——两刻度间裸 post 会撞
+    // Busy（并行负载下实测会 flake），照 reply_wins_over_handler_error 先例做有界
+    // Busy 重试；钉「可续收 + 边界兜底」语义，不钉时点。
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let t2 = loop {
+        match mgr.post(id, json_payload(serde_json::json!({ "x": 2 })), None) {
+            Ok(t) => break t,
+            Err(PostError::Busy) => {}
+            Err(e) => panic!("busy 已释放，second post 被拒: {e:?}"),
+        }
+        assert!(
+            Instant::now() < deadline,
+            "second post never accepted within 5s"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    };
     let err2 = within_5s(t2.result()).await.expect_err("第二条同样无回包");
     assert_eq!(err2.kind, ErrorKind::Handler, "{err2:?}");
     mgr.shutdown_join();
@@ -500,6 +513,11 @@ async fn recv_cap_overflow_drops_excess() {
         .post(id, json_payload(serde_json::json!({ "x": 0 })), None)
         .expect("post");
     let reply = within_5s(ticket.result()).await.expect("首条回包进工单");
+    // 等 dispatch 回到消息边界（4 笔 postMessage 全部尝试完毕）再排空：否则
+    // 并行负载下测试的 take 会插进 worker 的 push 序列，#3 在排空后入队即可容纳
+    //（cap 语义是时点占用，不是全局计数），断言失真——本用例钉「一次性超发丢弃」，
+    // 必须在全部 push 落定后裁决。
+    poll_until(|| !mgr.busy(id), "dispatch boundary");
     assert_eq!(reply.json, serde_json::json!({ "i": 0 }));
     let t1 = mgr.recv(id).expect("recv ticket #1");
     assert_eq!(
@@ -591,7 +609,7 @@ async fn reply_wins_over_handler_error() {
 // ===== Task 3：JS Worker 面（op 通道 + bootstrap Worker 类 + spec 解析）=====
 
 use crate::bridge::module_loader::LoaderShared;
-use crate::bridge::{Extras, ModuleCtx, SchemaRegistry};
+use crate::bridge::{Extras, ModuleCtx, SchemaRegistry, TaskExit};
 
 /// 临时模块目录：manifest.yaml + api.js（免转译）+ worker entry "w.js"。
 /// manifest 只是规范占位（spec 解析锚定装配 modules 表，不读 manifest）。
@@ -782,6 +800,7 @@ fn boundary_prunes_replied_slot() {
         replied: std::collections::HashSet::new(),
         cur_seq: None,
         max_message_bytes: u64::MAX,
+        base_dir: PathBuf::new(),
     };
     // 64 笔消息周期：dispatch 置 cur_seq → 首条回包路由（等价插入代表
     // op_work_reply 的 replied.insert + slab.complete）→ boundary 收口。
@@ -893,10 +912,23 @@ async fn reply_overweight_first_rejected_at_post() {
         .expect_err("回包超限应落 overweight");
     assert_eq!(err.kind, ErrorKind::Overweight, "{err:?}");
     assert!(err.message.contains("worker reply overweight"), "{err:?}");
-    // worker 存活：第二条同样走完（不 crash 不悬挂）。
-    let t2 = mgr
-        .post(id, json_payload(serde_json::json!({ "x": 1 })), None)
-        .expect("second post");
+    // worker 存活：第二条同样走完（不 crash 不悬挂）。回包路由先于 busy 释放
+    //（op_work_reply 在 dispatch 内 complete，busy 在循环尾才清位）——并行负载下
+    // 裸 post 会撞 Busy；照 reply_wins_over_handler_error 先例做有界 Busy 重试，
+    // 钉「可续收」不钉时点。
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let t2 = loop {
+        match mgr.post(id, json_payload(serde_json::json!({ "x": 1 })), None) {
+            Ok(t) => break t,
+            Err(PostError::Busy) => {}
+            Err(e) => panic!("worker 应可续收，second post 被拒: {e:?}"),
+        }
+        assert!(
+            Instant::now() < deadline,
+            "second post never accepted within 5s"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    };
     let err2 = within_5s(t2.result()).await.expect_err("第二条同超限");
     assert_eq!(err2.kind, ErrorKind::Overweight);
     mgr.shutdown_join();
@@ -991,6 +1023,189 @@ async fn js_worker_onerror_death_whitelist() {
         data["onerrorDead"], true,
         "terminated 死亡类应触发 onerror: {data}"
     );
+    mgr.shutdown_join();
+}
+
+// ===== T5（v0.1.150 P1a）：嵌套配额 / task 锚点 / worker shim 面 =====
+
+const SHA1_ABC: &str = "a9993e364706816aba3e25717850c26c9cd0d89d";
+
+/// T5 夹具临时目录（进程 id + 用例名 + 原子计数，先清残再建）。
+fn t5_dir(name: &str) -> PathBuf {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "oj-work-t5-{name}-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, AtomicOrdering::SeqCst)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir t5 dir");
+    dir
+}
+
+/// 带 loader + 槽位 work 的 Bridge（T5 夹具）：project_root = dir（worker spec 的
+/// ensure_within 钳制与 node: shim 的 loader 映射都依赖它）；Extras.work 从槽读
+/// Weak——manager 建成回填后 upgrade。这正是 serve 装配（app.rs work_slot）的
+/// 同款解环：worker isolate 的 `new Worker` 经同一 StableState.work 烘焙链拿回
+/// 同一 manager（嵌套配额天然共享的前提）。
+fn loader_bridge(
+    dir: &Path,
+    slot: &Arc<std::sync::OnceLock<std::sync::Weak<WorkerManager>>>,
+) -> Bridge {
+    Bridge::with_dbs_and_loader(
+        HashMap::new(),
+        Arc::new(InMemoryKV::new()),
+        SchemaRegistry::new(),
+        false,
+        Some(Arc::new(LoaderShared {
+            project_root: dir.to_path_buf(),
+            ts: false,
+        })),
+        Extras {
+            work: slot.get().and_then(std::sync::Weak::upgrade),
+            ..Default::default()
+        },
+    )
+}
+
+fn loader_make(
+    dir: PathBuf,
+    slot: Arc<std::sync::OnceLock<std::sync::Weak<WorkerManager>>>,
+) -> BridgeMake {
+    Arc::new(move || loader_bridge(&dir, &slot))
+}
+
+/// 嵌套 worker 计入同 manager 配额（裁决 2）：worker entry 内 `new Worker` 成功且
+/// manager.live() 计入（外层 + 嵌套 = 2，同一 manager）；max_workers=1 时嵌套
+/// spawn 同步抛 worker limit reached（文案冻结），名额不被嵌套侵占。
+#[tokio::test(flavor = "current_thread")]
+async fn nested_worker_shares_quota() {
+    // 腿 1：嵌套成功 + live()==2。
+    let dir = t5_dir("nested-ok");
+    let outer = dir.join("w.js");
+    std::fs::write(
+        &outer,
+        "onmessage = async (e) => { const n = new Worker('./nested'); const r = await n.post({x: e.message.x}); postMessage({echo: r.echo}); };",
+    )
+    .unwrap();
+    std::fs::write(dir.join("nested.js"), ECHO_ENTRY).unwrap();
+    let slot = Arc::new(std::sync::OnceLock::new());
+    let mgr = WorkerManager::new(
+        loader_make(dir.clone(), slot.clone()),
+        work_limits(5000, 60_000, 1 << 20, 4),
+    );
+    slot.set(Arc::downgrade(&mgr)).expect("slot set once");
+    let id = spawn_worker(&mgr, &outer);
+    let ticket = mgr
+        .post(id, json_payload(serde_json::json!({ "x": 3 })), None)
+        .expect("post");
+    let reply = within_5s(ticket.result()).await.expect("reply");
+    assert_eq!(
+        reply.json,
+        serde_json::json!({ "echo": 3 }),
+        "{:?}",
+        reply.json
+    );
+    poll_until(
+        || mgr.live() == 2,
+        "nested worker counted in manager live()",
+    );
+    mgr.shutdown_join();
+
+    // 腿 2：max_workers=1 → 嵌套 spawn 超限，错误信封带 worker limit reached。
+    let dir2 = t5_dir("nested-limit");
+    let outer2 = dir2.join("w.js");
+    std::fs::write(
+        &outer2,
+        "onmessage = async () => { try { const n = new Worker('./nested'); await n.post({x:1}); postMessage({ok:true}); } catch (e) { postMessage({ok:false, msg: String(e && e.message || e)}); } };",
+    )
+    .unwrap();
+    std::fs::write(dir2.join("nested.js"), ECHO_ENTRY).unwrap();
+    let slot2 = Arc::new(std::sync::OnceLock::new());
+    let mgr2 = WorkerManager::new(
+        loader_make(dir2.clone(), slot2.clone()),
+        work_limits(5000, 60_000, 1 << 20, 1),
+    );
+    slot2.set(Arc::downgrade(&mgr2)).expect("slot set once");
+    let id2 = spawn_worker(&mgr2, &outer2);
+    let ticket2 = mgr2
+        .post(id2, json_payload(serde_json::json!({ "x": 0 })), None)
+        .expect("post");
+    let reply2 = within_5s(ticket2.result()).await.expect("reply2");
+    assert_eq!(
+        reply2.json["ok"], false,
+        "嵌套超限应 reject: {:?}",
+        reply2.json
+    );
+    assert!(
+        reply2.json["msg"]
+            .as_str()
+            .unwrap_or("")
+            .contains("worker limit reached"),
+        "超限文案应冻结: {:?}",
+        reply2.json
+    );
+    assert_eq!(mgr2.live(), 1, "嵌套被拒后仅外层占名额");
+    mgr2.shutdown_join();
+}
+
+/// task 上下文的 `new Worker` 锚点（brief `task_worker_base_dir_resolves`）：任务
+/// 经 run_task 驱动，无模块上下文 → base_dir 回落 = 任务文件自身目录（run_task
+/// 注入 ReqState.base_dir），spec './w' 解析落在 tasks/ 下。
+#[tokio::test(flavor = "current_thread")]
+async fn task_worker_base_dir_resolves() {
+    // entry 全 .js（直读不转译，无 transpile 计数器面）——无需 TRANSPILE_TEST_LOCK。
+    let dir = t5_dir("task-anchor");
+    std::fs::create_dir_all(dir.join("tasks")).unwrap();
+    std::fs::write(dir.join("tasks").join("w.js"), ECHO_ENTRY).unwrap();
+    std::fs::write(
+        dir.join("tasks").join("task_worker.js"),
+        "const w = new Worker('./w');\nconst r = await w.post({x: 5});\nif (r.echo !== 5) throw new Error('BAD=' + JSON.stringify(r));\n",
+    )
+    .unwrap();
+    let slot = Arc::new(std::sync::OnceLock::new());
+    let mgr = WorkerManager::new(
+        loader_make(dir.clone(), slot.clone()),
+        work_limits(5000, 60_000, 1 << 20, 2),
+    );
+    slot.set(Arc::downgrade(&mgr)).expect("slot set once");
+    let b = loader_bridge(&dir, &slot);
+    let exit = within_5s(b.run_task(
+        &dir.join("tasks").join("task_worker.js"),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        Duration::from_secs(30),
+    ))
+    .await;
+    assert!(
+        matches!(exit, TaskExit::Stopped),
+        "task 内嵌套 spawn+roundtrip 应 TLA 完成: {exit:?}"
+    );
+    mgr.shutdown_join();
+}
+
+/// worker isolate 的 shim 面（裁决 4，T3 遗留腿）：worker entry 内 node:crypto
+/// 经 loader 映射的 lazy ESM 可用（bootstrap 桥是全 runtime 的），向量独立预置。
+#[tokio::test(flavor = "current_thread")]
+async fn worker_shim_surface_available() {
+    // entry 全 .js（直读不转译，无 transpile 计数器面）——无需 TRANSPILE_TEST_LOCK。
+    let dir = t5_dir("shim");
+    std::fs::write(
+        dir.join("w.js"),
+        "onmessage = async (e) => { const nc = await import('node:crypto'); postMessage({ hex: nc.createHash('sha1').update(String(e.message.s)).digest('hex') }); };",
+    )
+    .unwrap();
+    let slot = Arc::new(std::sync::OnceLock::new());
+    let mgr = WorkerManager::new(
+        loader_make(dir.clone(), slot.clone()),
+        work_limits(5000, 60_000, 1 << 20, 2),
+    );
+    slot.set(Arc::downgrade(&mgr)).expect("slot set once");
+    let id = spawn_worker(&mgr, &dir.join("w.js"));
+    let ticket = mgr
+        .post(id, json_payload(serde_json::json!({ "s": "abc" })), None)
+        .expect("post");
+    let reply = within_5s(ticket.result()).await.expect("reply");
+    assert_eq!(reply.json["hex"], SHA1_ABC, "{:?}", reply.json);
     mgr.shutdown_join();
 }
 

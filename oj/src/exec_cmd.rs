@@ -15,7 +15,7 @@ use std::rc::Rc;
 use deno_core::{JsRuntime, ModuleSpecifier, PollEventLoopOptions, RuntimeOptions};
 use only_js::bridge::OjModuleLoader;
 use only_js::bridge::{
-    boot_runtime, bridge_ext_init, patch_fs_loaded_sources, ws_client_extensions,
+    ReqState, boot_runtime, bridge_ext_init, patch_fs_loaded_sources, ws_client_extensions,
 };
 use tokio::runtime::Builder as TokioBuilder;
 
@@ -269,6 +269,12 @@ pub(crate) async fn run_script(
     // 一次性 runtime 无需 ?v=mtime 版本化（桥内 versioned_specifier 未导出；exec 无热重载）。
     let abs = std::fs::canonicalize(script)
         .map_err(|e| format!("exec: canonicalize {}: {e}", script.display()))?;
+    // worker plane 锚点（v0.1.150 P1a T5）：exec 脚本目录 = `new Worker` spec 的
+    // base_dir（相对 import 同锚）。
+    {
+        let st = rt.op_state();
+        st.borrow_mut().borrow_mut::<ReqState>().base_dir = abs.parent().map(|p| p.to_path_buf());
+    }
     let spec = ModuleSpecifier::from_file_path(&abs)
         .map_err(|_| format!("exec: bad script path: {}", script.display()))?;
     eval_module(
@@ -288,6 +294,11 @@ pub(crate) async fn run_code(
 ) -> Result<i32, String> {
     let mut rt = build_runtime(backend, options);
     boot_if_set(&mut rt, backend).await?;
+    // worker plane 锚点（v0.1.150 P1a T5）：内联代码无文件 → CWD 为锚。
+    {
+        let st = rt.op_state();
+        st.borrow_mut().borrow_mut::<ReqState>().base_dir = std::env::current_dir().ok();
+    }
     // 单表达式默认回显其值（REPL/devtools 风格）；非单表达式原样执行。
     let code = only_js::bridge::transpile::wrap_expr_value_for_print(code)
         .unwrap_or_else(|| code.to_string());
@@ -349,6 +360,11 @@ pub(crate) async fn run_repl(
 ) -> Result<i32, String> {
     let mut rt = build_runtime(backend, options);
     boot_if_set(&mut rt, backend).await?;
+    // worker plane 锚点（v0.1.150 P1a T5）：REPL 无文件 → CWD 为锚。
+    {
+        let st = rt.op_state();
+        st.borrow_mut().borrow_mut::<ReqState>().base_dir = std::env::current_dir().ok();
+    }
     println!(
         "oj REPL —— 后端全局（db/kv/blob/.../console/log）已就绪；Ctrl-D / Ctrl-C 退出；↑/↓ 翻历史。"
     );
@@ -715,6 +731,42 @@ mod tests {
             .unwrap(),
             0
         );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// T5（v0.1.150 P1a）：exec 路径装配点直测——assemble_backend 注入 manager 后，
+    /// exec 脚本内 `new Worker` 以脚本目录为锚往返可用（run_script 注入 base_dir）。
+    #[tokio::test(flavor = "current_thread")]
+    async fn exec_wiring_new_worker_usable() {
+        let tmp = std::env::temp_dir().join(format!("oj-exec-work-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(
+            tmp.join("w.js"),
+            "onmessage = (e) => { postMessage({ echo: e.message.x }); };",
+        )
+        .unwrap();
+        let script = write_script(
+            &tmp,
+            "use_worker.ts",
+            r#"const w = new Worker("./w.js");
+const r = await w.post({ x: 9 });
+if (r.echo !== 9) throw new Error("BAD=" + JSON.stringify(r));
+"#,
+        );
+        let backend = backend_fixture(&tmp).await;
+        assert_eq!(
+            run_script_ext(&backend, &script, vec![], None)
+                .await
+                .unwrap(),
+            0
+        );
+        backend
+            .stable()
+            .work
+            .clone()
+            .expect("exec 装配应注入 worker manager")
+            .shutdown_join();
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
