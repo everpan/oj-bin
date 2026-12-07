@@ -21,15 +21,35 @@
 **P2 框架侧（engine 内置 P2 的本仓部分，计划
 `docs/superpowers/plans/2026-12-08-p2-wasm-channel.md`）**：
 
-- `probe-wasm` 探针（REQ-U4）：oj runtime 内 WebAssembly 装载/实例化/线性内存验收。
+- `probe-wasm` 探针（REQ-U4）：oj runtime 内 WebAssembly 装载/实例化/线性内存验收
+  （手工字节模块 `exports.run()===42` 两腿 + `Memory({initial:1}).grow(1)` → 2 页×64KiB；
+  metrics `wasm_bytes`/`exports_ok`/`mem_pages`）。**边界登记**：heap guard（主 isolate
+  `js_heap_limit_bytes` 与 worker `heapLimitBytes` 同）**只盯 JS 堆、不覆盖 wasm
+  backing store**——线性内存多大都不触发 `js heap limit exceeded`；大线性内存页数预算
+  靠消费侧自律，进程级 flag `--wasm-max-mem-pages` 登记为边界、不预防性启用。
 - blob chunk 通道（REQ-U5 收口）：put_stream 族 ops + bootstrap 方法（`putStreamOpen` 返回
   不透明 BigInt uploadId）+ `readChunks`/`writeChunks` lazy helper
   （`ext:bridge_ext/blob_chunks_impl.js`，`createLazyLoader` 通道；read 默认 4MiB/块，短读即停；
   write 逐笔过 op、失败 abort 原样重抛）；**8MiB/笔上限**（op 层冻结文案
-  `blob put_stream_chunk: chunk exceeds 8MiB limit`）；**行为变更：local 后端 finish 后 abort
-  由幂等成功改为 Err `already finished`**（不复写已转正对象；与 s3 NoSuchUpload 同语义，
-  墓碑 FIFO 淘汰上限 1024）；`probe-channel` 48MiB heapBudget 往返验收。
-- pbkdf2 keylen 1MiB 闸（P1a 台账升级条件兑现）。
+  `blob put_stream_chunk: chunk exceeds 8MiB limit`，恰好 8MiB 放行）；**行为变更：local 后端
+  finish 后 abort 由幂等成功改为 Err `already finished`**（完整文案
+  `blob put_stream_abort: upload <id> already finished`；不复写已转正对象；与 s3
+  NoSuchUpload 同语义，墓碑 FIFO 淘汰上限 1024，窗口外老 id 仍幂等成功——`multipartAbort`
+  的幂等口径不变）；helper 为框架内嵌 lazy 通道，**业务 handler 面包装接线在后续任务**
+  （业务代码今天用 putStream 族 + readRange 写等价循环，场景 89）；
+  `probe-channel` 48MiB heapBudget 往返验收（4MiB×12 笔 + FNV-1a 相等，判据绑 heap guard
+  `heap_fired=false`——128MiB 预算内跑完，metrics
+  `bytes`/`chunk_bytes`/`heap_limit`/`heap_fired`）。
+- pbkdf2 keylen 1MiB 闸（P1a 台账升级条件兑现）：`pbkdf2Sync` 的 keylen 上限 1 MiB
+  （排除式 `>`，恰好 1 MiB 放行；冻结文案 `pbkdf2: keylen exceeds 1MiB limit`）——
+  单笔派生大分配防线。
+- `oj probe runtime` 探针清单四 → **六**（`bundle`/`worker`/`budget`/`nodecompat`/
+  `wasm`/`channel`），退码契约与 metrics 键口径不变（消费者只按 verdict 分流）。
+- devkit 四件对齐：api-manual（§6 blob putStream 族速查 + helper 语义/接线披露、§5
+  node:crypto 行 pbkdf2 keylen 上限、§11 六探针表、§13 增 pbkdf2/8MiB/`already finished`/
+  wasm 边界四行）；SKILL 增陷阱四行（大件分块勿整包一口吞 / helper async for await +
+  接线披露 / wasm 线性内存不计 heap guard / pbkdf2 1MiB）；scenarios 增场景 89
+  （50MB 级分块读写 + FNV-1a 滚动校验和）；README 增本条目。
 
 ## v0.1.150（未发布）
 

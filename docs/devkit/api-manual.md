@@ -1063,7 +1063,7 @@ oj 对 `node:` 内建的对接是**定向 shim**——三个模块、逐成员�
 
 | 模块 | 承诺成员 | 说明 |
 |---|---|---|
-| `node:crypto` | `createHash` / `createHmac` / `pbkdf2Sync` / `randomBytes` / `createCipheriv` / `createDecipheriv` | `createHash`/`createHmac` 只支持 **md5/sha1/sha256**（`update()` 可链、`digest('hex'\|'base64')` 或省略回 Buffer）。**编码参数口径**：`update(data, enc)` 的 `enc` 被忽略（string 恒按 utf8 假定）、cipher `final(enc)` 的 `enc` 被忽略（**恒返 Buffer**）——只有 `digest(enc)` 是响亮的（未知编码 throw `digest encoding must be 'hex', 'base64' or omitted`）；`createCipheriv`/`createDecipheriv` 只支持 **aes-128-cbc / aes-192-cbc / aes-256-cbc**（key 16/24/32B + iv 16B，PKCS#7 填充在 op 侧）与 **rc4**（无 iv、无填充；key 非空）；`pbkdf2Sync(password, salt, iterations, keylen, digest)`（digest 缺省 sha1）；`randomBytes(n)` 回 Buffer。**薄壳语义**：cipher 的 `update()` 只累积并返回空 Buffer，真正运算发生在 `final()` 的一次 op 调用（CBC/RC4 一次性）——分块流式 update 的 IV 链语义不在承诺面，`setAutoPadding` 不承诺（PKCS#7 固定） |
+| `node:crypto` | `createHash` / `createHmac` / `pbkdf2Sync` / `randomBytes` / `createCipheriv` / `createDecipheriv` | `createHash`/`createHmac` 只支持 **md5/sha1/sha256**（`update()` 可链、`digest('hex'\|'base64')` 或省略回 Buffer）。**编码参数口径**：`update(data, enc)` 的 `enc` 被忽略（string 恒按 utf8 假定）、cipher `final(enc)` 的 `enc` 被忽略（**恒返 Buffer**）——只有 `digest(enc)` 是响亮的（未知编码 throw `digest encoding must be 'hex', 'base64' or omitted`）；`createCipheriv`/`createDecipheriv` 只支持 **aes-128-cbc / aes-192-cbc / aes-256-cbc**（key 16/24/32B + iv 16B，PKCS#7 填充在 op 侧）与 **rc4**（无 iv、无填充；key 非空）；`pbkdf2Sync(password, salt, iterations, keylen, digest)`（digest 缺省 sha1；**keylen 上限 1 MiB**——超限抛 `pbkdf2: keylen exceeds 1MiB limit`，v0.1.151）；`randomBytes(n)` 回 Buffer。**薄壳语义**：cipher 的 `update()` 只累积并返回空 Buffer，真正运算发生在 `final()` 的一次 op 调用（CBC/RC4 一次性）——分块流式 update 的 IV 链语义不在承诺面，`setAutoPadding` 不承诺（PKCS#7 固定） |
 | `node:buffer` | `Buffer`（vendored feross/buffer 6.0.3，**冻结清单**，与探针同源） | `Buffer.from` / `alloc` / `allocUnsafe` / `concat` / `isBuffer` / `isEncoding` / `byteLength` / `Buffer.Buffer`（解构形态 `const { Buffer } = require('buffer')` 可用）+ 原型 read/write 族；无 `process` 依赖。`INSPECT_MAX_BYTES`/`kMaxLength`/`SlowBuffer` **不在面**（vendor 内活在被丢弃的 exports 对象上） |
 | `node:zlib` | `inflateRawSync` / `deflateRawSync` | **raw deflate only**——zlib/gzip 容器成员（`gzipSync` 等）不在面内；`0x78` 容器头载荷喂 `inflateRawSync` 按 node raw 语义拒绝 |
 
@@ -1391,10 +1391,25 @@ blob.deleteBatch(keys) / copyBatch(pairs) /  // §6：同序逐项；上限 1000
 blob.uploadUrl(key, {kind:"multipart"})      // §7：→ {uploadId}；uploadPartUrl 逐 part 预签名；
   multipartParts / multipartComplete /       //    断点续传（跳已完成 part）；abort 幂等 =
   multipartAbort / uploadLimits()            //    「无未完成分片」；maxBytes 对分片是咨询值
+blob.putStreamOpen(key, contentType?)        // 流式上传会话（v0.1.151，本节自足）→ **不透明
+                                             //    BigInt uploadId**（原样回传，无结构可探测）
+blob.putStreamChunk(uploadId, bytes)         // 逐笔追加；**8MiB/笔上限**（超限 op 层拒，
+                                             //    文案见 §13 错误表；大件分块循环见场景 89）
+blob.putStreamFinish(uploadId) /             // finish 提交；abort 清理（临时文件回收）。
+  putStreamAbort(uploadId)                   //    **行为变更（v0.1.151）：finish 后 abort =
+                                             //    Err `already finished`**（不复写已转正对象；
+                                             //    墓碑 FIFO 1024）——multipartAbort 的
+                                             //    「abort 幂等」口径不变（那是 §7 的
+                                             //    multipart 面，与 putStream 面无关）
 blob.register(name, cfg) / unregister(name)  // §4：动态后端（blob.allow_dynamic_backends 开启）；
   ping(name) / listRegistered()              //    secretRef 宿主解封；租户作用域；SSRF 底线
 blob.urlCapabilities()                       // §8：{maxTtlSeconds, supportsDisposition,
                                              //     returnsUnauthenticatedLink}
+// 大件分块循环（readChunks/writeChunks helper，v0.1.151）：async 形态、`for await`
+// 消费——read 4MiB/块短读即停，write 逐笔过 op 失败原样重抛。helper 当前是框架内嵌
+// lazy 模块（`ext:bridge_ext/blob_chunks_impl.js`，probe-channel 钉语义），业务
+// handler 面的包装接线在后续任务；今天业务代码用 putStream 族 + readRange 写同款
+// 循环即可（骨架照抄场景 89）。
 ```
 
 下载/直传路由与 multipart 流式落盘（`http.files[i].key`）见 blob-guide.md §2；
@@ -2484,7 +2499,9 @@ bootstrap 对 `crypto` 做 `Object.assign` 合并。**不依赖 `auth:` 段，�
 v0.1.30 起补齐 Web 面：`crypto.getRandomValues(view)` 为 oj 实现（原生不存在）——
 任意 TypedArray view 填充后返回原 view，非 view 抛 TypeError，单次 ≤65536 字节
 （对齐 WebCrypto）；wasm-bindgen 胶水（`WebAssembly.instantiate` + getRandomValues +
-atob/btoa）经 L1 实测可用，wasm 引擎包可进 oj runtime。
+atob/btoa）经 L1 实测可用，wasm 引擎包可进 oj runtime（v0.1.151 起
+`oj probe runtime wasm` 钉住装载/实例化/线性内存验收；**heap guard 不覆盖 wasm
+backing store**——边界与绕行见 §13 限制表）。
 
 | API | 签名 | 说明 |
 |---|---|---|
@@ -4151,14 +4168,14 @@ stderr，stdout 保持纯净）；`console.debug`/`warn`/`error` 与 `log.*`（z
 扩展名**（`import "./util.ts"`）；`import "../x"` 上跳出项目根即被拒。脚本放项目外
 （如 `/tmp/foo.ts`）则连 `./util.ts` 都导不了（解析上界 = 项目根）。
 
-### `oj probe runtime` —— 运行期能力探针（v0.1.149，REQ-U8；CI/发布门禁）
+### `oj probe runtime` —— 运行期能力探针（v0.1.149，REQ-U8；v0.1.151 起六探针；CI/发布门禁）
 
 不起服务、不读 config、不装插件：在当前机器上跑运行期能力探针，逐项给出
 pass/fail/skip 与量测值。给迁移/升级/发布流水线当机器可判的验收门禁用（探针结果可直接
 进 release notes）。
 
 ```bash
-./bin/oj probe runtime                          # 全量四探针（registry 顺序）
+./bin/oj probe runtime                          # 全量六探针（registry 顺序）
 ./bin/oj probe runtime bundle worker budget     # 指名跑（无 probe- 前缀）
 ./bin/oj probe runtime --format json            # stdout 单行 JSON（CI 消费）
 ./bin/oj probe runtime --allow-missing worker   # 豁免 worker 的 skip（不触发退码 3）
@@ -4170,13 +4187,15 @@ pass/fail/skip 与量测值。给迁移/升级/发布流水线当机器可判的
 | `worker` | worker isolate 六腿（v0.1.150 起补 OOM/延迟两腿）：roundtrip 往返 / 死循环超预算回收且错误可取 / overweight 拒绝 / 死后名额释放 / OOM 回收专名额可再取用 / worker 忙 10s 主 loop 最大 tick 延迟 < 500ms |
 | `budget` | 任务级看门狗预算：长预算任务不被池级闸杀、超预算落 Failed |
 | `nodecompat`（v0.1.150） | node shim 承诺面验收：crypto/buffer/zlib 三模块逐成员（官方测试向量：md5/sha1/sha256、RFC 4231 HMAC、RFC 7914、NIST SP 800-38A AES-CBC、RC4 经典向量）+ 未承诺成员 throw 文案逐字 + 裸名回落 shim + node_modules 优先 |
+| `wasm`（v0.1.151） | `WebAssembly` 两腿：手工字节模块 `instantiate` → `exports.run() === 42`（装载/实例化/执行三面一次覆盖）+ `WebAssembly.Memory({initial:1}).grow(1)` → `buffer.byteLength` 2 页×64KiB（线性内存面）。metrics：`wasm_bytes` / `exports_ok` / `mem_pages` |
+| `channel`（v0.1.151） | blob chunk 通道 48MiB 往返（4MiB×12 笔）：helper `writeChunks` 写入 → `readChunks` for await 全量 → 滚动 FNV-1a 校验和相等；**判据绑 heap guard `heap_fired=false`**（探针 runtime 限 128MiB 预算内跑完 = 峰值 < 2× 的诚实代理，非「跑完没崩」）。metrics：`bytes` / `chunk_bytes` / `heap_limit` / `heap_fired` |
 
-四探针全部**裸跑**（无 config、无插件、无后端，InMemory make，temp 目录合成输入，
+六探针全部**裸跑**（无 config、无插件、无后端，InMemory make，temp 目录合成输入，
 跑完尽力清理）——CI 里直接可用，不需要业务工程目录。
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
-| `<probes>...` | 全量四个 | 探针名（`bundle`\|`worker`\|`budget`\|`nodecompat`）；未知名报错（exit 2） |
+| `<probes>...` | 全量六个 | 探针名（`bundle`\|`worker`\|`budget`\|`nodecompat`\|`wasm`\|`channel`）；未知名报错（exit 2） |
 | `--format human\|json` | `human` | human = 逐行 `probe: verdict detail metrics` + summary 行；json = stdout **单行**（诊断走 stderr） |
 | `--allow-missing <probe>` | 无 | 可重复：列出的探针 skip 不再触发退出码 3（给未来环境依赖探针留的豁免口；P0 三探针裸跑用不上） |
 
@@ -4193,7 +4212,7 @@ pass/fail/skip 与量测值。给迁移/升级/发布流水线当机器可判的
 `metrics` 内键随探针演进——**消费者只按 `verdict` 分流**，勿对 metrics 键做等值断言）：
 
 ```json
-{"results":[{"probe":"worker","verdict":"pass","metrics":{...},"detail":"..."}],"summary":{"pass":3,"fail":0,"skip":0}}
+{"results":[{"probe":"worker","verdict":"pass","metrics":{...},"detail":"..."}],"summary":{"pass":6,"fail":0,"skip":0}}
 ```
 
 CI 消费配方（只按 verdict 分流）见 `scenarios.md` 场景 86。
@@ -4456,6 +4475,10 @@ await db.query("select id from account where id = " + id, []);   // 禁止
 | `node:crypto` 报 `rc4: key must not be empty` | rc4 的 key 不能是 0 字节（node 同文案） |
 | `node:crypto` 报 `pbkdf2: iterations and keylen must be positive` | `pbkdf2Sync` 的 iterations/keylen 必须 > 0 |
 | `node:crypto` 解密报 `bad decrypt` | aes-cbc 解密遇坏 padding / 密文长度不成块（key/iv/数据不对，或数据被截断）——先核对密钥字节与 iv 16 字节 |
+| `node:crypto` 报 `pbkdf2: keylen exceeds 1MiB limit`（v0.1.151） | `pbkdf2Sync` 的 keylen 单笔派生大分配防线：上限 **1 MiB**（排除式 `>`，恰好 1 MiB 放行）。真需要更多派生材料就分段派生再拼接 |
+| `blob put_stream_chunk: chunk exceeds 8MiB limit`（v0.1.151） | `blob.putStreamChunk` 单笔 > 8MiB——上限在触碰后端之前判（8 MiB 恰好放行），超限会话留给调用方 `putStreamAbort` 清理。大件走分块循环（helper 同款口径：read 4MiB/块起步），骨架见场景 89 |
+| `blob put_stream_abort: upload N already finished`（v0.1.151 **行为变更**） | local 后端 `putStreamAbort` 在 `putStreamFinish` 之后由幂等成功改为 **Err**——不复写已转正对象（与 s3 NoSuchUpload 同语义）。finish 后保留已终结墓碑（FIFO 上限 1024，~0.4MB 内存封顶）；窗口外的老 id（从未开过 / 墓碑已淘汰）abort 仍幂等成功。`multipartAbort` 的「abort 幂等 = 无未完成分片」口径**不变**（§7 multipart 面，与 putStream 面无关） |
+| `WebAssembly` 线性内存不计 heap guard（v0.1.151 登记边界） | `WebAssembly` 可用（`oj probe runtime wasm` 验收装载/实例化/线性内存两腿），但堆闸——主 isolate 的 `server.js_heap_limit_bytes` 与 worker 的 `heapLimitBytes` 都一样——**只盯 JS 堆，不盯 wasm backing store**：`Memory({initial:N}).grow()` 的线性内存多大都不触发 `js heap limit exceeded`（堆闸只拦得住 JS 侧搬运的字节）。大线性内存的页数预算靠消费侧自律；V8 进程级 flag `--wasm-max-mem-pages` 登记为边界、**不预防性启用**（影响全进程） |
 | 直接 `import('ojshim:…')` 被拒：`'<specifier>' is an internal oj shim namespace; import 'node:<name>' instead`（v0.1.150） | `ojshim:` 是映射层内部产物，不可由项目文件书写/伪造——一律写 `node:<name>` 精确名 |
 | `http.file(i)` 对流式大文件报错（v0.1.38） | > `max_upload` 的 multipart 文件由服务端流式落 blob（字节不进 handler）——报错文案指路 `files[i].key`/`.url`；小文件行为不变 |
 | `bus` 缺省进程内，跨实例不互通 | 需要跨实例广播配 `broker.kind` |

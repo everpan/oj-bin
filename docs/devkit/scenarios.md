@@ -5750,3 +5750,109 @@ worker 里同理可用（shim 与主 isolate 同 loader 面，worker 内 `import
   派生 key 字节。
 - 承诺面之外没有兼容承诺——升级 oj 不会静默扩大面；新成员要显式加（改 shim 面 +
   `probe-nodecompat` 向量）。
+
+## 场景 89：50MB 级 blob 分块读写——chunk 通道 + FNV-1a 滚动校验和（v0.1.151 P2）
+
+> 何时抄我：单个对象几十 MB（模型文件、压缩包、导出归档），整包 `blob.get`/一把
+> `blob.put` 会把全量字节塞进 V8 堆（缺省 256MiB 堆下几笔并发就撞 `js heap limit
+> exceeded`，isolate 被丢弃请求 5xx）。分块循环让任意时刻堆里只有一块在飞。
+
+**配置**：`blob:` 段照常（local 或 s3 均可，通道两边同语义）；无新配置段。
+
+**代码骨架**（写侧 `putStream` 族 + 读侧 `readRange` 滚动，业务 handler 今天即可照抄）：
+
+```ts
+// 50MB 级写入：4MiB/笔 × N 笔逐笔过 op，堆里只有当前块
+async function putBig(key: string, totalBytes: number, seed: number): Promise<string> {
+  const CHUNK = 4 * 1024 * 1024;              // 4MiB/笔——上限 8MiB/笔（见下）
+  const uploadId = await blob.putStreamOpen(key, "application/octet-stream");
+  try {
+    let written = 0;
+    while (written < totalBytes) {
+      const n = Math.min(CHUNK, totalBytes - written);
+      const chunk = new Uint8Array(n);        // 真实场景：来自上游流/文件分片，别一次造全量
+      for (let i = 0; i < n; i++) chunk[i] = ((written + i) * 31 + seed) & 0xff;
+      await blob.putStreamChunk(uploadId, chunk);   // BigInt uploadId 原样回传
+      written += n;
+    }
+    await blob.putStreamFinish(uploadId);     // 提交（临时文件转正 / s3 complete）
+    return key;
+  } catch (e) {
+    await blob.putStreamAbort(uploadId);      // 失败清理；finish 后再 abort = Err（见坑 2）
+    throw e;
+  }
+}
+
+// 50MB 级读取：readRange 按块滚动 + FNV-1a 增量校验和（32 位，无需全量驻留）
+const FNV_OFFSET = 2166136261;
+function fnv1a(u8: Uint8Array, sum: number): number {
+  let x = sum >>> 0;
+  for (let i = 0; i < u8.length; i++) { x ^= u8[i]; x = Math.imul(x, 16777619) >>> 0; }
+  return x >>> 0;
+}
+async function readBig(key: string): Promise<{ bytes: number; sum: number }> {
+  const CHUNK = 4 * 1024 * 1024;
+  let offset = 0, sum = FNV_OFFSET, bytes = 0;
+  for (;;) {
+    const blk = await blob.readRange(key, offset, CHUNK);   // 短读在 EOF 截断
+    if (!blk || blk.length === 0) break;                    // 过尾空块即停
+    sum = fnv1a(blk, sum);
+    bytes += blk.length;
+    if (blk.length < CHUNK) break;                          // 短块即尾块
+    offset += blk.length;
+  }
+  return { bytes, sum };
+}
+
+export async function post() {
+  const key = "big/model-50mb.bin";
+  await putBig(key, 50 * 1024 * 1024, 7);
+  const r = await readBig(key);
+  return { key, bytes: r.bytes, sum: r.sum };   // sum 与写侧逐块累计值比对即完整性
+}
+```
+
+**helper 形态（同款语义）**：框架内嵌 lazy 模块 `ext:bridge_ext/blob_chunks_impl.js` 提供
+`readChunks(key, {chunkBytes?})`（async 迭代器，默认 4MiB/块、短读仍 yield、下一 next
+done）与 `writeChunks(key, chunks, opts?)`（`Promise<{bytes}>`；chunks 是任意同步/异步
+iterable——`async function*` 产块时堆里任意时刻只有一块在飞；失败 abort 后原样重抛），
+均为 **async、`for await` 消费**：
+
+```ts
+const h = /* helper 通道 */;
+const w = await h.writeChunks("big/out.bin", genAsyncIterable());
+for await (const blk of h.readChunks("big/out.bin", { chunkBytes: 4 * 1024 * 1024 })) {
+  sum = fnv1a(blk, sum);
+}
+```
+
+**接线披露（v0.1.151）**：helper 当前是框架内嵌通道（`ext:` specifier 用户模块加载器
+拒绝、无 `core` 全局）——业务 handler 面的包装接线在后续任务；上面第一段
+putStream/readRange 直写循环就是 helper 的等价展开，今天可照抄。helper 语义由
+`oj probe runtime channel`（48MiB 往返 + heap guard 判据）钉住，接线落地行为不变。
+
+**验证**：
+
+```bash
+./bin/oj probe runtime channel   # chunk 通道 48MiB 往返 + 128MiB 堆预算内 heap 不触发
+./bin/oj serve -c config.yaml --api-path src   # 真腿：上传后 readBig 的 bytes === 50MiB
+curl -s "http://localhost:9778/v1/api/big/" -X POST | jq .data   # {bytes, sum} 比对写侧
+```
+
+**常见坑**：
+
+- **8MiB/笔上限**：`putStreamChunk` 单笔 > 8MiB 在触碰后端之前即拒（冻结文案
+  `blob put_stream_chunk: chunk exceeds 8MiB limit`，恰好 8MiB 放行）；超限会话留在
+  原地，由调用方 `putStreamAbort` 清理——4MiB/笔起步留一倍余量。
+- **finish 后 abort 报错（v0.1.151 行为变更）**：local 后端 `putStreamAbort` 在
+  finish 之后返回 Err `blob put_stream_abort: upload N already finished`——**对象已
+  转正不被复写**（与 s3 NoSuchUpload 同语义）。错误处理里的 abort 对「未知 id」仍幂等
+  成功；只有「finish 成功后又走 catch」这一路径会收到该 Err，正常失败清理不受影响。
+  `multipartAbort`（§7 multipart 面）的幂等口径不变，两个面别混。
+- **uploadId 是不透明 BigInt**：op 层 `#[bigint]` 通道——拿到后原样回传，别
+  `Number()`（大 id 静默坍缩）、别当字符串拼。
+- **读侧别赌「整除」**：块长恰为 chunkBytes 的整数倍时，靠「过尾空块即停」收口
+  （helper 同款：短块仍 yield，下一 next done）——读侧先判断 `blk.length < CHUNK`
+  再 `offset += blk.length`，顺序反了会多读一轮空 range（无害但多一跳）。
+- **校验和用滚动累计**：FNV-1a 32 位对逐块增量累计——写侧产块时算、读侧消费时算，
+  两值相等即完整性；别把全量拼起来再算（那又回到一口吞）。
