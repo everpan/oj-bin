@@ -5872,3 +5872,35 @@ curl -s "http://localhost:9778/v1/api/big/" -X POST | jq .data   # {bytes, sum} 
   再 `offset += blk.length`，顺序反了会多读一轮空 range（无害但多一跳）。
 - **校验和用滚动累计**：FNV-1a 32 位对逐块增量累计——写侧产块时算、读侧消费时算，
   两值相等即完整性；别把全量拼起来再算（那又回到一口吞）。
+
+## 场景 90：handler 里用 headless Chrome 出 PDF / 抓页面求值（v0.1.153 P4，REQ-U7a）
+
+> 何时抄我：HTML → PDF 报表、对动态页（JS 渲染后）取数、截图级渲染校验。机器要有
+> Chrome/Chromium（`chrome.path` 或 `CHROME_PATH`，段缺省也自动探测系统 Chrome）。
+
+**配置**（全部缺省即可跑；显式段示例）：
+
+```yaml
+chrome:
+  path: /usr/bin/google-chrome   # 缺省：CHROME_PATH env → 平台候选探测
+  args: ["--no-sandbox"]         # root/容器内需要时才加；默认参数保留 sandbox
+  maxInstances: 1                # JS 面单实例语义，保持默认即可
+```
+
+**代码骨架**（报表端点：导航 → 求值取数 → 出 PDF 落 blob）：
+
+```ts
+export async function get() {
+  // 四原语均 Promise；隐式作用于当前活跃实例（无实例懒启动，崩溃自动退避重拉）
+  await chrome.navigate("https://example.com/report?date=today");
+  const total = await chrome.evaluate("document.querySelectorAll('tr').length");
+  // 页面脚本异常会 reject（信封 {error:true,kind:"chrome",message}），按需 try/catch
+  const pdf = await chrome.printToPDF({ format: "A4", printBackground: true });
+  await blob.put("reports/today.pdf", pdf, "application/pdf");
+  // 脚本干扰抓取时：setScriptExecutionDisabled(true) 后再导航（会话级、跨导航保持）
+  return { total, bytes: pdf.length, url: await blob.url("reports/today.pdf") };
+}
+```
+
+**陷阱**：单实例共享（并发出 PDF 排队而非并行——多实例经 Rust API）；`chrome:` 段
+以进程内首次装配为准（改段须重启）；reject 的 message 形态表见 api-manual §6「chrome」。

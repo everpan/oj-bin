@@ -1286,6 +1286,28 @@ fn rooms_cluster_gate(broker_kind: &str, kv_backed_by_redis: bool) -> Result<(),
     Ok(())
 }
 
+/// chrome plane 进程级单例槽（REQ-U7a v0.1.153 P4）：Mutex<Option<Weak>> 解环——
+/// 跨装配共享同一 manager（热更换代 upgrade 复用，profile/会话跨代存活）。
+/// **单装配约束逐条**（P1a 教训）：① 槽读 upgrade 命中 = 复用（不重建）；② 旧
+/// manager 已亡（Weak 悬垂）= 槽位**显式换代**——不用 OnceLock（work_slot 同款），
+/// 因其二次 set 被静默丢弃，悬垂 Weak 永占槽位、此后每次装配都各自新建（同进程
+/// 多 manager，chrome_config_wiring_singleton 全量并发下即翻车）；③ manager 持有的
+/// 配置以「槽内 manager 建成时」为准——`chrome:` 段热更变更不生效（须重启进程）。
+fn chrome_singleton(
+    cfg: &only_js::bridge::cdp::ChromeCfg,
+    root: &Path,
+) -> Arc<only_js::bridge::cdp::ChromeManager> {
+    static SLOT: std::sync::Mutex<Option<std::sync::Weak<only_js::bridge::cdp::ChromeManager>>> =
+        std::sync::Mutex::new(None);
+    let mut slot = SLOT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(m) = slot.as_ref().and_then(std::sync::Weak::upgrade) {
+        return m;
+    }
+    let mgr = only_js::bridge::cdp::ChromeManager::new(cfg.clone(), root.to_path_buf());
+    *slot = Some(Arc::downgrade(&mgr));
+    mgr
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn assemble_backend(
     cfg: &Config,
@@ -1799,6 +1821,18 @@ pub async fn assemble_backend(
     let work_slot: Arc<
         std::sync::OnceLock<std::sync::Weak<only_js::bridge::work_pool::WorkerManager>>,
     > = Arc::new(std::sync::OnceLock::new());
+    // chrome plane（REQ-U7a v0.1.153 P4）：进程级单例——ChromeManager::new 零副作用
+    // （不拉线程、不 sweep，首启懒拉泵）且不依赖桥装配（与 WorkerManager 需 make 闭包
+    // 不同），先建后闭包、强 Arc 直进 Extras/StableState。profile root 按进程分目录
+    // （config_dir/.oj-chrome/p<pid>）：单例是 per-process 的，两进程同 root 会在同一
+    // inst-<id> 子目录互踩 Chrome ProcessSingleton。`chrome:` 段以进程内首次装配为准
+    //（热更沿用同一 manager——profile/会话天然跨代；段变更须重启进程）。
+    let chrome_mgr = chrome_singleton(
+        &cfg.chrome,
+        &config_dir
+            .join(".oj-chrome")
+            .join(format!("p{}", std::process::id())),
+    );
     let make_bridge_of = {
         let (dbs, kv, loader, es, bus) = (
             dbs.clone(),
@@ -1866,6 +1900,8 @@ pub async fn assemble_backend(
         let dispatch_slot = dispatch_slot.clone();
         // 影子绑定：同 vars —— 闭包带走的是这里的副本（外层 oj_info 仍供 StableState 使用）。
         let oj_info = oj_info.clone();
+        // chrome plane（REQ-U7a v0.1.153 P4）：闭包带走副本，与 StableState.chrome 同一 Arc。
+        let chrome_mgr = chrome_mgr.clone();
         move |tasks_flag: Option<Arc<std::sync::atomic::AtomicBool>>| {
             Bridge::with_dbs_and_loader(
                 dbs.clone(),
@@ -1949,6 +1985,8 @@ pub async fn assemble_backend(
                     // worker plane（v0.1.150 P1a T5）：manager 经槽注入（Weak upgrade）——
                     // serve/exec/test 三形态同一装配点，None 仅在 manager 建成前不可达。
                     work: work_slot.get().and_then(std::sync::Weak::upgrade),
+                    // chrome plane（REQ-U7a v0.1.153 P4）：进程级单例强 Arc 直注。
+                    chrome: Some(chrome_mgr.clone()),
                 },
             )
         }
@@ -2044,6 +2082,7 @@ pub async fn assemble_backend(
         generic_axes,         // 与 make_bridge 的 Extras.generic_axes 同一 Arc。
         oj_info,              // 与 make_bridge 的 Extras.oj_info 同一 Arc（ojInfo() 数据源）。
         work: Some(work_mgr), // worker plane（v0.1.150 P1a T5）：与 Extras.work 同一 manager。
+        chrome: Some(chrome_mgr.clone()), // chrome plane（REQ-U7a P4）：与 Extras.chrome 同一 Arc。
     });
     Ok(Backend {
         stable,

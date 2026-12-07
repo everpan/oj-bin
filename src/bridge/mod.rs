@@ -367,6 +367,9 @@ pub struct StableState {
     /// worker plane 管理器（v0.1.149 P0）：`new Worker` 的 spawn/post/recv/terminate
     /// 数据面。None = 未配置（op 层 fail-closed）。
     pub work: Option<Arc<work_pool::WorkerManager>>,
+    /// chrome plane 管理器（REQ-U7a v0.1.153 P4）：`chrome.*` 四原语的进程级单例
+    /// 数据面。None = 未注入（op 层 fail-closed，冻结 NoChrome 文案）。
+    pub chrome: Option<Arc<cdp::ChromeManager>>,
 }
 
 /// bridge 可选能力注入（构造期一次）。
@@ -493,6 +496,9 @@ pub struct Extras {
     /// worker plane 管理器（v0.1.149 P0）。None = `new Worker` 抛
     /// `worker plane not configured`（serve 路径接线在后续任务；probe/测试直接构造）。
     pub work: Option<Arc<work_pool::WorkerManager>>,
+    /// chrome plane 管理器（REQ-U7a v0.1.153 P4）。None = `chrome.*` 报冻结 NoChrome
+    /// 文案（装配层恒注入进程级单例；None 仅裸嵌入式/测试缺省）。
+    pub chrome: Option<Arc<cdp::ChromeManager>>,
 }
 
 /// ReqState：每请求可变状态（存在 OpState 中，checkout 时整体重置）。
@@ -803,6 +809,10 @@ deno_core::extension!(
         work_pool::op_worker_msg_take,
         work_pool::op_work_reply,
         work_pool::op_work_done_boundary,
+        cdp::op_chrome_navigate,
+        cdp::op_chrome_evaluate,
+        cdp::op_chrome_print_pdf,
+        cdp::op_chrome_set_script_disabled,
         node_compat::op_nc_digest,
         node_compat::op_nc_hmac,
         node_compat::op_nc_pbkdf2,
@@ -1324,6 +1334,7 @@ impl Bridge {
                 .oj_info
                 .unwrap_or_else(|| Arc::new(serde_json::json!({}))),
             work: extras.work,
+            chrome: extras.chrome,
         });
         // mail 结果回调（HostContext.deliver，无状态 extern "C"）经进程级弱引用路由到本后端：
         // 存结果 + 本地扇出。未配置 mail 时不挂（上送被明确丢弃并告警）。

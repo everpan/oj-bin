@@ -18,8 +18,8 @@
 
 ## v0.1.153（未发布，未打标签）
 
-**P4 框架侧·一期（计划 `docs/superpowers/plans/2026-12-08-p4-cdp.md` Task 1；
-`chrome.*` JS 全局与 `chrome:` config 接线在 Task 2，本节随 Task 3 收口补全）**：
+**P4 框架侧（计划 `docs/superpowers/plans/2026-12-08-p4-cdp.md`；Task 1 CDP 底座 +
+Task 2 `chrome.*` JS 全局与 `chrome:` config 接线已落，其余随 Task 3 收口补全）**：
 
 - CDP 客户端底座 `src/bridge/cdp.rs`（REQ-U7a）：双通道传输——unix 主路径
   `--remote-debugging-pipe`（fd3=宿主写命令 / fd4=Chrome 写协议消息，`pre_exec`
@@ -54,10 +54,32 @@
   脚本不执行——失效判定唯页面级 marker 可观测；② `Emulation` 是 per-session 的，
   同实例导航复用同一 tab 会话（每次换 tab 会静默复位脚本开关）；导航就绪用
   `document.readyState` 轮询（pipe 通道比事件更稳，不受 `Page.enable` 域缺席影响）。
+- **`chrome.*` JS 全局四原语（Task 2，REQ-U7a）**：`chrome.navigate(url)` /
+  `chrome.evaluate(expr)`（resolve JSON 值；页面异常 reject 带异常文本）/
+  `chrome.printToPDF(opts?)`（resolve Uint8Array，opts 透传 Page.printToPDF）/
+  `chrome.setScriptExecutionDisabled(bool)`——handler/worker 通用（serve/exec/test
+  三形态同一装配点接线）。**单实例语义**：原语隐式作用于当前活跃实例（无实例懒启动 +
+  复用，崩溃退避重拉）；maxInstances > 1 分派仅 Rust API 面。错误信封
+  `{error:true, kind:"chrome", message}`——kind 单值 `chrome` 为本轴新增判别值；
+  NoChrome 冻结文案 `chrome: no Chrome/Chromium found (set chrome.path or
+  CHROME_PATH)`（裸嵌入式未注入 manager 同文案 fail-closed）。manager 调用为同步
+  阻塞，async op 内 `spawn_blocking` 包裹（current_thread runtime 实测可达）。
+- **`chrome:` config 段（Task 2）**：`path` / `args` / `port_mode` / `max_instances`
+  （serde default，段缺省 = 自动探测系统 Chrome：`CHROME_PATH` env → 平台候选）。
+  ChromeManager 进程级单例槽（`Mutex<Option<Weak>>`，**不用** work_slot 的
+  OnceLock——悬垂 Weak 需显式换代，OnceLock 二次 set 静默丢弃会让此后每次装配各自
+  新建）；profile 目录按进程分目录（`<config_dir>/.oj-chrome/p<pid>/chrome-profile/inst-<id>`，
+  两进程不互踩 ProcessSingleton）；**配置以进程内首次装配为准**（热更沿用同一
+  manager，段变更须重启）。见 `docs/devkit/api-manual.md`「chrome」节（含 kind 表）。
+
 - 测试：帧层单元（完整/截断/拼接/损坏/在途超限 + JSON-RPC id 匹配/事件不误伤 +
   pending 取消无泄漏 + 单实例死亡不牵连 + 体积闸文案逐字）无 Chrome 全跑；真
   Chrome 集成腿 `#[ignore]` + `OJ_TEST_CHROME=1` 门（五腿 + shutdown 不挂死 +
-  `concurrent_targets_no_crossfire` 两实例并发 evaluate 各自返回）。
+  `concurrent_targets_no_crossfire` 两实例并发 evaluate 各自返回）。Task 2 增补：
+  `chrome_global_reachable_and_errors_frozen`（无 Chrome env 下 JS 通道 reject 信封
+  kind=`chrome` + 冻结文案逐字；候选表 cfg(test) 注入点 + ENV_LOCK 串行守卫）、
+  `chrome_config_wiring_singleton`（两次装配同 Arc，全量并发下验证悬垂 Weak 换代）、
+  `chrome_global_evaluate_roundtrip`（真 Chrome JS 通道腿，同门 `#[ignore]`）。
 
 ## v0.1.152（未发布）
 

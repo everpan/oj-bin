@@ -266,6 +266,7 @@ mod tests {
             generic_axes: crate::bridge::generic_axis::GenericAxisRegistry::default(),
             oj_info: Arc::new(serde_json::json!({})),
             work: None,
+            chrome: None,
         })
     }
 

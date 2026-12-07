@@ -873,6 +873,7 @@ async fn oj_require_cjs_interop_end_to_end() {
         generic_axes: Arc::new(HashMap::new()),
         oj_info: Arc::new(serde_json::json!({})),
         work: None,
+        chrome: None,
     });
     // 无 boot → 看门狗不参与（Default 不起线程），仅满足池的构造契约。
     let pool = runtime::RuntimePool::new(stable, false, Arc::new(runtime::KillSwitch::default()));

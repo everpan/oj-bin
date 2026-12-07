@@ -1622,6 +1622,13 @@ pub struct Config {
     /// Worker isolate 执行体（v0.1.149 P0，`work:` 段）：并发度与字节预算，见 `WorkCfg`。
     #[serde(default, deserialize_with = "null_as_default")]
     pub work: WorkCfg,
+    /// Chrome/Chromium 集成（REQ-U7a v0.1.153 P4，`chrome:` 段）：可执行文件 / 附加
+    /// 参数 / 通道 / 并发上限。段缺省 = 全默认（自动 find_chrome 系统候选查找）；
+    /// 形态即 `bridge::cdp::ChromeCfg`（单一事实源）。**进程内以首次装配为准**——
+    /// manager 是进程级单例（热更沿用同一实例，profile/会话跨代存活），段变更须
+    /// 重启进程生效。
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub chrome: crate::bridge::cdp::ChromeCfg,
     /// 构造器 LIMIT（v0.1.20）：`default_limit` = 顶层 select 未给 limit 时的隐式值
     /// （默认 100），`max_limit` = 显式 limit 的 clamp 上界（默认 1000，硬顶 100000）。
     /// 两者都在装配期校验（0 / 倒置 / 超硬顶 均 fail-fast）。

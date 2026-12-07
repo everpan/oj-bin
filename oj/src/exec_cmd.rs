@@ -769,4 +769,56 @@ if (r.echo !== 9) throw new Error("BAD=" + JSON.stringify(r));
             .shutdown_join();
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    /// T2（v0.1.153 P4）：chrome 接线单例直测——cfg.chrome 两次装配（两个 Backend
+    /// 均存活期）→ stable.chrome 同一 Arc（进程级 OnceLock<Weak> 槽 upgrade）。
+    #[tokio::test(flavor = "current_thread")]
+    async fn chrome_config_wiring_singleton() {
+        let tmp = std::env::temp_dir().join(format!("oj-exec-chrome-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = Config {
+            chrome: only_js::bridge::cdp::ChromeCfg {
+                path: Some("/nonexistent/oj-test-chrome".into()),
+                ..Default::default()
+            },
+            ..Config::default()
+        };
+        async fn mk(cfg: &Config, tmp: &std::path::Path) -> Backend {
+            assemble_backend(
+                cfg,
+                &serde_json::Value::Null,
+                tmp,
+                &[(tmp.to_path_buf(), true)],
+                "/v1/api",
+                true,
+                &ResourceProfiles::default(),
+                None,
+                None,
+                true,
+            )
+            .await
+            .unwrap()
+        }
+        let b1 = mk(&cfg, &tmp).await;
+        let b2 = mk(&cfg, &tmp).await;
+        let c1 = b1
+            .stable()
+            .chrome
+            .clone()
+            .expect("装配应注入 chrome manager");
+        let c2 = b2
+            .stable()
+            .chrome
+            .clone()
+            .expect("二次装配应注入 chrome manager");
+        assert!(
+            std::sync::Arc::ptr_eq(&c1, &c2),
+            "两次装配应为同一 manager（进程级单例槽）"
+        );
+        drop(b1);
+        drop(b2);
+        c1.shutdown_join();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

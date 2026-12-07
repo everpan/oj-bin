@@ -61,6 +61,17 @@ ABI 面（`caps: u64` **首槽**能力协商字 + `call(op, args: RVec<u8>) -> F
 (generic declaration not allowed)`）。api-manual 增 §6「sheet 轴」节 + 全局表行 +
 §13 两行 + 轴计数 9→10，SKILL 增陷阱两行。
 
+v0.1.153 已落地部分（Task 1+2，P4 框架侧；**probe-cdp 注册与消费侧随 Task 3 收口**）——
+**headless Chrome/Chromium 原语 `chrome.*`（REQ-U7a）**：`chrome.navigate(url)` /
+`chrome.evaluate(expr)`（resolve JSON 值，页面异常 reject）/ `chrome.printToPDF(opts?)`
+（resolve Uint8Array）/ `chrome.setScriptExecutionDisabled(bool)`，serve/exec/test
+三形态可用；CDP over `--remote-debugging-pipe`（unix 主路径）/ `port_mode` WS；
+单实例语义（懒启动 + 崩溃退避重拉），`maxInstances > 1` 分派仅 Rust API；错误信封
+`{error:true,kind:"chrome",message}` 六形态表（NoChrome 冻结文案）；`chrome:` 段
+（path/args/port_mode/max_instances）以进程内首次装配为准（改段须重启）。api-manual 增
+§6「chrome」节 + 总表行（36→37 组），scenarios 增场景 90，SKILL 增陷阱三行，
+sample/global.d.ts 增 ChromeApi。
+
 v0.1.151 已落地部分：**P2 框架侧——blob chunk 通道 + probe-wasm/channel + pbkdf2
 keylen 闸**——① REQ-U5 chunk 通道：`blob.putStreamOpen(key, contentType?)` 返回
 **不透明 BigInt uploadId**（原样回传）→ `putStreamChunk(uploadId, bytes)` 逐笔追加

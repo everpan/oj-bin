@@ -507,6 +507,9 @@ oj（only-js）是一个低代码后端框架：你用 JS/TS 写 handler，框�
 | `pbkdf2Sync` 派生超长 key 抛 `pbkdf2: keylen exceeds 1MiB limit` | keylen 上限 **1 MiB**（排除式 `>`，恰好 1 MiB 放行）——单笔派生大分配防线（v0.1.151）；需要更多派生材料分段派生再拼接（v0.1.151） |
 | 插件装不上，报 `axis 'sheet' is reserved for the typed sheet axis (generic declaration not allowed)`（v0.1.152） | `sheet` 是 typed 表格轴**保留名**（TYPED_AXES 第 10 轴）：插件经 `generic(sheet)` 声明 → **装配期整包拒载**（fail-fast，防追认任务接线后遮蔽 typed 轴；mgmt/predict 收编同口径）——泛型轴改名即可；保留名共 10 个（es/db/blob/bus/kv/auth/mq/mail/ldap/sheet），`sheet` 是唯一 generic 声明也拒的 |
 | handler 里 `sheet.*` 全部抛 `sheet axis not provided (plugin oj-xlsx-sheet missing or not enabled)`（v0.1.152） | 预期**抛错桩**：轴名已保留但分发管道未接线（op 词表与载荷编码待 oj-office 追认）——**op 词表冻结前勿写 sheet 消费代码**（抛错桩即信号）；见 api-manual §6「sheet 轴」 |
+| `chrome.evaluate` reject `chrome: no Chrome/Chromium found (set chrome.path or CHROME_PATH)`（v0.1.153） | 机器上没找到 Chrome：`chrome.path` 未配、`CHROME_PATH` 未设、平台候选也不在——配 `chrome.path` 或装 Chrome；**段缺省也会自动探测系统 Chrome**（不是「没配 `chrome:` 段就用不了」） |
+| 改了 `chrome:` 段没生效（v0.1.153） | ChromeManager 是**进程级单例、配置以首次装配为准**：热更沿用同一实例（profile/会话跨代存活）——段变更须**重启进程**；profile 目录 `<config_dir>/.oj-chrome/p<pid>/` 可整目录删除按需重建（派生数据） |
+| `chrome.*` 多实例需求（v0.1.153） | JS 面**单实例语义**：原语隐式作用于当前活跃实例（无实例懒启动 + 复用，崩溃自动退避重拉）；`maxInstances > 1` 的分派**只经 Rust API**（`ChromeManager::launch` 显式拿实例 id），JS 面不做实例选择 |
 | blob 全部细节（配置/动态注册/分片/预签名/错误码表/MinIO 配方） | 已收敛进独立单册 `blob-guide.md`（随 devkit 发布）——本表只留高频陷阱，逐 API 语义以其为准（v0.1.147） |
 
 ## 手册

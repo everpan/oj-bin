@@ -1127,7 +1127,7 @@ const n = await db.exec("update user set name = ? where id = ?", ["b", 1]);
   **铁律：PG 下 jsonb 存在性判断一律写 `jsonb_exists(doc, 'key')`**（PG 内建同名函数），
   不写裸 `?` 运算符——它无法与占位符区分。
 
-### 总表（36 组）
+### 总表（37 组）
 
 | 全局 | 说明 |
 |---|---|
@@ -1151,6 +1151,7 @@ const n = await db.exec("update user set name = ? where id = ?", ["b", 1]);
 | `sheet` | 表格轴**保留名**（v0.1.152，P1.5 提案态）：`sheet.*` 当前为**抛错桩**——任何属性访问/调用即抛 `sheet axis not provided (plugin oj-xlsx-sheet missing or not enabled)`；分发管道待 oj-office 追认后接线，**勿写消费代码**，见下「sheet 轴」 |
 | `predict.run(opts)` | 预测执行合规网关（v0.1.145，REQ-PREDICT；`predict:` 段 + 预测引擎插件启用）：宿主侧三闸（dataScope 白名单 fail-closed / consent 静态授权表 / 引擎在位 + 有界超时 + ticket 回显契约），引擎轴装配期**收编**出 `axis()` 公开面——只可经网关触达；PREDICT_AUDIT/PREDICT_DENY 全程审计（零凭据、无 PQL 原文），见下「predict.run」 |
 | `new Worker(spec, opts?)` | **worker isolate 执行体**（v0.1.149 P0 契约；**v0.1.150 起 serve/exec/test 接线可用**）：独立 OS 线程 + 独立 isolate 承载重计算/可能崩溃/超时的作业，拉取式消息（`post` resolve 首条回报 / `recv` 拉缓冲 / `terminate` / `onerror` 死亡类），错误信封按 `kind` 分流。`work:` 配置段生效（嵌套 worker 计入同配额），见下「Worker」 |
+| `chrome.navigate / evaluate / printToPDF / setScriptExecutionDisabled` | **headless Chrome/Chromium 原语**（v0.1.153 P4，REQ-U7a；serve/exec/test 可用）：CDP over `--remote-debugging-pipe`（unix 主路径）或 `port_mode` WS；错误信封 kind=`chrome`。`chrome:` 段未配也**自动探测系统 Chrome**（`CHROME_PATH` → 平台候选），全落空 reject 冻结文案，见下「chrome」 |
 | `LDAP(key)` / `ldap` | LDAP 目录查询与鉴证（`ldap:` 段 + oj-ldap 插件启用）。**v0.1.54 起 oj-ldap 迁移泛型轴**：JS 调用面为 `axis("ldap").bind/search/search_paged/whoami/compare`（见下「ldap」与「axis(name)」）；类型化 `ldap`/`LDAP` 全局为遗留双轨面 |
 | `Kafka(name)` / `RabbitMQ(name)` | 命名 MQ 客户端（`kafkas:`/`rabbits:` 段；未配置的名 → `undefined`；消费方法仅任务上下文，见下「命名 MQ 客户端与长任务」） |
 | `tasks.stopping() / tasks.sleep(ms)` | 长任务上下文：停机信号 + 等待原语（见下「命名 MQ 客户端与长任务」） |
@@ -2917,6 +2918,52 @@ min 后仍是 128MiB，**缺省配置行为不变**；调小 `heapLimitBytes` �
 - **可用范围（v0.1.150 接线）**：serve/exec/test 三形态可用；裸嵌入式 Bridge（不经
   `App::from_config`）无 worker 平面，`new Worker` 抛 `worker plane not configured`
   （§13 限制表）。
+
+### chrome —— headless Chrome/Chromium 原语（v0.1.153 P4，REQ-U7a；serve/exec/test 可用）
+
+CDP（DevTools 协议）直连一个 **headless Chrome/Chromium**：unix 主路径走
+`--remote-debugging-pipe`（fd3/fd4，父进程死则 Chrome 读 EOF 自杀），`port_mode: true`
+或非 unix 走 `--remote-debugging-port=0` + WebSocket。Chrome 进程按进程组管理
+（`kill(-pgid)` 收敛含孙进程），profile 目录按实例隔离（`<config_dir>/.oj-chrome/p<pid>/chrome-profile/inst-<id>`），spawn 前自动清残留。
+
+```js
+// 四原语（均 Promise；隐式作用于「当前活跃实例」，无实例先懒启动）
+await chrome.navigate("https://example.com/report");      // 就绪等待 = document.readyState
+const v = await chrome.evaluate("1+1");                    // 2 —— JSON 值；页面异常 → reject 带异常文本
+const pdf = await chrome.printToPDF({ format: "A4" });     // Uint8Array（opts 原样透传 Page.printToPDF）
+await chrome.setScriptExecutionDisabled(true);             // 会话级页面脚本开关（导航间保持）
+```
+
+**错误信封与 kind=`chrome`（判别值，勿改名）**：reject 值为
+`{error:true, kind:"chrome", message}`——kind 是唯一判别字段，message 分级如下：
+
+| message 形态 | 触发 | 处置 |
+|---|---|---|
+| `chrome: no Chrome/Chromium found (set chrome.path or CHROME_PATH)`（冻结文案） | `chrome.path` 未配且 `CHROME_PATH`/系统候选全落空 | 配 `chrome.path` 或装 Chrome |
+| `chrome launch: …` | spawn 失败 / 实例数满 / 退避重拉熔断（3 次） | 看 message 细节（含路径与 last stderr） |
+| `chrome transport: …` | 通道断开 / RPC 报错 / 管道帧损坏 | 重试；持续出现查 Chrome 版本 |
+| `chrome: operation timed out` | 单 RPC 超时（导航 15s / PDF 60s / 其余 15s） | 页面过重或 Chrome 卡死，重试 |
+| `chrome: payload exceeds <n>MiB limit`（冻结文案） | evaluate 返回 > 10MiB / printToPDF > 256MiB | 分块或调小产物 |
+| `chrome: target closed` | 实例死亡 / 目标 tab 被外部关闭 | 下一次调用自动重拉 |
+
+**单实例语义（JS 面）**：`chrome.*` 原语隐式作用于当前活跃实例（无实例 → 懒启动 +
+复用；崩溃自动退避重拉）。**maxInstances > 1 的多实例分派不在 JS 承诺面**——多实例经
+Rust API（`ChromeManager::launch` 显式拿实例 id）。
+
+**配置 `chrome:` 段**（段缺省 = 全默认，自动探测系统 Chrome；serve/exec/test 均生效）：
+
+```yaml
+chrome:
+  path: /usr/bin/google-chrome   # 缺省：CHROME_PATH env → 平台候选（macOS /Applications/…）
+  args: ["--no-sandbox"]         # 附加参数（在后，重复 flag 后者胜——容器场景在此显式声明）
+  port_mode: false               # true = 强制 WS 通道（pipe 不通的排障逃生口）
+  maxInstances: 1                # 并发实例上限（JS 面单实例语义；超限报 chrome launch: instance limit reached）
+```
+
+- **配置以进程内首次装配为准**：manager 是进程级单例，热更沿用同一实例（profile/会话
+  跨代存活）；改 `chrome:` 段须重启进程。
+- **sandbox 默认保留**：默认参数不含 `--no-sandbox`；root/容器内跑不了时经 `chrome.args`
+  显式声明。
 
 ## 7. 响应信封与错误码
 

@@ -185,6 +185,10 @@ import {
   op_nc_pbkdf2,
   op_nc_cipher,
   op_nc_zlib,
+  op_chrome_navigate,
+  op_chrome_evaluate,
+  op_chrome_print_pdf,
+  op_chrome_set_script_disabled,
   op_vars_get,
   op_ws_send,
   op_ws_send_bin,
@@ -2267,4 +2271,33 @@ globalThis.__ojWorkerDispatch = async (seq) => {
   } finally {
     globalThis.__ojWorker.seq = null;
   }
+};
+
+// ----- chrome: headless Chrome/Chromium primitives (v0.1.153 P4, REQ-U7a) -----
+// Single-instance semantics: every primitive implicitly targets the active
+// instance, launching lazily when none is running; maxInstances > 1 dispatch is
+// a Rust-API-only surface (the JS face never picks between instances). Ops
+// surface ChromeError messages; this glue rethrows them as the frozen envelope
+// {error:true, kind:"chrome", message} so handlers branch on kind instead of
+// parsing strings. evaluate resolves the JSON value (page exceptions reject
+// with the exception text); printToPDF resolves a Uint8Array; navigate /
+// setScriptExecutionDisabled resolve undefined.
+function chromeFail(e) {
+  throw { error: true, kind: "chrome", message: String((e && e.message) || e) };
+}
+globalThis.chrome = {
+  navigate: async (url) => {
+    try { await op_chrome_navigate(String(url)); } catch (e) { chromeFail(e); }
+  },
+  evaluate: async (expr) => {
+    try { return await op_chrome_evaluate(String(expr)); } catch (e) { chromeFail(e); }
+  },
+  printToPDF: async (opts) => {
+    try {
+      return await op_chrome_print_pdf(opts === undefined || opts === null ? null : opts);
+    } catch (e) { chromeFail(e); }
+  },
+  setScriptExecutionDisabled: async (disabled) => {
+    try { await op_chrome_set_script_disabled(disabled === true); } catch (e) { chromeFail(e); }
+  },
 };

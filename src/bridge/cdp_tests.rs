@@ -158,9 +158,15 @@ fn payload_over_limit_display_frozen() {
     );
 }
 
+/// env / 候选覆写表串行守卫：find_chrome 读 CHROME_PATH env 与（cfg(test)）候选
+/// 覆写表，均为进程全局——并发用例（env 用例 / JS 通道腿 / 真腿 gate）互踩即 flake，
+/// 统一进本锁（每用例恰取一次，chrome_gate 不内取防重入死锁）。
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
 /// 系统候选查找：CHROME_PATH env 优先且必须存在；不存在则回落候选表。
 #[test]
 fn find_chrome_env_path_honored() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let file = std::env::temp_dir().join(format!("oj-cdp-fake-chrome-{}", std::process::id()));
     std::fs::write(&file, b"#!/bin/sh\n").expect("write fake chrome");
     // edition 2024：set_var/remove_var unsafe（secret.rs 同款注记；本用例独占 CHROME_PATH，
@@ -224,6 +230,7 @@ fn marker_page() -> String {
 #[test]
 #[ignore = "真 Chrome 集成腿：OJ_TEST_CHROME=1 时 cargo test --release -- --ignored"]
 fn chrome_real_legs_launch_navigate_evaluate_pdf_close() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !chrome_gate() {
         return;
     }
@@ -284,6 +291,7 @@ fn chrome_real_legs_launch_navigate_evaluate_pdf_close() {
 #[test]
 #[ignore = "真 Chrome 集成腿：OJ_TEST_CHROME=1 时 cargo test --release -- --ignored"]
 fn concurrent_targets_no_crossfire() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !chrome_gate() {
         return;
     }
@@ -324,6 +332,7 @@ fn concurrent_targets_no_crossfire() {
 #[test]
 #[ignore = "port 通道真腿：OJ_TEST_CHROME_PORT=1 时 cargo test --release -- --ignored"]
 fn chrome_port_mode_legs() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if std::env::var("OJ_TEST_CHROME_PORT")
         .ok()
         .filter(|s| s == "1")
@@ -353,6 +362,136 @@ fn chrome_port_mode_legs() {
         .expect("pdf (port)");
     assert_eq!(&pdf[..5], b"%PDF-");
     mgr.close_target(id).expect("close (port)");
+    mgr.shutdown_join();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// ===== T2：chrome.* JS 全局（Bridge + bootstrap 通道，REQ-U7a v0.1.153 P4）=====
+
+use crate::bridge::{Bridge, Extras, InMemoryKV, RequestInfo, SchemaRegistry};
+
+/// Frozen NoChrome copy (single source of truth: ChromeError::NoChrome Display).
+const FROZEN_NO_CHROME: &str = "chrome: no Chrome/Chromium found (set chrome.path or CHROME_PATH)";
+
+/// JS 通道 Bridge：Extras.chrome 注入 manager（与 work_bridge 同形，零模块表）。
+fn chrome_bridge(mgr: Arc<ChromeManager>) -> Bridge {
+    Bridge::with_dbs_and_loader(
+        std::collections::HashMap::new(),
+        Arc::new(InMemoryKV::new()),
+        SchemaRegistry::new(),
+        false,
+        None,
+        Extras {
+            chrome: Some(mgr),
+            ..Default::default()
+        },
+    )
+}
+
+/// 无 Chrome env 下 `chrome.evaluate` reject 信封：kind 单值 "chrome" + 冻结文案。
+/// env 隔离：测试内清 CHROME_PATH + 候选表注入假空表（candidates_override 注入点，
+/// T1 未留 → 本任务补 cfg(test) 挂点）；ENV_LOCK 串行守卫（进程全局态）。
+/// current_thread 测试 runtime：跨 await 持 std 锁无重入风险（work_run 同款注记）。
+#[allow(clippy::await_holding_lock)]
+#[tokio::test(flavor = "current_thread")]
+async fn chrome_global_reachable_and_errors_frozen() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // 保存/恢复现场（开发者机器可能自带 CHROME_PATH；候选覆写表复位防污染他用例）。
+    let saved_env = std::env::var("CHROME_PATH").ok();
+    unsafe {
+        std::env::remove_var("CHROME_PATH");
+    }
+    *candidates_override()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
+    let root = temp_root("js-nochrome");
+    let mgr = ChromeManager::new(ChromeCfg::default(), root.clone());
+    let b = chrome_bridge(mgr);
+    let cap = b
+        .run_with(
+            r#"
+            (async () => {
+                const reached = typeof chrome === "object"
+                    && typeof chrome.evaluate === "function"
+                    && typeof chrome.navigate === "function"
+                    && typeof chrome.printToPDF === "function"
+                    && typeof chrome.setScriptExecutionDisabled === "function";
+                let kind = null;
+                let message = null;
+                try { await chrome.evaluate("1"); }
+                catch (e) { kind = e.kind; message = e.message; }
+                json.ok({ reached, kind, message });
+            })();
+            "#,
+            RequestInfo::default(),
+        )
+        .await
+        .expect("run_with");
+    let v: Value = serde_json::from_slice(&cap.body).expect("envelope");
+    assert_eq!(v["code"], 0, "{}", v["msg"]);
+    assert_eq!(v["data"]["reached"], true, "chrome 全局应可达: {v}");
+    assert_eq!(
+        v["data"]["kind"], "chrome",
+        "reject 应为信封且 kind 冻结: {v}"
+    );
+    assert_eq!(
+        v["data"]["message"], FROZEN_NO_CHROME,
+        "文案应逐字冻结: {v}"
+    );
+    // 复位：候选表 + env 现场。
+    *candidates_override()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    match saved_env {
+        Some(p) => unsafe { std::env::set_var("CHROME_PATH", p) },
+        None => unsafe { std::env::remove_var("CHROME_PATH") },
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 真 Chrome JS 通道往返腿（#[ignore] + OJ_TEST_CHROME 门，T1 真腿同门）：navigate
+/// data: URL → evaluate("1+1") resolve 2。顺带实测 T2 决议 4：async op 内
+/// spawn_blocking 在 current_thread 测试 runtime 的 tokio handle 可达性。
+#[test]
+#[ignore = "真 Chrome JS 通道腿：OJ_TEST_CHROME=1 时 cargo test --release -- --ignored"]
+fn chrome_global_evaluate_roundtrip() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !chrome_gate() {
+        return;
+    }
+    let root = temp_root("js-roundtrip");
+    let mgr = ChromeManager::new(ChromeCfg::default(), root.clone());
+    let b = chrome_bridge(mgr.clone());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("test runtime");
+    let v = rt.block_on(async {
+        let cap = b
+            .run_with(
+                r#"
+                (async () => {
+                    await chrome.navigate("data:text/html,<html><body>oj</body></html>");
+                    const v = await chrome.evaluate("1+1");
+                    await chrome.setScriptExecutionDisabled(true);
+                    await chrome.setScriptExecutionDisabled(false);
+                    const pdf = await chrome.printToPDF({});
+                    json.ok({ v, pdfHead: String.fromCharCode(...pdf.slice(0, 5)) });
+                })();
+                "#,
+                RequestInfo::default(),
+            )
+            .await
+            .expect("run_with");
+        let v: Value = serde_json::from_slice(&cap.body).expect("envelope");
+        assert_eq!(v["code"], 0, "{}", v["msg"]);
+        v["data"].clone()
+    });
+    assert_eq!(v["v"], 2, "evaluate 应 resolve JSON 值: {v}");
+    assert_eq!(
+        v["pdfHead"], "%PDF-",
+        "printToPDF 应 resolve Uint8Array: {v}"
+    );
     mgr.shutdown_join();
     let _ = std::fs::remove_dir_all(&root);
 }

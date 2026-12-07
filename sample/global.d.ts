@@ -649,6 +649,22 @@ interface PredictApi {
   }): Promise<{ result: any; trace: PredictRunTrace }>;
 }
 
+// chrome.*：headless Chrome/Chromium 原语（v0.1.153 P4，REQ-U7a；serve/exec/test
+// 可用）。单实例语义：原语隐式作用于当前活跃实例（无实例懒启动 + 复用，崩溃自动
+// 退避重拉）；maxInstances > 1 分派仅 Rust API。reject 信封
+// {error:true, kind:"chrome", message}——kind 单值 "chrome"（message 形态表见
+// api-manual §6「chrome」）；`chrome:` 段以进程内首次装配为准（改段须重启）。
+interface ChromeApi {
+  /** 导航到 url（就绪等待 = document.readyState；resolve undefined）。 */
+  navigate(url: string): Promise<void>;
+  /** 页面求值：resolve JSON 值；页面异常 → reject 带异常文本。 */
+  evaluate(expr: string): Promise<any>;
+  /** 当前 tab 打印 PDF：resolve Uint8Array（opts 原样透传 Page.printToPDF）。 */
+  printToPDF(opts?: Record<string, unknown>): Promise<Uint8Array>;
+  /** 会话级页面脚本开关（跨导航保持；页面脚本失效但本 API 求值仍可用）。 */
+  setScriptExecutionDisabled(disabled: boolean): Promise<void>;
+}
+
 // server.*：平台级控制（platform 特权）。
 // reloadConfig：进程内触发热更（与 `POST {base}/_system/config` 同一 executor 与串行锁）；
 // tasks/WS 上下文无归属 → NotCapable；`oj test` / 嵌入式 → `reload not available`；
@@ -1304,6 +1320,8 @@ declare global {
   const sql: SqlApi;
   // 预测执行合规网关（predict: 段 + 引擎插件；见 PredictApi JSDoc 与 api-manual §6「predict.run」）。
   const predict: PredictApi;
+  // chrome.*：headless Chrome 原语（v0.1.153；见 ChromeApi JSDoc 与 api-manual §6「chrome」）。
+  const chrome: ChromeApi;
   // server.*：平台级控制（platform 特权；见 ServerApi JSDoc 与 api-manual §6「server」）。
   const server: ServerApi;
   const bus: BusApi;

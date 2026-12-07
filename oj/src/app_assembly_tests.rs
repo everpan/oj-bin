@@ -78,6 +78,7 @@ fn stable_min(platform: Option<Arc<PlatformGrant>>, old: PerGenAssembly) -> Stab
         generic_axes: only_js::bridge::generic_axis::registry_from(vec![]),
         oj_info: Arc::new(serde_json::json!({})),
         work: None,
+        chrome: None,
     }
 }
 

@@ -25,9 +25,11 @@
 //! 前 sweep 上次残留。体积闸：evaluate 返回 > 10MiB、printToPDF > 256MiB →
 //! [`ChromeError::PayloadOverLimit`]（文案冻结）。
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -35,7 +37,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+use deno_core::{OpState, op2};
+use deno_error::JsErrorBox;
 use serde_json::{Value, json};
+
+use super::StableState;
 
 // ===== 冻结常量（spec §消息体积闸 / §生命周期）=====
 
@@ -101,8 +107,9 @@ pub struct EvalOutcome {
 
 // ===== 配置与系统候选查找 =====
 
-/// Chrome 配置（`chrome:` config 段映射的框架侧形态；T2 接线 src/config.rs）。
-#[derive(Debug, Clone)]
+/// Chrome 配置（`chrome:` config 段映射，v0.1.153 P4 直接作 serde 形态——单一事实源）。
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(default)]
 pub struct ChromeCfg {
     /// 显式可执行文件路径；缺省走 [`find_chrome`] 候选。
     pub path: Option<String>,
@@ -142,9 +149,32 @@ pub fn find_chrome() -> Option<String> {
     {
         return Some(p);
     }
-    platform_candidates()
+    chrome_candidates()
         .into_iter()
         .find(|c| std::path::Path::new(c).exists())
+}
+
+/// 候选表取口：测试覆写（「无 Chrome」确定性——平台表在装了 Chrome 的开发机上
+/// 恒命中，env 清空不够）；生产路径恒走平台表。
+#[cfg(test)]
+static CANDIDATES_OVERRIDE: Mutex<Option<Vec<String>>> = Mutex::new(None);
+
+/// 测试注入点：Some = 覆写平台候选表（cdp_tests 的 ENV_LOCK 守卫用例专用）。
+#[cfg(test)]
+pub(crate) fn candidates_override() -> &'static Mutex<Option<Vec<String>>> {
+    &CANDIDATES_OVERRIDE
+}
+
+fn chrome_candidates() -> Vec<String> {
+    #[cfg(test)]
+    if let Some(v) = CANDIDATES_OVERRIDE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        return v;
+    }
+    platform_candidates()
 }
 
 /// 平台候选表（CHROME_PATH 之后的固定顺序；按平台编译其一）。
@@ -526,6 +556,21 @@ impl ChromeManager {
     /// 存活实例数（shutdown 后归零；测试观测口）。
     pub fn live_instances(&self) -> usize {
         self.core.live_instances()
+    }
+
+    /// 单实例语义（JS 面 `chrome.*` 承诺面，T2）：取当前活跃实例 id；无则懒启动。
+    /// maxInstances>1 的多实例分派只在 Rust API 面（launch 显式拿 id），JS 面不做。
+    pub fn ensure_active(&self) -> Result<u64, ChromeError> {
+        let map = self
+            .core
+            .instances
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((&id, _)) = map.iter().find(|(_, i)| !i.dead.load(Ordering::SeqCst)) {
+            return Ok(id);
+        }
+        drop(map);
+        self.launch()
     }
 
     /// 拉起一个 Chrome 实例，返回实例 id。max_instances 满 → Launch。
@@ -1286,6 +1331,94 @@ impl Drop for ChromeManager {
             let _ = h.cmd_tx.send(Cmd::Die);
         }
     }
+}
+
+// ===== JS 面异步 op（T2 v0.1.153 P4）：manager 调用是同步阻塞（轮询退避），
+// spawn_blocking 包裹（主 isolate event loop 在 tokio 上下文，handle 可达——
+// chrome_global_evaluate_roundtrip 真腿在 current_thread runtime 实测）；
+// 错误上抛 = ChromeError Display（bootstrap 胶水转 kind:"chrome" 信封 reject）=====
+
+/// StableState.chrome 取口：未注入（裸嵌入式零接线）= 冻结 NoChrome 文案 fail-closed。
+fn chrome_mgr(state: &OpState) -> Result<Arc<ChromeManager>, JsErrorBox> {
+    state
+        .borrow::<Arc<StableState>>()
+        .chrome
+        .clone()
+        .ok_or_else(|| JsErrorBox::generic(ChromeError::NoChrome.to_string()))
+}
+
+/// `chrome.navigate(url)`：隐式当前实例（懒启动）；resolve undefined。
+#[op2]
+pub async fn op_chrome_navigate(
+    state: Rc<RefCell<OpState>>,
+    #[string] url: String,
+) -> Result<(), JsErrorBox> {
+    let mgr = chrome_mgr(&state.borrow())?;
+    tokio::task::spawn_blocking(move || {
+        let inst = mgr.ensure_active()?;
+        mgr.navigate(inst, &url)
+    })
+    .await
+    .map_err(|e| JsErrorBox::generic(format!("chrome: blocking pool: {e}")))?
+    .map_err(|e| JsErrorBox::generic(e.to_string()))
+}
+
+/// `chrome.evaluate(expr)`：正常 resolve JSON 值；页面异常 → reject 带异常文本
+/// （信封 kind 仍由胶水标 "chrome"）。
+#[op2]
+#[serde]
+pub async fn op_chrome_evaluate(
+    state: Rc<RefCell<OpState>>,
+    #[string] expr: String,
+) -> Result<serde_json::Value, JsErrorBox> {
+    let mgr = chrome_mgr(&state.borrow())?;
+    tokio::task::spawn_blocking(move || {
+        let inst = mgr.ensure_active().map_err(|e| e.to_string())?;
+        let out = mgr
+            .evaluate(inst, &expr, RPC_DEADLINE)
+            .map_err(|e| e.to_string())?;
+        match out.exception {
+            Some(exc) => Err(exc),
+            None => Ok(out.value),
+        }
+    })
+    .await
+    .map_err(|e| JsErrorBox::generic(format!("chrome: blocking pool: {e}")))?
+    .map_err(JsErrorBox::generic)
+}
+
+/// `chrome.printToPDF(opts?)`：opts 原样透传 Page.printToPDF params；resolve
+/// Uint8Array（`#[buffer]` ToJsBuffer 通道，blob read_range 同形）。
+#[op2]
+#[buffer]
+pub async fn op_chrome_print_pdf(
+    state: Rc<RefCell<OpState>>,
+    #[serde] opts: serde_json::Value,
+) -> Result<Vec<u8>, JsErrorBox> {
+    let mgr = chrome_mgr(&state.borrow())?;
+    tokio::task::spawn_blocking(move || {
+        let inst = mgr.ensure_active()?;
+        mgr.print_to_pdf(inst, opts)
+    })
+    .await
+    .map_err(|e| JsErrorBox::generic(format!("chrome: blocking pool: {e}")))?
+    .map_err(|e| JsErrorBox::generic(e.to_string()))
+}
+
+/// `chrome.setScriptExecutionDisabled(bool)`：会话级脚本开关（Emulation 域）。
+#[op2]
+pub async fn op_chrome_set_script_disabled(
+    state: Rc<RefCell<OpState>>,
+    disabled: bool,
+) -> Result<(), JsErrorBox> {
+    let mgr = chrome_mgr(&state.borrow())?;
+    tokio::task::spawn_blocking(move || {
+        let inst = mgr.ensure_active()?;
+        mgr.set_script_execution_disabled(inst, disabled)
+    })
+    .await
+    .map_err(|e| JsErrorBox::generic(format!("chrome: blocking pool: {e}")))?
+    .map_err(|e| JsErrorBox::generic(e.to_string()))
 }
 
 // ===== 泵线程主体 =====
