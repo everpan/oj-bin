@@ -100,7 +100,8 @@ fn jsonrpc_id_match_resolves_pending() {
     assert_eq!(slab.len(), 1, "未知 id 不得清掉 id=2");
 }
 
-/// awaiter drop → 取消标记；pump 事后写结果 = no-op，槽位回收无泄漏。
+/// awaiter drop → mark_cancel 即时移除 + 墓碑入队；pump 事后写结果 = 查墓碑丢弃，
+/// 槽位无滞留无泄漏。
 #[test]
 fn pending_cancel_marks_and_no_leak() {
     let slab = Arc::new(PendingSlab::new());
@@ -109,12 +110,15 @@ fn pending_cancel_marks_and_no_leak() {
     slab.resolve(1, Ok(serde_json::json!({"ok": 1})));
     assert!(slab.take(1).is_some());
     assert_eq!(slab.len(), 0);
-    // 取消路径：guard drop = mark_cancel
-    let entry = slab.insert(2, 10);
+    // 取消路径：guard drop = mark_cancel（即时移除 + 墓碑）
+    slab.insert(2, 10);
     {
         let _g = PendingGuard::new(&slab, 2);
     }
-    assert!(entry.cancelled.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(
+        slab.tombstones_snapshot().contains(&2),
+        "取消应记入墓碑 FIFO"
+    );
     slab.resolve(2, Ok(serde_json::json!({"late": 1})));
     assert_eq!(
         slab.len(),
@@ -556,5 +560,280 @@ fn chrome_global_evaluate_roundtrip() {
         "printToPDF 应 resolve Uint8Array: {v}"
     );
     mgr.shutdown_join();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// ===== v0.1.154 遗留台账清理：帧层双修 + 取消墓碑 + worker 直测腿 =====
+
+/// 容量归还（v0.1.154 隐患#1）：>8MiB 单消息解析完且 buf 已空 → 内部容量回落
+/// （此前 256MiB PDF 级消息解析后 reader 缓冲数百 MiB 常驻到实例死亡）；归还后
+/// 常规消息解析不受影响。
+#[test]
+fn frame_buffer_capacity_reclaimed_after_large_message() {
+    let mut fb = FrameBuffer::new(IN_FLIGHT_CAP);
+    let body = "a".repeat(9 * 1024 * 1024);
+    let big = format!("{{\"id\":1,\"result\":{{\"v\":\"{body}\"}}}}");
+    fb.feed(big.as_bytes());
+    fb.feed(&[0]);
+    let msg = fb.next_message().unwrap().expect("大消息应完整解析");
+    assert_eq!(msg["id"], 1);
+    assert_eq!(
+        msg["result"]["v"].as_str().map(str::len),
+        Some(9 * 1024 * 1024)
+    );
+    // 归落口径：buf 已空且容量超 8MiB 阈值 → 缩回阈值 + 余量以内（修复前 ≥ 9MiB+
+    // 消息体量常驻——Vec capacity 随 feed 增长不归还）。
+    assert!(
+        fb.buf_capacity() <= 8 * 1024 * 1024 + 64 * 1024,
+        "buf 已空且容量超阈值应归还，实测 {}",
+        fb.buf_capacity()
+    );
+    // 常规消息后续解析正常（归还不得破坏后续帧）。
+    fb.feed(br#"{"id":2,"result":{"ok":true}}"#);
+    fb.feed(&[0]);
+    let m2 = fb.next_message().unwrap().expect("归还后常规消息正常");
+    assert_eq!(m2["id"], 2);
+    assert_eq!(fb.next_message().unwrap(), None);
+}
+
+/// 扫描游标（v0.1.154 隐患#2）：两条 1MiB 消息拼接一次喂入 → 各自正确解析
+/// （next_message 跨调用从上次扫描位续扫 NUL，不再每次从 0 重扫 O(n²)；行为钉：
+/// O(n²) 不可直接断言，以「跨调用保留扫描位」实现 + 顺序解析正确性钉）；截断
+/// 喂入游标停在安全位（无 NUL 前缀不重扫），补齐后照常产出。
+#[test]
+fn frame_buffer_cursor_no_rescan() {
+    let mut fb = FrameBuffer::new(IN_FLIGHT_CAP);
+    let mk = |id: u64| {
+        let body = "a".repeat(1024 * 1024);
+        let mut s = format!("{{\"id\":{id},\"result\":{{\"v\":\"{body}\"}}}}");
+        s.push('\0');
+        s
+    };
+    let mut both = mk(1);
+    both.push_str(&mk(2));
+    fb.feed(both.as_bytes());
+    let m1 = fb.next_message().unwrap().expect("第一条");
+    assert_eq!(m1["id"], 1);
+    let m2 = fb
+        .next_message()
+        .unwrap()
+        .expect("第二条（游标续扫不重扫）");
+    assert_eq!(m2["id"], 2);
+    assert_eq!(fb.next_message().unwrap(), None);
+    // 截断喂入：无 NUL → 游标停安全位；补齐仍无 NUL → 不误切；NUL 到 → 照常产出。
+    fb.feed(br#"{"id":3,"method":"Tar"#);
+    assert_eq!(fb.next_message().unwrap(), None);
+    fb.feed(br#"get","params":{}}"#);
+    assert_eq!(fb.next_message().unwrap(), None, "补齐仍无 NUL");
+    fb.feed(&[0]);
+    let m3 = fb.next_message().unwrap().expect("截断补齐后完整");
+    assert_eq!(m3["id"], 3);
+    assert_eq!(fb.next_message().unwrap(), None);
+}
+
+/// 取消墓碑（v0.1.154 隐患#3）：mark_cancel 即移除内存条目（此前无应答条目滞留
+/// 到实例死亡）并记入墓碑 FIFO；迟到响应同 id → 查墓碑丢弃、槽位无复活；墓碑
+/// 超 cap（1024）淘汰最早（id 单调不复用——淘汰后迟到响应按未知 id 自然丢弃）。
+#[test]
+fn cancelled_entry_tombstone_drops_late_reply() {
+    let slab = Arc::new(PendingSlab::new());
+    slab.insert(1, 10);
+    {
+        let _g = PendingGuard::new(&slab, 1);
+    }
+    assert_eq!(
+        slab.len(),
+        0,
+        "mark_cancel 应即时移除条目（无应答不滞留到实例死亡）"
+    );
+    // 迟到响应携带同 id：查墓碑 → 丢弃，槽位无复活。
+    assert!(route_message(
+        &slab,
+        &serde_json::json!({ "id": 1, "result": { "late": 1 } })
+    ));
+    assert_eq!(slab.len(), 0, "迟到响应不得复活槽位");
+    assert!(slab.take(1).is_none(), "取消槽位不可再取");
+    // 墓碑 FIFO cap：1024 封顶，最早（id=1）淘汰、最新在队尾。
+    let last = CANCELLED_TOMBSTONE_CAP as u64 + 1;
+    for id in 2..=last {
+        slab.insert(id, 10);
+        slab.mark_cancel(id);
+    }
+    let tombs = slab.tombstones_snapshot();
+    assert_eq!(tombs.len(), CANCELLED_TOMBSTONE_CAP, "墓碑应 cap 封顶");
+    assert!(!tombs.contains(&1), "最早墓碑应被淘汰");
+    assert_eq!(*tombs.last().expect("墓碑非空"), last, "最新墓碑在队尾");
+    // 淘汰后的老 id 迟到响应按未知 id 自然丢弃（无副作用、不复活）。
+    assert!(route_message(
+        &slab,
+        &serde_json::json!({ "id": 1, "result": {} })
+    ));
+    assert_eq!(slab.len(), 0);
+}
+
+// ===== worker 直测腿（worker isolate 全套 global 面：blob / chrome 经 Extras 装配）=====
+
+use crate::bridge::blob::{LocalBlob, registry_with_default};
+use crate::bridge::work_pool::{BridgeMake, WorkLimits, WorkPayload, WorkerManager};
+
+/// 临时 worker entry（.js 直读不转译——无 transpile 计数器面，无需 TRANSPILE_TEST_LOCK）。
+fn worker_entry_js(name: &str, body: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("oj-cdp-worker-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("mkdir worker entry dir");
+    let p = dir.join(format!("{name}.js"));
+    std::fs::write(&p, body).expect("write worker entry");
+    p
+}
+
+fn worker_limits(budget_ms: u64) -> WorkLimits {
+    WorkLimits {
+        max_workers: 2,
+        budget: std::time::Duration::from_millis(budget_ms),
+        max_message_bytes: 1 << 20,
+        max_slab_bytes: 8 * 1024 * 1024,
+        idle_ttl: std::time::Duration::from_secs(60),
+        default_heap: None,
+    }
+}
+
+/// blob 装配的 worker Bridge 工厂（LocalBlob temp root；worker entry 内 blob.* 可用
+/// ——worker make 每次新 Bridge 但共享同一存储根）。
+fn worker_blob_make(root: std::path::PathBuf) -> BridgeMake {
+    Arc::new(move || {
+        Bridge::with_dbs_and_loader(
+            std::collections::HashMap::new(),
+            Arc::new(InMemoryKV::new()),
+            SchemaRegistry::new(),
+            false,
+            None,
+            Extras {
+                blobs: Some(registry_with_default(Arc::new(
+                    LocalBlob::new(&root, "/v1/api").expect("local blob"),
+                ))),
+                ..Default::default()
+            },
+        )
+    })
+}
+
+/// worker entry 内 blob.writeChunks + `for await blob.readChunks` 往返（非
+/// env-gated，LocalBlob 真装配）：两块上传 → chunkBytes=4 分块读回 → 拼接逐字节
+/// 还原；blocks 数 = 短读收尾的 chunking 形状钉。
+#[tokio::test(flavor = "current_thread")]
+async fn worker_blob_chunks_leg() {
+    let root = std::env::temp_dir().join(format!("oj-cdp-worker-blob-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("mkdir blob root");
+    let mgr = WorkerManager::new(worker_blob_make(root.clone()), worker_limits(20_000));
+    let entry = worker_entry_js(
+        "blob-leg",
+        r#"onmessage = async (e) => {
+  const text = e.message.text;
+  const data = new TextEncoder().encode(text);
+  const w = await blob.writeChunks(e.message.key, [data.subarray(0, 8), data.subarray(8)]);
+  const parts = [];
+  for await (const c of blob.readChunks(e.message.key, { chunkBytes: 4 })) {
+    parts.push(Array.from(c));
+  }
+  const back = new TextDecoder().decode(new Uint8Array(parts.flat()));
+  postMessage({ bytes: w.bytes, ok: back === text, blocks: parts.length });
+};"#,
+    );
+    let id = mgr.spawn(&entry, None).expect("spawn blob worker");
+    let text = "oj-worker-blob-chunks-roundtrip";
+    let ticket = mgr
+        .post(
+            id,
+            WorkPayload {
+                json: serde_json::json!({ "key": "leg-chunks.bin", "text": text }),
+                bytes: None,
+            },
+            None,
+        )
+        .expect("post blob worker");
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(15), ticket.result())
+        .await
+        .expect("blob worker leg settle in 15s")
+        .expect("reply envelope ok");
+    assert_eq!(
+        reply.json["bytes"],
+        text.len() as u64,
+        "writeChunks 字节数: {:?}",
+        reply.json
+    );
+    assert_eq!(
+        reply.json["ok"], true,
+        "readChunks 拼接应逐字节还原: {:?}",
+        reply.json
+    );
+    assert_eq!(
+        reply.json["blocks"],
+        text.len() / 4 + 1,
+        "chunkBytes=4 短读收尾的分块数: {:?}",
+        reply.json
+    );
+    mgr.shutdown_join();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// worker entry 内 chrome.navigate + chrome.evaluate 行为值断言（#[ignore] +
+/// OJ_TEST_CHROME 门，T1 真腿同门）：worker make 注入同一 ChromeManager →
+/// evaluate("6*7") resolve 42。
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "真 Chrome 集成腿：OJ_TEST_CHROME=1 时 cargo test --release -- --ignored"]
+#[allow(clippy::await_holding_lock)]
+async fn worker_chrome_evaluate_leg() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !chrome_gate() {
+        return;
+    }
+    let root = temp_root("worker-chrome");
+    let mgr = ChromeManager::new(ChromeCfg::default(), root.clone());
+    let cm = mgr.clone();
+    let make: BridgeMake = Arc::new(move || {
+        Bridge::with_dbs_and_loader(
+            std::collections::HashMap::new(),
+            Arc::new(InMemoryKV::new()),
+            SchemaRegistry::new(),
+            false,
+            None,
+            Extras {
+                chrome: Some(cm.clone()),
+                ..Default::default()
+            },
+        )
+    });
+    let wm = WorkerManager::new(make, worker_limits(30_000));
+    let entry = worker_entry_js(
+        "chrome-leg",
+        r#"onmessage = async () => {
+  await chrome.navigate("data:text/html,<html><body>oj</body></html>");
+  const v = await chrome.evaluate("6*7");
+  postMessage({ v });
+};"#,
+    );
+    let id = wm.spawn(&entry, None).expect("spawn chrome worker");
+    let ticket = wm
+        .post(
+            id,
+            WorkPayload {
+                json: serde_json::json!({ "x": 1 }),
+                bytes: None,
+            },
+            None,
+        )
+        .expect("post chrome worker");
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(25), ticket.result())
+        .await
+        .expect("chrome worker leg settle in 25s")
+        .expect("reply envelope ok");
+    assert_eq!(
+        reply.json,
+        serde_json::json!({ "v": 42 }),
+        "worker 内 chrome.evaluate 应返回行为值: {:?}",
+        reply.json
+    );
+    mgr.shutdown_join();
+    wm.shutdown_join();
     let _ = std::fs::remove_dir_all(&root);
 }

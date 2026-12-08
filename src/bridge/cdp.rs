@@ -14,8 +14,9 @@
 //! （单写者免锁）。Chrome 进程 `process_group(0)` + 显式 `kill(-pgid, SIGKILL)`
 //! （exec.rs kill_tree 同款；kill_on_drop 不覆盖孙进程）。
 //!
-//! pending 表（FfiGuard 纪律）：awaiter drop = [`PendingGuard`] mark_cancel，pump
-//! 事后写结果为 no-op 并回收槽位；instance 传输死亡 → 该实例全部 pending 落
+//! pending 表（FfiGuard 纪律）：awaiter drop = [`PendingGuard`] mark_cancel，条目
+//! 即时移除 + id 记取消墓碑 FIFO（cap 1024，迟到响应查墓碑丢弃——v0.1.154 前无应答
+//! 条目滞留到实例死亡）；instance 传输死亡 → 该实例全部 pending 落
 //! `TargetClosed`（work_pool WorkerCore 死亡 funnel 同款一次性翻转）。
 //!
 //! 生命周期：每 Chrome 实例一个独立 tab（`Target.createTarget`），完成/失败/取消三路
@@ -26,7 +27,7 @@
 //! [`ChromeError::PayloadOverLimit`]（文案冻结）。
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -204,10 +205,19 @@ fn platform_candidates() -> Vec<String> {
 
 // ===== 帧层（pipe：NUL 分隔 JSON；WS：每帧完整 JSON 归一化补 NUL）=====
 
+/// 容量归还阈值：buf 已空且 capacity 超过此值 → 缩回 [`RECLAIM_TO`]。8MiB：
+/// 常规 CDP 消息远小于此；256MiB PDF 级单消息解析完后 reader 缓冲不再数百 MiB
+/// 常驻。仅在 buf **已空**时归还——半条残留时重置会丢数据。
+const RECLAIM_THRESHOLD: usize = 8 * 1024 * 1024;
+const RECLAIM_TO: usize = 64 * 1024;
+
 /// 增量缓冲 + 完整性解析器：feed 任意分块，next_message 弹出完整消息。
 pub(crate) struct FrameBuffer {
     buf: Vec<u8>,
     cap: usize,
+    /// 已扫描确认无 NUL 的前缀长度（跨 next_message 调用保留——消除每次从 0
+    /// 重扫的 O(n²)；消费消息随 drain 归零，feed 追加时保持不变）。
+    scanned: usize,
 }
 
 impl FrameBuffer {
@@ -215,11 +225,18 @@ impl FrameBuffer {
         Self {
             buf: Vec::new(),
             cap,
+            scanned: 0,
         }
     }
 
     pub(crate) fn feed(&mut self, chunk: &[u8]) {
         self.buf.extend_from_slice(chunk);
+    }
+
+    /// 内部 buf 当前容量（测试观测口：容量归还断言用；生产路径不读）。
+    #[cfg(test)]
+    pub(crate) fn buf_capacity(&self) -> usize {
+        self.buf.capacity()
     }
 
     /// 弹出一条完整消息。`Ok(None)` = 需要更多字节；`Err` = 流损坏 / 在途超限
@@ -232,10 +249,20 @@ impl FrameBuffer {
             ));
         }
         loop {
-            let Some(pos) = self.buf.iter().position(|&b| b == 0) else {
+            let Some(pos) = self.buf[self.scanned..]
+                .iter()
+                .position(|&b| b == 0)
+                .map(|p| p + self.scanned)
+            else {
+                self.scanned = self.buf.len();
                 return Ok(None);
             };
             let seg = self.buf.drain(..=pos).collect::<Vec<u8>>();
+            self.scanned = 0;
+            // 容量归还：仅 buf 已空（半条残留时重置丢数据）且容量超阈值。
+            if self.buf.is_empty() && self.buf.capacity() > RECLAIM_THRESHOLD {
+                self.buf = Vec::with_capacity(RECLAIM_TO);
+            }
             let seg = &seg[..seg.len() - 1];
             if seg.iter().all(u8::is_ascii_whitespace) {
                 continue;
@@ -249,28 +276,34 @@ impl FrameBuffer {
 
 // ===== pending 表（FfiGuard 取消语义）=====
 
+/// 取消墓碑上限（blob FINISHED_TOMBSTONE_CAP 先例同形）：8B/条 × 1024 ≈ 8KiB 封顶；
+/// 超限淘汰最早——id 单调不复用，淘汰后的迟到响应按未知 id 自然丢弃（无副作用）。
+const CANCELLED_TOMBSTONE_CAP: usize = 1024;
+
 pub(crate) struct PendingEntry {
     pub(crate) slot: Mutex<Option<Result<Value, ChromeError>>>,
-    pub(crate) cancelled: AtomicBool,
 }
 
 /// 挂起 RPC 表：id → (owner 实例, 槽位)。resolve/take 三态与 work_pool WorkSlab 同形。
 #[derive(Default)]
 pub(crate) struct PendingSlab {
     entries: Mutex<HashMap<u64, (u64, Arc<PendingEntry>)>>,
+    /// 取消墓碑 FIFO（[`CANCELLED_TOMBSTONE_CAP`] 封顶）：mark_cancel 即移除条目、
+    /// id 入队——无应答的已取消 rpc 不再滞留到实例死亡；迟到响应查墓碑丢弃。
+    tombstones: Mutex<VecDeque<u64>>,
 }
 
 impl PendingSlab {
     pub(crate) fn new() -> Self {
         Self {
             entries: Mutex::new(HashMap::new()),
+            tombstones: Mutex::new(VecDeque::new()),
         }
     }
 
     pub(crate) fn insert(&self, id: u64, owner: u64) -> Arc<PendingEntry> {
         let e = Arc::new(PendingEntry {
             slot: Mutex::new(None),
-            cancelled: AtomicBool::new(false),
         });
         self.entries
             .lock()
@@ -279,16 +312,22 @@ impl PendingSlab {
         e
     }
 
-    /// pump 写结果。已取消条目：迟到结果丢弃并回收槽位（worker 事后写取消条目 no-op）。
+    /// pump 写结果。条目在 → 写槽位（take 消费时移除——resolve 不得移除，否则
+    /// awaiter 轮询取空）；条目不在（已取消移除 / 未知 id）→ 查墓碑丢弃。
     pub(crate) fn resolve(&self, id: u64, result: Result<Value, ChromeError>) {
-        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(e) = map.get(&id) {
-            if e.1.cancelled.load(Ordering::SeqCst) {
-                map.remove(&id);
-                return;
-            }
             *e.1.slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+            return;
         }
+        drop(map);
+        // 迟到响应：命中取消墓碑 = 显式丢弃（不复活槽位——id 单调不复用，复活
+        // 无意义）；未命中（fire-and-forget 的 id=0 closeTarget 等）按未知 id 同样丢弃。
+        let _tombstoned = self
+            .tombstones
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&id);
     }
 
     /// awaiter 取结果（取走即移除）。**槽位未落值时条目留存**——否则首轮轮询即
@@ -305,29 +344,29 @@ impl PendingSlab {
             .and_then(|(_, e)| e.slot.lock().unwrap_or_else(|e| e.into_inner()).take())
     }
 
-    /// awaiter drop 标记取消（条目留存至迟到 resolve 回收 / 死亡清场）。
+    /// awaiter drop 标记取消：**即时移除条目**并把 id 记入墓碑 FIFO（v0.1.154 前
+    /// 条目滞留到实例死亡/Die——无应答的超时 rpc 各占一条直至收场，长寿命进程
+    /// 无界累积）。锁内原子：此后的迟到 resolve / resolve_instance 均不再见该条目。
     pub(crate) fn mark_cancel(&self, id: u64) {
-        if let Some((_, e)) = self
-            .entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&id)
-        {
-            e.cancelled.store(true, Ordering::SeqCst);
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if map.remove(&id).is_none() {
+            return;
         }
+        let mut t = self.tombstones.lock().unwrap_or_else(|e| e.into_inner());
+        if t.len() >= CANCELLED_TOMBSTONE_CAP {
+            t.pop_front();
+        }
+        t.push_back(id);
     }
 
-    /// 单实例死亡：该实例全部 pending 落 `err`（其他实例不受牵连）。非取消条目
-    /// **保留在表内**（awaiter 轮询 take 时取到 `err` 后自行移除）；取消条目直接
-    /// 回收（awaiter 已弃置，无人取值）。
+    /// 单实例死亡：该实例全部 pending 落 `err`（其他实例不受牵连）。条目**保留
+    /// 在表内**（awaiter 轮询 take 时取到 `err` 后自行移除）；已取消条目在
+    /// mark_cancel 时即已移除，不经此路径。
     pub(crate) fn resolve_instance(&self, owner: u64, err: ChromeError) {
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         map.retain(|_, (o, e)| {
             if *o != owner {
                 return true;
-            }
-            if e.cancelled.load(Ordering::SeqCst) {
-                return false;
             }
             let mut slot = e.slot.lock().unwrap_or_else(|e| e.into_inner());
             if slot.is_none() {
@@ -337,10 +376,14 @@ impl PendingSlab {
         });
     }
 
-    /// 整表终局清场（pump Die）：drain 全表。awaiter 已无可归（停机后取值无意义），
-    /// 不写槽位。
+    /// 整表终局清场（pump Die）：drain 全表 + 墓碑。awaiter 已无可归（停机后
+    /// 取值无意义），不写槽位。
     pub(crate) fn resolve_all(&self) {
         self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.tombstones
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
@@ -350,6 +393,17 @@ impl PendingSlab {
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// 取消墓碑 FIFO 快照（淘汰顺序断言用；生产路径不读）。
+    #[cfg(test)]
+    pub(crate) fn tombstones_snapshot(&self) -> Vec<u64> {
+        self.tombstones
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .copied()
+            .collect()
     }
 }
 

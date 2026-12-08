@@ -1008,7 +1008,7 @@ const WASM_PROBE_JS: &str = r#"(async () => {
     const { instance } = await WebAssembly.instantiate(new Uint8Array([__WASM_BYTES__]));
     out.run = instance.exports.run();
     const mem = new WebAssembly.Memory({ initial: 1 });
-    out.growRet = mem.grow(1);
+    mem.grow(1);
     out.memPages = mem.buffer.byteLength / 65536;
     json.ok(out);
   } catch (err) {

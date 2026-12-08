@@ -16,6 +16,42 @@
 
 详见 `docs/devkit/README.md`「版本同步要求」。
 
+## v0.1.154（未发布，未打标签）
+
+**遗留台账清理（计划 `docs/superpowers/plans/2026-12-08-v154-ledger-cleanup.md` Task 1；
+P4 终审点名的两处资源隐患 + worker 直测缺口 + 死键）**：
+
+- **FrameBuffer 容量归还**（`src/bridge/cdp.rs`）：单条大消息（256MiB PDF 级）解析
+  完且 buf 已空时，capacity 超 8MiB 阈值即缩回 64KiB——此前 reader 缓冲随最大
+  消息增长不归还，数百 MiB 常驻到实例死亡。仅在 buf **已空**时归还（半条残留
+  重置会丢数据）；回归腿 `frame_buffer_capacity_reclaimed_after_large_message`
+  （9MiB 消息解析后 `buf_capacity()` 断言 ≤ 8MiB+余量，观测口为 `#[cfg(test)]`
+  方法）+ 归还后常规消息解析不受影响。
+- **FrameBuffer 扫描游标**：增 `scanned` 游标跨 `next_message` 调用保留（从上次
+  扫描位续扫 NUL，命中消费随 drain 归零、feed 追加保持）——消除每次从 0 重扫的
+  O(n²)。行为钉 `frame_buffer_cursor_no_rescan`（两条 1MiB 消息拼接一次喂入各自
+  正确解析 + 截断喂入游标停安全位、补齐照常产出；O(n²) 不可直接断言，以顺序
+  解析正确性钉）。
+- **pending 取消墓碑**（同文件）：`mark_cancel` 由「置位滞留到实例死亡」改为
+  **即时移除条目** + id 记取消墓碑 FIFO（`VecDeque` cap 1024，照 blob
+  FINISHED_TOMBSTONE_CAP 先例形态；超限淘汰最早——id 单调不复用，淘汰后迟到
+  响应按未知 id 自然丢弃）；`route_message` 迟到响应查墓碑显式丢弃、不复活槽位。
+  此前无应答的超时 rpc 各占一条直至 Die/实例死亡，长寿命进程无界累积。回归腿
+  `cancelled_entry_tombstone_drops_late_reply`（post → cancel → 同 id 迟到响应
+  丢弃无复活 + 1025 笔取消后最早墓碑淘汰）；`PendingEntry.cancelled` 位随移除
+  语义退役（墓碑即取消记录）。
+- **worker 直测腿 ×2**（`src/bridge/cdp_tests.rs`，补 worker isolate 全套 global
+  面的真行为缺口）：
+  - `worker_blob_chunks_leg`（非 env-gated，LocalBlob 真装配）：worker entry 内
+    `blob.writeChunks` 两块上传 → `for await blob.readChunks`（chunkBytes=4）分块
+    读回拼接逐字节还原 + 分块数短读收尾形状钉。
+  - `worker_chrome_evaluate_leg`（`#[ignore]` + `OJ_TEST_CHROME=1` 门）：worker
+    make 注入同一 ChromeManager → entry 内 `chrome.navigate` + `chrome.evaluate`
+    断言行为值 6*7===42（worker isolate 的 chrome.* 全套 global 直测，此前仅主
+    isolate 通道有真腿）。
+- **probe-wasm 死键清理**（`oj/src/probe_cmd.rs`）：`out.growRet` 键删除（写入后
+  无任何读者；`mem.grow(1)` 调用保留——`memPages` 判据依赖扩容后的 buffer）。
+
 ## v0.1.153（未发布，未打标签）
 
 **P4 框架侧（计划 `docs/superpowers/plans/2026-12-08-p4-cdp.md`；Task 1 CDP 底座 +
