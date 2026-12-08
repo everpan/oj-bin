@@ -16,7 +16,7 @@
 
 详见 `docs/devkit/README.md`「版本同步要求」。
 
-## v0.1.154（未发布，未打标签）
+## v0.1.154
 
 **遗留台账清理（计划 `docs/superpowers/plans/2026-12-08-v154-ledger-cleanup.md` Task 1；
 P4 终审点名的两处资源隐患 + worker 直测缺口 + 死键）**：
@@ -58,6 +58,41 @@ P4 终审点名的两处资源隐患 + worker 直测缺口 + 死键）**：
   `[blob.<code>]` 前缀边界）；scenarios 场景 89 验证注释对齐 helper 返回形态；
   ASCII 红线补注 lazy ESM 编译期生效（本机 CLAUDE.md + tracked 镜像
   docs/dev-guide.md §11.3）。
+
+**审查修复（v0.1.148→HEAD 全量代码评审 7 项；1 important + 6 nit 全落）**：
+
+- **WorkerHandles 句柄表 reap**（`src/bridge/work_pool.rs`，important）：条目此前
+  只增不减——terminate 刻意保留（终审 Minor#5）+ 看门狗/OOM/idle 清扫死亡的
+  条目同样留尸，runtime 池化跨请求复用下每 runtime 无界累积。现 `op_work_new`
+  生成新句柄时按 manager dead 门禁 `retain` reap。Minor#5 语义不变（terminate
+  到 reap 之间同句柄 post/recv 仍 kind=terminated，`js_post_after_terminate_…`
+  原腿钉）；reap 后旧句柄落 `unknown worker handle`（crashed）——新腿
+  `js_handle_entry_reaped_on_respawn` 钉。manager 增 `is_dead` 观测口。
+- **任务 `budgetMs = 0` 当缺失**（`oj/src/tasks.rs`）：0 原样通过声明扫描 →
+  看门狗 0ms 立即超时，任务首跑即 Failed 且日志误导「loop_body timeout (0ms)」
+  永不恢复。extract 改为只认正整数；BDD 腿补 `= 0` → None 断言。
+- **`post(msg, {budgetMs})` 非整数误报 circular**（`src/bridge/bootstrap.js`）：
+  `{budgetMs: 0.5}` 在 serde_v8 边界即失败，被 catch 笼统映射「message not
+  serializable (circular?)」。胶水先 `Number.isInteger` 校验，非法值回落句柄
+  缺省（与既有「非法值回落」文档口径一致）。
+- **chrome navigate 旧 tab 泄漏**（`src/bridge/cdp.rs`）：stale-session 回退只开
+  新 tab 不关旧——外部关闭时 no-op、rpc 瞬时误报时旧 tab 活着累积死标签页。
+  回落前尽力 `closeTarget` 旧 target；无 session 但槽里残留旧 target 的不一致态
+  同样先关再开。
+- **chrome `close_target` 清槽时机**（同文件）：原无条件清槽——rpc 失败
+  （Timeout/瞬断）时 tab 多半还活着，后续 `ensure_session` 再开一个，旧 tab
+  泄漏到实例死亡。改为仅 rpc 成功清槽；残留槽位由 navigate stale-session 回退
+  收敛。
+- **worker heap 50% 闸与 isolate 实际限额同源**（`src/bridge/work_pool.rs`）：
+  `WorkerCore.heap` 原只算 `显式参.or(default_heap)`，缺 stable 回落——
+  default_heap=None 的装配下 worker_main 用 `stable.js_heap_limit` 建 isolate，
+  post 闸却看不到，`min(max_message, heap/2)` 静默放宽。改 `AtomicUsize`
+  （`usize::MAX` = 不限额），worker_main 解析出稳定缺省后回写，spawn 与闸同源。
+  显式/default_heap 路径零漂移（T6 原腿 `heap_half_gate_blocks_early` 绿）。
+- **worker 容量耗尽不再报 `EntryCrashed`**（同文件）：`SpawnError` 增 `Limit`
+  变体——「worker entry crashed: worker limit reached …」误导排查 entry 文件；
+  现逐字输出冻结文案 `worker limit reached (live=N, max=M)`（devkit 文档行
+  不变），`nested_worker_shares_quota` 文案腿绿。
 
 ## v0.1.153（未发布，未打标签）
 

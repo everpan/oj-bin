@@ -75,8 +75,9 @@ fn walk_ts_js(dir: &Path, out: &mut Vec<std::path::PathBuf>) -> std::io::Result<
     Ok(())
 }
 
-/// 任务级看门狗预算（REQ-U6）：识别 `export const budgetMs = <非负整数字面量>`
-/// （等号两侧空白任意，容忍行尾 `;` 与 `//` 注释）。字符串值/负数/非数字/缺失
+/// 任务级看门狗预算（REQ-U6）：识别 `export const budgetMs = <正整数字面量>`
+/// （等号两侧空白任意，容忍行尾 `;` 与 `//` 注释；0 当缺失——0ms 看门狗会立即
+/// 超时把任务永久打进 Failed）。字符串值/负数/非数字/缺失
 /// → None——声明面是可选约定，静默忽略。行级声明扫描（同 import_scan.rs 先例：
 /// 不做泛用 TS 解析）。
 pub fn extract_budget_ms(src: &str) -> Option<u64> {
@@ -97,6 +98,7 @@ pub fn extract_budget_ms(src: &str) -> Option<u64> {
         if !lit.is_empty()
             && lit.bytes().all(|b| b.is_ascii_digit())
             && let Ok(ms) = lit.parse::<u64>()
+            && ms > 0
         {
             return Some(ms);
         }
@@ -630,6 +632,8 @@ mod tests {
         );
         assert_eq!(extract_budget_ms("export const budgetMs = -5;\n"), None);
         assert_eq!(extract_budget_ms("export const budgetMs = true;\n"), None);
+        // 0 无意义（看门狗立即超时把任务永久打进 Failed）——当缺失处理（v0.1.154 审查）
+        assert_eq!(extract_budget_ms("export const budgetMs = 0;\n"), None);
         // 注释行不算声明
         assert_eq!(extract_budget_ms("// export const budgetMs = 5\n"), None);
     }

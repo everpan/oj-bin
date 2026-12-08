@@ -1232,6 +1232,39 @@ async fn js_post_after_terminate_reports_terminated() {
     mgr.shutdown_join();
 }
 
+/// 句柄表 reap（v0.1.154 审查 important#1）：`new Worker` 生成新句柄时按 manager
+/// dead 门禁 reap 已死条目（terminate/看门狗/OOM/idle 清扫）。terminate → 再生
+/// 一个 Worker 后旧句柄落 "unknown worker handle"（crashed）；Minor#5 只承诺
+/// terminate 到 reap 之间的 terminated 语义（上测钉），reap 后句柄失效是 reap
+/// 的既定代价——换来池化 runtime 不复读累积。
+#[tokio::test(flavor = "current_thread")]
+async fn js_handle_entry_reaped_on_respawn() {
+    let dir = work_module_fx(
+        r#"export default { get: async () => {
+            const w1 = new Worker("./w");
+            w1.terminate();
+            const w2 = new Worker("./w");
+            try { await w1.post({ x: 1 }); json.ok("no-reject"); }
+            catch (e) { json.ok({ kind: e.kind, msg: e.message }); }
+        } };"#,
+        Some(ECHO_ENTRY),
+    );
+    let mgr = WorkerManager::new(make_bridge(), work_limits(2000, 60_000, 1 << 20, 2));
+    let b = work_bridge(&dir, Some(mgr.clone()));
+    let data = work_run(&b, &dir.join("api.js"), "get").await;
+    assert_eq!(
+        data["kind"], "crashed",
+        "reap 后旧句柄 post 应落 crashed 信封: {data}"
+    );
+    assert!(
+        data["msg"]
+            .as_str()
+            .is_some_and(|m| m.contains("unknown worker handle")),
+        "reap 后旧句柄应报 unknown worker handle: {data}"
+    );
+    mgr.shutdown_join();
+}
+
 // ===== T6（v0.1.150 P1a）：heap 50% 前置闸（spec §5.1）=====
 
 /// heap 64MiB + msg 缺省 128MiB → 闸 = min(128MiB, 64MiB/2) = 32MiB：40MiB 消息

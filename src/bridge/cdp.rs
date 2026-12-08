@@ -1224,10 +1224,11 @@ impl ChromeManager {
                 .instances
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            map.get(&inst).and_then(|i| i.session.clone())
+            map.get(&inst)
+                .map(|i| (i.session.clone(), i.target.clone()))
         };
         let reused_stale;
-        let (session, new_target) = if let Some(s) = existing {
+        let (session, new_target) = if let Some((Some(s), old_target)) = existing {
             match self.rpc(
                 inst,
                 "Page.navigate",
@@ -1239,8 +1240,19 @@ impl ChromeManager {
                     reused_stale = false;
                     (s, None)
                 }
-                // 会话可能已失效（tab 被外部关闭）：清槽回落新 tab 路径。
+                // 会话可能已失效（tab 被外部关闭）：尽力关掉旧 tab 后回落新 tab。
+                // 旧 tab 真没了 closeTarget 自然失败（no-op）；rpc 是瞬时误报时
+                // 旧 tab 还活着，不关掉就是死标签页累积（v0.1.154 审查）。
                 Err(_) => {
+                    if let Some(t) = old_target {
+                        let _ = self.rpc(
+                            inst,
+                            "Target.closeTarget",
+                            json!({ "targetId": t }),
+                            None,
+                            RPC_DEADLINE,
+                        );
+                    }
                     if let Some(i) = self
                         .core
                         .instances
@@ -1256,7 +1268,18 @@ impl ChromeManager {
                 }
             }
         } else {
+            // 无 session：槽里若残留旧 target（此前 rpc 失败未清槽的不一致态），
+            // 同样尽力关掉再开新 tab。
             reused_stale = false;
+            if let Some((_, Some(t))) = &existing {
+                let _ = self.rpc(
+                    inst,
+                    "Target.closeTarget",
+                    json!({ "targetId": t }),
+                    None,
+                    RPC_DEADLINE,
+                );
+            }
             self.create_tab(inst, url)?
         };
         // 记槽（复用成功路径槽位已是现值；新 tab / 复用失效路径在此写）。
@@ -1424,12 +1447,16 @@ impl ChromeManager {
             None,
             RPC_DEADLINE,
         );
-        if let Some(i) = self
-            .core
-            .instances
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_mut(&inst)
+        // 只在 rpc 成功时清槽：rpc 失败（Timeout/瞬断）时 tab 多半还活着，清槽会让
+        // 后续 ensure_session 再开一个——旧 tab 泄漏到实例死亡（v0.1.154 审查）。
+        // 残留槽位的收敛由 navigate 的 stale-session 回退兜住。
+        if r.is_ok()
+            && let Some(i) = self
+                .core
+                .instances
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(&inst)
         {
             i.session = None;
             i.target = None;

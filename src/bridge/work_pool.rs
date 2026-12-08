@@ -382,6 +382,9 @@ impl WorkLimits {
 pub enum SpawnError {
     EntryNotFound(String),
     EntryCrashed(String),
+    /// 容量耗尽（live 达 max_workers）——非 entry 故障，独立变体免得报成
+    /// "worker entry crashed" 误导排查（内层消息文案仍 spec 冻结）。
+    Limit(String),
 }
 
 impl std::fmt::Display for SpawnError {
@@ -389,6 +392,8 @@ impl std::fmt::Display for SpawnError {
         match self {
             Self::EntryNotFound(m) => write!(f, "worker entry not found: {m}"),
             Self::EntryCrashed(m) => write!(f, "worker entry crashed: {m}"),
+            // 逐字输出冻结文案（worker limit reached (live=N, max=M)）。
+            Self::Limit(m) => write!(f, "{m}"),
         }
     }
 }
@@ -462,11 +467,13 @@ struct WorkerCore {
     recv: Arc<RecvBuffer>,
     /// 最近活动时刻（post 与 dispatch 完成各更新一次；sweep_idle 依据）。
     last_active: Mutex<Instant>,
-    /// spawn 链生效堆限额（显式参 → limits.default_heap；worker_main 里更后端的
-    /// stable 回落在生产装配与 default_heap 同源——同一 server.js_heap_limit 注入
-    /// 两处）。heap 50% 前置闸（post overweight 判定）取值处；None = 不限额 →
-    /// 闸仅 max_message_bytes。
-    heap: Option<usize>,
+    /// spawn 链生效堆限额（显式参 → limits.default_heap → stable 回落）。
+    /// heap 50% 前置闸（post overweight 判定）取值处；`usize::MAX` = 不限额 →
+    /// 闸仅 max_message_bytes。worker_main 解析出稳定缺省（stable.js_heap_limit）
+    /// 后**回写**本字段（`AtomicUsize`）——否则 default_heap=None 的装配下闸与
+    /// isolate 实际限额不同源，min(max_message, heap/2) 契约静默放宽（v0.1.154
+    /// 审查 nit）。
+    heap: AtomicUsize,
 }
 
 struct WorkerEntry {
@@ -526,6 +533,15 @@ impl WorkerManager {
             .is_some_and(|e| e.core.busy.load(Ordering::SeqCst))
     }
 
+    /// worker 是否已死——未知 id（从未存在 / 已清扫）视为已死。句柄表 reap 用。
+    pub fn is_dead(&self, id: u64) -> bool {
+        let workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+        workers
+            .get(&id)
+            .map(|e| e.core.dead.load(Ordering::SeqCst))
+            .unwrap_or(true)
+    }
+
     /// 当前换代计数。
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::SeqCst)
@@ -538,7 +554,7 @@ impl WorkerManager {
 
     /// 拉起一个 worker（独立线程）。entry 装载结果经线程内回执通道**同步可见**：
     /// 装载错 → `EntryCrashed`；缺文件 → `EntryNotFound`；超 `max_workers` →
-    /// `EntryCrashed("worker limit reached (live=N, max=M)")`（文案 spec 冻结）。
+    /// `Limit("worker limit reached (live=N, max=M)")`（文案 spec 冻结）。
     pub fn spawn(&self, entry: &Path, heap_limit: Option<usize>) -> Result<u64, SpawnError> {
         if !entry.exists() {
             return Err(SpawnError::EntryNotFound(entry.display().to_string()));
@@ -548,7 +564,7 @@ impl WorkerManager {
         let mut workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
         let live_now = self.live.load(Ordering::SeqCst);
         if live_now >= self.limits.max_workers {
-            return Err(SpawnError::EntryCrashed(format!(
+            return Err(SpawnError::Limit(format!(
                 "worker limit reached (live={live_now}, max={})",
                 self.limits.max_workers
             )));
@@ -571,7 +587,11 @@ impl WorkerManager {
             slab: Arc::new(WorkSlab::with_cap(self.limits.max_slab_bytes)),
             recv: Arc::new(RecvBuffer::with_cap(self.limits.max_slab_bytes)),
             last_active: Mutex::new(Instant::now()),
-            heap: heap_limit.or(self.limits.default_heap),
+            heap: AtomicUsize::new(
+                heap_limit
+                    .or(self.limits.default_heap)
+                    .unwrap_or(usize::MAX),
+            ),
         });
         let thread = std::thread::Builder::new()
             .name(format!("oj-worker-{id}"))
@@ -658,9 +678,9 @@ impl WorkerManager {
         // min(max_message_bytes, 生效堆/2)——消息先于 handler 在堆上爬高，投递口
         // 前置拦掉一半堆量级；None 限额 → 仅 max_message_bytes。生产缺省
         // 256MiB/128MiB 下 min 后仍是 128MiB，行为零漂移。
-        let msg_cap = match core.heap {
-            Some(h) => self.limits.max_message_bytes.min(h as u64 / 2),
-            None => self.limits.max_message_bytes,
+        let msg_cap = match core.heap.load(Ordering::SeqCst) {
+            usize::MAX => self.limits.max_message_bytes,
+            h => self.limits.max_message_bytes.min(h as u64 / 2),
         };
         let len = payload_len(&payload);
         if len > msg_cap {
@@ -1068,6 +1088,10 @@ async fn worker_main(
     let stable = { (make)().stable() };
     // 2) isolate：堆限额 spawn(None) 显式参 → limits.default_heap → stable 缺省。
     let heap = heap_limit.or(limits.default_heap).or(stable.js_heap_limit);
+    // 回写 spawn 侧 core.heap：post 50% 闸与 isolate 实际限额同源（否则稳定缺省
+    // 回落只见于本函数，闸静默放宽——见 WorkerCore.heap 注释）。
+    core.heap
+        .store(heap.unwrap_or(usize::MAX), Ordering::SeqCst);
     let mut rt = super::runtime::spawn_runtime(&stable, false, heap);
     // 声明在 rt 之后 → 逆序 drop 时先清 manager 侧句柄再析构 isolate（终审#4）。
     let _isolate_gate = IsolateGate(&core);
@@ -1283,8 +1307,10 @@ pub const WORKER_HEAP_MIN: usize = 32 * 1024 * 1024;
 
 /// 主 isolate 的 JS Worker 句柄表（per-runtime，bridge_ext state 闭包注入空表）：
 /// js_handle → (worker_id, 缺省单笔预算 ms)。句柄自增分配，与 worker_id 解耦
-/// （不向 JS 泄漏 manager 内部计数）。条目保留至 runtime 丢弃：terminate 不删表
-/// （终审 Minor#5）——同句柄后续 post/recv 经 manager dead 门禁落 kind=terminated。
+/// （不向 JS 泄漏 manager 内部计数）。条目保留至 worker 死亡后下一次 `new Worker`
+/// （op_work_new 按 manager dead 门禁 reap，见该处注释）——terminate 后不立即删
+/// 是终审 Minor#5 语义：同句柄后续 post/recv 经 manager dead 门禁落 kind=terminated
+/// （worker 并非 crashed）。
 #[derive(Default)]
 pub struct WorkerHandles {
     next: u32,
@@ -1506,6 +1532,11 @@ pub fn op_work_new(
         .map_err(|e| JsErrorBox::generic(e.to_string()))?;
     let wh = state.borrow_mut::<RefCell<WorkerHandles>>();
     let mut wh = wh.borrow_mut();
+    // Reap 死 worker 条目（terminate / 看门狗 / OOM / idle 清扫各路死亡）：runtime
+    // 池化跨请求复用，只增不减无界累积（v0.1.154 审查 important#1）。Minor#5 语义
+    // 不变——reap 只发生在新生成句柄时，terminate 到 reap 之间同句柄 post/recv
+    // 仍经 manager dead 门禁落 kind=terminated。
+    wh.map.retain(|_, (wid, _)| !mgr.is_dead(*wid));
     let h = wh.next;
     wh.next += 1;
     wh.map.insert(h, (worker_id, budget_ms));
