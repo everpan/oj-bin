@@ -5914,3 +5914,58 @@ navigate/evaluate/printToPDF 交错会串页产出**错误结果**（不是排�
 **消费方必须单飞**（常驻 Worker 单发派发，pdfium 单飞模式即此；多实例经 Rust API）；
 `chrome:` 段以进程内首次装配为准（改段须重启）；reject 的 message 形态表见
 api-manual §6「chrome」。
+
+## 场景 91：worker 生命周期卫生——用完即还名额、死后重建换新句柄、预算声明只认正整数（v0.1.154）
+
+> 何时抄我：handler 里反复 `new Worker` 的长跑服务；worker 死亡（oom/crashed/terminated）
+> 后的重建模式；`work.max_workers` 打满时的容量处置。机制是 v0.1.154 评审修复定的
+> （句柄表按死亡门禁 reap），行为契约以本场景为准。
+
+**配置**（缺省即可跑；段键详见 api-manual §6「Worker」）：
+
+```yaml
+work:
+  max_workers: 2        # 进程级并发上限；超限 new Worker 同步 reject（见陷阱）
+  budget_ms: 30000      # 单笔工单缺省看门狗预算
+  idle_ttl_secs: 600    # 空闲回收——不替代 terminate，也不自动补员
+```
+
+**代码骨架 A**（短命 worker：finally terminate，名额即时归还）：
+
+```ts
+// src/jobs/thumb/api.ts —— 每个请求一个 worker，用完即还
+export async function post() {
+  const w = new Worker("./thumb-worker", { budgetMs: 30_000 });
+  try {
+    return await w.post({ key: "in/photo.jpg" });
+  } finally {
+    w.terminate();   // live 名额即时归还：terminate 后同句柄 post 仍报
+  }                  // kind=terminated（Minor#5），但句柄本身不再复用
+}
+```
+
+**代码骨架 B**（常驻 worker + 死亡重建——重建即换新句柄）：
+
+```ts
+let w: Worker | null = new Worker("./thumb-worker");
+w.onerror = (e) => { log.warn("worker dead", e.kind); w = null; };
+// onerror 只接死亡类（oom/crashed/terminated）；busy/overweight 是门禁 reject，不走这里
+
+async function dispatch(msg: unknown) {
+  if (!w) w = new Worker("./thumb-worker");  // 重建唯一入口 = new Worker（不自动补员）
+  return w.post(msg);                        // 别拿旧句柄重试——见陷阱 1
+}
+```
+
+**陷阱**：
+
+1. **句柄一次性**。terminate 之后、下一次 `new Worker` 之前，旧句柄 post/recv 仍报
+   `kind=terminated`（死亡信封原样投递）；一旦重建发生，死句柄条目被框架回收（池化
+   runtime 跨请求复用，不回收会无界累积）——旧句柄再 post 落 `kind=crashed` /
+   `unknown worker handle`。**重建后一律用新句柄**。
+2. **容量满不是 entry 坏了**。live 达到 `max_workers` 时 `new Worker` 同步 reject
+   `worker limit reached (live=N, max=M)`（该文案冻结）——先 `terminate()` 释放名额
+   或调大配置；崩溃/预算超时的 worker 死亡即释名额。
+3. **预算声明只认正整数**。任务文件 `export const budgetMs = 0` 当缺失处理（0ms 看门狗
+   曾把任务首跑永久打进 Failed 且日志误导）；`post` opts 的 `budgetMs` 传非整数
+   （如 0.5）回落 Worker 缺省预算，不会误报「message not serializable (circular?)」。
