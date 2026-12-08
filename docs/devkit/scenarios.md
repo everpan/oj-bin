@@ -5853,8 +5853,8 @@ chunks 任意同步/异步 iterable——async function* 产块；opts `{content
 
 ```bash
 ./bin/oj probe runtime channel   # chunk 通道 48MiB 往返 + 128MiB 堆预算内 heap 不触发
-./bin/oj serve -c config.yaml --api-path src   # 真腿：上传后 readBig 的 bytes === 50MiB
-curl -s "http://localhost:9778/v1/api/big/" -X POST | jq .data   # {bytes, sum} 比对写侧
+./bin/oj serve -c config.yaml --api-path src   # 真腿：helper 写读往返，readBack === bytes === 50MiB
+curl -s "http://localhost:9778/v1/api/big/" -X POST | jq .data   # {key, bytes, readBack, sum, wsum}——readBack===bytes 且 sum===wsum 即完整性
 ```
 
 **常见坑**：

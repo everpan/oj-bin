@@ -328,6 +328,31 @@ interface BlobApi {
   // 区间读：短读截断——越尾只给实际剩余字节，offset 过尾给空数组；
   // offset / len 为负、小数、NaN 即报错。
   readRange(key: string, offset: number, len: number): Promise<Uint8Array>;
+  // ---- 流式写会话（v0.1.151；服务端直传 PUT 路由背后的 ABI 10 面）----
+  // open 返回不透明 BigInt uploadId（原样回传，别 Number() / 别当字符串拼）；
+  // 单笔 ≤ 8MiB（超限 op 层拒，冻结文案 `blob put_stream_chunk: chunk exceeds
+  // 8MiB limit`，恰好 8MiB 放行）；finish 提交；abort 清理——finish 后 abort =
+  // Err `blob put_stream_abort: upload N already finished`（已转正对象不复写）。
+  putStreamOpen(key: string, contentType?: string): Promise<bigint>;
+  putStreamChunk(uploadId: bigint, bytes: Uint8Array): Promise<void>;
+  putStreamFinish(uploadId: bigint): Promise<void>;
+  putStreamAbort(uploadId: bigint): Promise<void>;
+}
+
+// blob global 面（= default 实例 + 分块 helper）：readChunks/writeChunks 只挂
+// default 面（helper 固定走 default 后端，与裸 blob 一致）——命名实例
+// blob("media") 是裸 BlobApi，直用 putStream 族 + readRange 写同款循环。
+interface BlobGlobalApi extends BlobApi {
+  // 分块读：async 迭代器（for await 消费）；chunkBytes 默认 4MiB/块，
+  // 短读仍 yield、下一 next done。
+  readChunks(key: string, opts?: { chunkBytes?: number }): AsyncIterable<Uint8Array>;
+  // 分块写：chunks 任意同步/异步 iterable，逐笔过 putStreamChunk（8MiB/笔）→
+  // {bytes}；失败 abort 后原样重抛。
+  writeChunks(
+    key: string,
+    chunks: Iterable<Uint8Array> | AsyncIterable<Uint8Array>,
+    opts?: { contentType?: string },
+  ): Promise<{ bytes: number }>;
 }
 
 // fs.* ：本地文件系统（config `fs:` 段启用；一次性 API，无 fd）。相对路径解析到 jail 根
@@ -1310,7 +1335,7 @@ declare global {
   const ws: WSApi;
   // WS 帧池会话上下文（仅 ws.ts 生命周期钩子内可用，见 WsSess）。
   const sess: WsSess;
-  const blob: BlobApi;
+  const blob: BlobGlobalApi;
   const fs: FsApi;
   // 外部命令执行（platform.exec 段授权；见 ExecApi JSDoc 与 api-manual §6「exec」）。
   const exec: ExecApi;
@@ -1324,6 +1349,11 @@ declare global {
   const chrome: ChromeApi;
   // server.*：平台级控制（platform 特权；见 ServerApi JSDoc 与 api-manual §6「server」）。
   const server: ServerApi;
+  // sheet：表格轴保留名（v0.1.152 P1.5 提案态）——**抛错桩**：任何属性访问/调用即抛
+  // `sheet axis not provided (plugin oj-xlsx-sheet missing or not enabled)`；
+  // 分发管道待 oj-office 追认后接线，勿写消费代码（api-manual §6「sheet 轴」）。
+  // 类型故意为 never：消费即 TS2339/TS2349 编译错，与运行期恒抛同构。
+  const sheet: never;
   const bus: BusApi;
   const es: EsApi;
   // 默认 profile（"default"）的 mail 实例；其它 profile 用 new Mail("name")。

@@ -6,7 +6,8 @@
 > 逐 API 的简表见 [`api-manual.md`](api-manual.md)「blob」节；本册是**单一事实源**。
 > 所有 API 名、字段名、报错文案均与源码（`src/bridge/blob.rs`、`blob_dynamic.rs`、
 > `blob_meta.rs`、`blob_batch.rs`、`src/bridge/bootstrap.js`、`plugins/oj-blob-s3/`、
-> `oj-plugin-ffi/src/blob.rs`）逐字核对，**版本 0.1.147 / ABI 14**。
+> `oj-plugin-ffi/src/blob.rs`）逐字核对，**版本 0.1.147 / ABI 14**（v0.1.154 收编
+> §7.1 putStream / chunks 流式写面，口径以 api-manual §6 为准）。
 >
 > 「fail-fast」= 发现问题立刻报错（启动期或调用期）；新面错误统一为 **JS `Error` 带
 > `.code` 属性**（message 带 `[blob.<code>]` 前缀供日志），码表见 §9。
@@ -249,6 +250,39 @@ await blob.uploadLimits();  // {maxBytes, maxPartBytes, multipartSupported} 上�
 - **与直传 PUT 的区分**：`.../part` 结尾的 key 直传不受影响——代理分支要求
   `uploadId`+`partNumber` **两个查询参数同时在场**，缺一即按普通直传处理。
 
+### 7.1 putStream 流式写会话 + readChunks/writeChunks helper（REQ-U5，v0.1.151/152）
+
+服务端直传 PUT 路由背后的 ABI 10 面开放给 handler/worker——逐笔过 op，堆里任意时刻
+只有一块（大件分块循环骨架见 [`scenarios.md`](scenarios.md) 场景 89）：
+
+```ts
+const uploadId = await blob.putStreamOpen(key, contentType?);  // 不透明 BigInt 会话句柄
+await blob.putStreamChunk(uploadId, bytes);   // 单笔 ≤ 8MiB（恰好 8MiB 放行）
+await blob.putStreamFinish(uploadId);         // 提交（local 临时文件转正 / s3 complete）
+await blob.putStreamAbort(uploadId);          // 失败清理（临时文件回收）
+```
+
+helper 两件（v0.1.152 起 blob global 方法，handler/worker 通用）：
+
+```ts
+// 读：async 迭代器，for await 消费；chunkBytes 默认 4MiB/块，短读仍 yield、下一 next done
+for await (const blk of blob.readChunks(key, { chunkBytes: 4 * 1024 * 1024 })) { /* ... */ }
+// 写：chunks 任意同步/异步 iterable，逐笔过 putStreamChunk（8MiB/笔）→ {bytes}
+const { bytes } = await blob.writeChunks(key, chunks, { contentType: "application/octet-stream" });
+```
+
+- **helper 固定走 default 后端面**（与裸 blob 一致，readChunks/writeChunks 只挂 global
+  面）——命名实例 `blob("media")` 是裸 BlobApi，直用 putStream 族 + readRange 写同款循环。
+- **8MiB/笔上限在触碰后端之前判**：`blob put_stream_chunk: chunk exceeds 8MiB limit`；
+  超限会话留在原地，由调用方 `putStreamAbort` 清理。注意这一族报错是 **op 直抛文案**
+  （错误信封同 readRange），**不带 `[blob.<code>]` 前缀**——§9 码表不覆盖 putStream 面。
+- **finish 后 abort = Err（v0.1.151 行为变更）**：
+  `blob put_stream_abort: upload N already finished`——已转正对象**不被复写**（与 s3
+  NoSuchUpload 同语义）；窗口外的未知 id abort 仍幂等成功。`multipartAbort`（本节上方
+  §7）的「abort 幂等」口径不变，两个面别混。
+- **uploadId 是不透明 BigInt**（op 层 `#[bigint]` 通道）：拿到后原样回传，别 `Number()`
+  （大 id 静默坍缩）、别当字符串拼。
+
 ## 8. 带参预签名（REQ-E）
 
 ```ts
@@ -301,6 +335,9 @@ JS 侧 `catch (e) { e.code }` 分支；message 带 `[blob.<code>]` 前缀供日�
 | 明文 http 端点建请求就失败 | endpoint 带 `http://` scheme（插件据此放开 allow_http） |
 | 中文/`%` key 经 list 拿到却删不掉/读不到 | v0.1.147 及之前 put/list 与签名面编码口径分裂；v0.1.148 起全部 API 用原始逻辑 key，勿自行 encodeURIComponent（旧双重编码物理对象重传即可） |
 | 浏览器分片直传被 CSP/CORS 拦截 | 配 `server.content_security_policy.connect_src_append` 放行存储源，或改打同源代理 `PUT {base}/blob/{key}/part?uploadId=&partNumber=`（§7） |
+| putStreamChunk 报 chunk exceeds 8MiB limit | 单笔 > 8MiB 在触碰后端前即拒（恰 8MiB 放行）；4MiB/笔起步留余量，超限会话 abort 清理（§7.1） |
+| finish 后 abort 报 already finished | 已转正对象不复活（v0.1.151 行为变更）；未知 id abort 仍幂等成功——与 multipartAbort 幂等口径是两个面，别混（§7.1） |
+| blob("media").readChunks 不存在 | helper 只挂 default/global 面——命名实例直用 putStream 族 + readRange 写同款循环（§7.1） |
 
 ## 11. 真机冒烟配方（bin/oj serve + MinIO 全链路）
 
