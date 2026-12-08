@@ -16,6 +16,20 @@
 
 详见 `docs/devkit/README.md`「版本同步要求」。
 
+## v0.1.155
+
+**Windows 构建修复（cdp.rs 三处 cfg 门）**：
+
+- **`process_group` 属性门**（`src/bridge/cdp.rs`）：spawn Chrome 前置进程组隔离原写在
+  `if cfg!(unix) { ... }` 运行时门内——`cfg!()` 在 Windows 上只求值为 `false`，代码体仍
+  参与类型检查，`std::os::unix::process::CommandExt` 直接 E0433/E0599 编译失败。改为
+  `#[cfg(unix)]` 属性块，Windows 侧不编译（port 通道自持 `child` 字段，行为不变）。
+- **`io::{Read, Write}` import 门**：两 trait 仅被 `#[cfg(unix)]` 的 Pipe 腿消费
+  （Port 腿走 `futures::SinkExt`/`StreamExt`，`spawn_stderr_tail` 的 `r.read` 走泛型
+  bound 解析），Windows 上报 unused import——import 行加 `#[cfg(unix)]`。
+- **`read_chunk` 的 `buf` 门**：缓冲仅 unix Pipe 腿读，Port 腿收整帧文本不碰缓冲——
+  fn 上加 `#[cfg_attr(not(unix), allow(unused_variables))]`，签名与调用方不动。
+
 ## v0.1.154
 
 **遗留台账清理（计划 `docs/superpowers/plans/2026-12-08-v154-ledger-cleanup.md` Task 1；

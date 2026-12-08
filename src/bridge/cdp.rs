@@ -28,6 +28,8 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
+// Pipe 腿（unix）独占这两个 trait；Windows 仅走 Port 通道。
+#[cfg(unix)]
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -894,7 +896,9 @@ impl ChromeManager {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped());
-        if cfg!(unix) {
+        // cfg!() 只求值不摘除代码体，Windows 上 CommandExt 不存在——必须属性门。
+        #[cfg(unix)]
+        {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
         }
@@ -1680,6 +1684,8 @@ fn spawn_reader(core: Arc<Core>, inst: u64, mut read: ReadHalf) {
 
 /// 一次可喂字节。Pipe：read(2) 一段（None = EOF）；Port：一条完整 text 帧（补 NUL，
 /// 归一化进同一 FrameBuffer）。
+// buf 仅 unix Pipe 腿消费。
+#[cfg_attr(not(unix), allow(unused_variables))]
 async fn read_chunk(read: &mut ReadHalf, buf: &mut [u8]) -> Result<Option<Vec<u8>>, String> {
     match read {
         #[cfg(unix)]
