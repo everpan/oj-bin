@@ -656,7 +656,7 @@ cargo run -p oj-cert -- renew -k config/private.pem --days 365   # 用现有私�
   `spawn_local`。
 - `panic = "unwind"` 必须在所有插件 profile 中保持。`oj_plugin_entry!` 依赖 `catch_unwind`
   收敛跨边界 panic（任何下游 profile 不得覆盖为 abort）。
-- `bootstrap.js` 必须保持 7-bit ASCII。
+- `bootstrap.js` 必须保持 7-bit ASCII。lazy ESM 的 impl 门面（sql_parse_impl/blob_chunks_impl/node shim 骨架）同受编译期 ASCII 门禁——`ascii_str_include!` 非 ASCII 直接 compile fail；仅 vendored 大文件（`Computed` 形态）由 `mod_tests` 的 7-bit 守卫兜底。
 - 失败的 runtime **不回池**（drop 而非 checkin），避免复用可能损坏的 isolate。
 - `StableState` 首次共享后不可变；命名实例/注册表/插件能力须在**构造期**注入。
 
