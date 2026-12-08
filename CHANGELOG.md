@@ -51,6 +51,13 @@ P4 终审点名的两处资源隐患 + worker 直测缺口 + 死键）**：
     isolate 通道有真腿）。
 - **probe-wasm 死键清理**（`oj/src/probe_cmd.rs`）：`out.growRet` 键删除（写入后
   无任何读者；`mem.grow(1)` 调用保留——`memPages` 判据依赖扩容后的 buffer）。
+- **卫生批**：清理 8 处历史误提交 `.tmp` 残留；`sample/global.d.ts` 补 P1a–P4 面
+  类型（putStream 族 BigInt 句柄 / readChunks·writeChunks / chrome.* 四原语 /
+  sheet 桩 never——BlobApi/BlobGlobalApi 分面与 bootstrap 挂载同构，tsc 正负例
+  冒烟验证）；blob-guide §7.1 收编 chunk 通道语义（8MiB/already-finished/无
+  `[blob.<code>]` 前缀边界）；scenarios 场景 89 验证注释对齐 helper 返回形态；
+  ASCII 红线补注 lazy ESM 编译期生效（本机 CLAUDE.md + tracked 镜像
+  docs/dev-guide.md §11.3）。
 
 ## v0.1.153（未发布，未打标签）
 
