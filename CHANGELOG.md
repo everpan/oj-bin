@@ -16,6 +16,29 @@
 
 详见 `docs/devkit/README.md`「版本同步要求」。
 
+## v0.1.158
+
+**sheet 泛型轴框架骨架 `plugins/oj-sheet-framework`（rlib，上游维护）+ 评审收口**：
+
+- **框架骨架**（3247a5e）：下游 sheet 插件（oj-xlsx-sheet）可依赖的泛型轴适配层——
+  `GenericVtable` 装配（`sheet_vtable()`）+ `register_engine` 引擎注入点
+  （`SheetEngine::handle_line` trait）+ 19 op 词表门禁 + `MAX_INLINE_ARGS`（256KiB）
+  / inline open 专属 64MiB 双档上限 + §3.4 信封 + `requestId` 注入 + inline 字节
+  自暂存（`open.bytes` base64 → `sheet-stage-<pid>-<seq>/` 临时文件 → session 簿记
+  → close 回收）。本 crate 非 cdylib、不声明 `oj_plugin_entry!`（CLAUDE.md 例外条目）；
+  `descriptor(name, semver)` 由下游传入（abi/fingerprint 框架钉死）。
+- **评审收口**（fdb1fdc，阻塞项 5）：引擎 panic 后锁 poisoned 永久停摆 →
+  `into_inner()` 收敛；同步引擎调用钉死宿主 bridge 线程 → 分发卸载到框架自有
+  tokio 运行时（`spawn_ffi_future`，kafka/s3 同先例）；ASCII 白名单把中文文件名
+  剁成裸扩展 → 保留非 ASCII（只剥分隔符/控制字符，尾点尾空格 Windows 兼容）；
+  recalc 多线程 off-loop 响应丢失 → 结构化 `engine_deferred` 信封（点名
+  `single-thread` feature）；`descriptor` semver 钉框架版本 → 下游 pin 永不匹配
+  （随骨架一并修正）。
+- **卫生项**：unstage 移到引擎 close 之后（Windows 句柄竞态）；inline open 前
+  清扫 own-pid 孤儿暂存（TTL 1h，STAGED 在册跳过）；`payload_too_large` 文案指向
+  真实可行替代（blob-key 未接线不再误导）。测试 6 条（含孤儿清扫腿，crate 测试
+  串行门消除 sweep 与 staging 并行竞态）。
+
 ## v0.1.157
 
 **sheet 分发绑定评审修复两条（/code-review v0.1.156 增量；行为契约见场景 92）**：
