@@ -44,8 +44,11 @@ mod tests {
         assert_istable::<FfiFuture>();
         let lock =
             std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../Cargo.lock")).unwrap();
+        // Windows CI 检出 Cargo.lock 为 CRLF（autocrlf），裸 contains 匹配不上 LF 串——
+        // 先剥 \r（与 build.rs lock_version 的 lines()+trim() 同一容错口径）。
         assert!(
-            lock.contains("name = \"stabby\"\nversion = \"72.1.16\""),
+            lock.replace('\r', "")
+                .contains("name = \"stabby\"\nversion = \"72.1.16\""),
             "Cargo.lock stabby 版本漂移——SheetVtable 布局需人工重审后再放行"
         );
     }
