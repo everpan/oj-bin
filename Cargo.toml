@@ -81,7 +81,6 @@ bytes = "1"
 tokio = { version = "1", features = ["macros", "rt", "sync", "net", "io-util", "time", "fs", "process"] }
 tokio-tungstenite = "0.30"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 deno_ast = { version = "0.53.3", features = ["transpiling", "visit"] }
 # oj build 产物压缩/混淆（v0.1.28）：swc_ecma_minifier 与 deno_ast 0.53.3 的 swc 族
 # 对齐（swc_common 17 / swc_ecma_ast 18 / transforms_base 30 / utils 24 → minifier 36）。
@@ -110,6 +109,8 @@ flate2 = "1"
 libc = "0.2"
 
 [dev-dependencies]
+# 仅 benches/bridge.rs 初始化 sink logger 用（lib/bin 不用——cargo unused_dependencies 门）。
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # env-gated 真库用例需要具体驱动：`src/bridge/db.rs` 的 `next_seq_first_use_inside_tx_on_real_db`
 # 等 core 级用例直连真库（走 `SqlxAccessor`）。**dev-only**，生产构建不受影响——生产路径的
 # PG/MySQL 都由 oj-db-* 插件承载（见 src/bridge/db_backend.rs），core 只服务 sqlite/memory。

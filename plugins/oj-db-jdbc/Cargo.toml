@@ -36,7 +36,5 @@ tokio = { version = "1", features = [
     "time",
     "macros",
 ] }
-# T10：dladdr 定位插件 .dylib → 缺省 drivers_dir = <插件目录>/jdbc/drivers。
-libc = "0.2"
 # T11：二进制列（BLOB/RAW/LONGVARBINARY）走 cellenv base64 信封。
 base64 = "0.23"
