@@ -1830,6 +1830,8 @@ fn shutdown_all(core: &Core) {
 }
 
 /// stderr 尾巴（诊断用，8KiB 上限；EOF 即线程退出）。
+/// 仅 unix pipe 启动路径使用（Windows port 路径的 stderr 线程内联在启动函数里）。
+#[cfg(unix)]
 fn spawn_stderr_tail<R: std::io::Read + Send + 'static>(mut r: R, tail: Arc<Mutex<String>>) {
     let _ = std::thread::Builder::new()
         .name("oj-chrome-stderr".into())
