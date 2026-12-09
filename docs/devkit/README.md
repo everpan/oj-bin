@@ -78,6 +78,17 @@ runtime` 扩为七探针（+`cdp`）**：headless Chrome 五腿全检，无 Chro
 骨架），SKILL 陷阱增六行（skip≠fail/sandbox/256MiB 闸/改段须重启/多实例单语义/
 NoChrome），sample/global.d.ts 增 ChromeApi。
 
+v0.1.156 已落地部分：**sheet 轴分发管道（docs/19 S1/S2，泛型轴通道）**——v0.1.152
+抛错桩解除：sheet 轴插件经 `generic(sheet)` 声明（GenericVtable，零 ABI 变更），
+`sheet.<op>(args)` 即分发（19 op 词表逐字透传，词表外 `unknown_op` fail-fast）并解包
+docs/19 §3.4 响应信封（`ok` → resolve `result` 本体；`ok:false` → throw `Error`，
+`e.code` = `error.code`）。字节面：args 顶层 `Uint8Array`/`ArrayBuffer` 自动 base64
+（浅层；响应侧自行 `atob` 还原），内联 JSON 上限 256KiB（超限 `payload_too_large`），
+大件走 blob 键。typed SheetVtable 槽保留为探测面（无 JS 分发），与 `generic(sheet)`
+声明互斥（同现装配期整包拒载）；缺插件调用 fail loud（`unknown generic axis 'sheet'`）。
+api-manual §6「sheet 轴」改写 + 全局表两行更新，SKILL 陷阱两行更新，场景 92 新增；
+分发夹具 `tests/plugins/mini-sheet-axis` 随仓（JS e2e + loader 契约双跑）。
+
 v0.1.151 已落地部分：**P2 框架侧——blob chunk 通道 + probe-wasm/channel + pbkdf2
 keylen 闸**——① REQ-U5 chunk 通道：`blob.putStreamOpen(key, contentType?)` 返回
 **不透明 BigInt uploadId**（原样回传）→ `putStreamChunk(uploadId, bytes)` 逐笔追加

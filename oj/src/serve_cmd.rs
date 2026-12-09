@@ -1938,17 +1938,28 @@ fn build_registries(cfg: &Config, loaded: &[LoadedPlugin]) -> Result<Registries,
     let mut generic = Vec::new();
     let mut mgmt_generic = Vec::new();
     let mut predict_generic = Vec::new();
+    // docs/19 S1（v0.1.156）：sheet 分发管道按泛型轴通道落地（globalThis.sheet →
+    // op_axis_call("sheet") + 信封解包），generic 声明 sheet 不再是保留名拒载；改为
+    // typed 槽与 generic 声明**互斥**——两者同现 = sheet 表面出现两个提供者（typed
+    // 槽无分发管道，generic 才是权威通道），装配期 fail-fast。文案逐字冻结（api-manual 错误表）。
+    let typed_sheet: Option<&str> = loaded.iter().find_map(|p| {
+        if p.registrations.sheet.is_some() {
+            Some(&p.descriptor.name[..])
+        } else {
+            None
+        }
+    });
     for p in loaded {
         for (axis, vt) in &p.generic_axes {
-            // P1.5（spec §5.8）：`sheet` 是 typed sheet 轴保留名——generic 声明若静默落
-            // 公开 axis() 面，追认任务接线后会与 typed 轴遮蔽；装配期 fail-fast
-            //（先例：predict/mgmt 重叠检查同口径）。文案逐字冻结（api-manual 错误表）。
             if axis == "sheet" {
-                return Err(format!(
-                    "[oj-plugin] '{}': axis '{axis}' is reserved for the typed sheet axis \
-                     (generic declaration not allowed)",
-                    &p.descriptor.name[..]
-                ));
+                if let Some(typed) = typed_sheet {
+                    return Err(format!(
+                        "[oj-plugin] '{}': axis 'sheet' is provided both by typed slot ('{typed}') \
+                         and generic declaration — sheet dispatch rides the generic axis (docs/19); \
+                         remove one of the two declarations",
+                        &p.descriptor.name[..]
+                    ));
+                }
             }
             if let Some(prev) = seen.insert(axis, &p.descriptor.name[..]) {
                 return Err(format!(

@@ -146,6 +146,20 @@ fn mini_generic_plugin_dir() -> PathBuf {
     .clone()
 }
 
+/// mini-sheet-axis（泛型轴 sheet 夹具，docs/19 S1/S2 分发探针；独立目录同理）。
+fn mini_sheet_axis_plugin_dir() -> PathBuf {
+    static ONCE: OnceLock<PathBuf> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        fixture_plugin_dir(
+            "oj-plugin-test-mini-sheet-axis",
+            "oj_plugin_test_mini_sheet_axis",
+            "sheet-axis",
+            "test-plugins-sheet-axis",
+        )
+    })
+    .clone()
+}
+
 /// mini-sheet（单轴 sheet 夹具；与 mini/mini-kv/... 各占独立目录，避免 scan 计数断言翻倍）。
 fn mini_sheet_plugin_dir() -> PathBuf {
     static ONCE: OnceLock<PathBuf> = OnceLock::new();
@@ -762,6 +776,80 @@ fn generic_axis_plugin_reports_greet_axis() {
         .collect();
     assert_eq!(names, vec!["greet"]);
     assert!(loaded[0].registrations.kv.is_none());
+}
+
+/// mini-sheet-axis（docs/19 S1/S2）：generic 声明 `sheet` 自 v0.1.156 起可载
+/// （v0.1.152 的保留名拒载已解除——分发管道落泛型轴通道），typed sheet 槽保持 None。
+#[test]
+fn generic_sheet_axis_plugin_reports_sheet_axis() {
+    let _g = ENV_LOCK.lock().unwrap();
+    clear_mini_hooks();
+    let dir = mini_sheet_axis_plugin_dir();
+    let loaded = load_scanned(&dir, host_context(), &no_cfg).expect("sheet-axis scan load");
+    assert_eq!(loaded.len(), 1);
+    let names: Vec<&str> = loaded[0]
+        .generic_axes
+        .iter()
+        .map(|(n, _)| n.as_str())
+        .collect();
+    assert_eq!(names, vec!["sheet"]);
+    assert!(loaded[0].registrations.sheet.is_none());
+}
+
+/// mini-sheet-axis 分发契约（真实 dylib vtable 过 call_axis）：信封形 / unknown_op /
+/// payload_too_large / 会话簿记（open→read_range→close，docs/19 §3.2 + §3.4）。
+#[tokio::test(flavor = "current_thread")]
+async fn mini_sheet_axis_dispatch_contract() {
+    use super::super::generic_axis::call_axis;
+    // ENV_LOCK 只护同步装载段（guard 跨 await 会触 clippy::await-holding-lock）。
+    let vt = {
+        let _g = ENV_LOCK.lock().unwrap();
+        clear_mini_hooks();
+        let dir = mini_sheet_axis_plugin_dir();
+        let loaded = load_scanned(&dir, host_context(), &no_cfg).expect("sheet-axis scan load");
+        loaded[0].generic_axes[0].1
+    };
+
+    // unknown op → unknown_op 信封（fail-fast，REQ-S1）。
+    let env = call_axis(vt, "nope", "{}").await.unwrap();
+    assert_eq!(env["ok"], false, "{env}");
+    assert_eq!(env["error"]["code"], "unknown_op", "{env}");
+    // 词表内未实现 → invalid_request（明示夹具面）。
+    let env = call_axis(vt, "save_archive", "{}").await.unwrap();
+    assert_eq!(env["error"]["code"], "invalid_request", "{env}");
+    // 内联保真腿：find_cells query 逐字回声（REQ-S2 inline leg）。
+    let env = call_axis(vt, "find_cells", r#"{"query":"aé中"}"#)
+        .await
+        .unwrap();
+    assert_eq!(env["ok"], true, "{env}");
+    assert_eq!(env["result"]["query"], "aé中", "{env}");
+    // 会话簿记：open 发 sessionId；未知 sessionId 读面 invalid_request；close 释放。
+    let env = call_axis(vt, "open", "{}").await.unwrap();
+    let session = env["result"]["sessionId"]
+        .as_str()
+        .expect("sessionId")
+        .to_string();
+    let env = call_axis(vt, "read_range", &format!(r#"{{"sessionId":"{session}"}}"#))
+        .await
+        .unwrap();
+    assert_eq!(env["ok"], true, "{env}");
+    let env = call_axis(vt, "read_range", r#"{"sessionId":"ghost"}"#)
+        .await
+        .unwrap();
+    assert_eq!(env["error"]["code"], "invalid_request", "{env}");
+    let env = call_axis(vt, "close", &format!(r#"{{"sessionId":"{session}"}}"#))
+        .await
+        .unwrap();
+    assert_eq!(env["ok"], true, "{env}");
+    // >256KiB args → payload_too_large（REQ-S2 cap leg）。
+    let big = format!("{{\"query\":\"{}\"}}", "x".repeat(256 * 1024 + 1));
+    let env = call_axis(vt, "find_cells", &big).await.unwrap();
+    assert_eq!(env["error"]["code"], "payload_too_large", "{env}");
+    // cancel 信封透传（S3 前置面）。
+    let env = call_axis(vt, "cancel", r#"{"targetRequestId":"req-1"}"#)
+        .await
+        .unwrap();
+    assert_eq!(env["result"]["cancelled"], "req-1", "{env}");
 }
 
 /// TYPED-kind 自报未知轴名（不在 TYPED_AXES）→ 告警后忽略（v0.1.58 起

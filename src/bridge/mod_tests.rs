@@ -273,20 +273,29 @@ async fn http_module_is_frozen_and_rejects_writes() {
     assert_eq!(v["data"]["version"], "9.9.9", "{v}");
 }
 
-/// sheet 轴未接线（P1.5 框架侧交付：分发管道待 oj-office 追认）：`sheet` 属性访问
-/// 与调用恒抛冻结文案——追认任务接线前，handler 引用 sheet 不得静默得 undefined。
+/// sheet 缺插件 fail loud（docs/19 S1，v0.1.156）：调用时抛 unknown generic axis
+/// 'sheet'（与旧抛错桩同哲学：handler 引用 sheet 不得静默得 undefined）；
+/// 属性**访问**不抛（懒派发，返回派发函数）；then 防护不可 thenable。
 #[tokio::test(flavor = "current_thread")]
-async fn sheet_global_throws_frozen_copy() {
+async fn sheet_global_missing_plugin_fails_loud() {
     let (b, _) = new_bridge();
-    const MSG: &str = "sheet axis not provided (plugin oj-xlsx-sheet missing or not enabled)";
-    // 属性访问（sheet.open）/ 裸调用（sheet()）/ 方法调用（sheet.apply(...)）三形态全抛。
-    for script in ["sheet.open;", "sheet();", "sheet.apply(globalThis, [])"] {
-        let e = b
-            .run_with(script, RequestInfo::default())
-            .await
-            .unwrap_err();
-        assert!(e.to_string().contains(MSG), "{script}: {e}");
-    }
+    const MSG: &str = "unknown generic axis 'sheet'";
+    // 属性访问不抛（返回派发函数）；方法调用才抛；then 防护不可 thenable。
+    let cap = b
+        .run_with(
+            r#"(async () => {
+                const out = { access: typeof sheet.open, thenable: sheet.then === undefined };
+                try { await sheet.open({}); } catch (e) { out.call = String(e); }
+                json.ok(out);
+            })();"#,
+            RequestInfo::default(),
+        )
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_slice(&cap.body).unwrap();
+    assert_eq!(v["data"]["access"], "function", "{v}");
+    assert_eq!(v["data"]["thenable"], true, "{v}");
+    assert!(v["data"]["call"].as_str().unwrap().contains(MSG), "{v}");
 }
 
 /// blob 未配置（Extras 缺省）：JS 侧 blob.* 报 "blob not configured"。
@@ -3028,4 +3037,172 @@ fn concurrent_swap_snapshots_are_generation_atomic_and_old_gen_stays_readable() 
     assert!(!pinned.registry.has_table(&format!("t{GENS}")));
     assert!(!pinned.modules.contains_key(&format!("gen{GENS}")));
     assert!(reads > 0);
+}
+
+// ===== sheet 泛型轴分发 e2e（docs/19 S1/S2，v0.1.156；夹具 oj-plugin-test-mini-sheet-axis）=====
+
+/// 编译 sheet 分发夹具并拷入独立扫描目录（同 plugin_loader/tests 的夹具挂法；
+/// 独立目录避免其他夹具 scan 计数断言翻倍）。
+fn mini_sheet_axis_dir() -> std::path::PathBuf {
+    static ONCE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    ONCE.get_or_init(|| {
+        let root = ffi::workspace_root();
+        let status = std::process::Command::new("cargo")
+            .args(["build", "-p", "oj-plugin-test-mini-sheet-axis"])
+            .current_dir(&root)
+            .status()
+            .expect("invoke cargo build for test plugin");
+        assert!(
+            status.success(),
+            "test plugin build failed: mini-sheet-axis"
+        );
+        let (prefix, ext) = if cfg!(target_os = "windows") {
+            ("", "dll")
+        } else if cfg!(target_os = "macos") {
+            ("lib", "dylib")
+        } else {
+            ("lib", "so")
+        };
+        let built = root
+            .join("target/debug")
+            .join(format!("{prefix}oj_plugin_test_mini_sheet_axis.{ext}"));
+        let dir = root
+            .join("target")
+            .join("test-plugins-sheet-axis")
+            .join(ffi::triple());
+        std::fs::create_dir_all(&dir).unwrap();
+        let dst = dir.join(ffi::plugin_file_name("sheet-axis"));
+        let outdated = match (
+            std::fs::metadata(&dst).and_then(|m| m.modified()),
+            std::fs::metadata(&built).and_then(|m| m.modified()),
+        ) {
+            (Ok(d), Ok(s)) => d < s,
+            _ => true,
+        };
+        if outdated {
+            std::fs::copy(&built, &dst).expect("copy test plugin artifact");
+        }
+        dir
+    })
+    .clone()
+}
+
+/// 真实夹具 dylib → 泛型轴注册表（load_scanned → registry_from，进程内缓存）。
+fn sheet_axis_registry() -> generic_axis::GenericAxisRegistry {
+    static ONCE: std::sync::OnceLock<generic_axis::GenericAxisRegistry> =
+        std::sync::OnceLock::new();
+    ONCE.get_or_init(|| {
+        let loaded = plugin_loader::load_scanned(
+            &mini_sheet_axis_dir(),
+            plugin_loader::host_context(),
+            &|_, _| String::new(),
+        )
+        .expect("sheet-axis scan load");
+        let entries = loaded[0]
+            .generic_axes
+            .iter()
+            .map(|(n, vt)| (n.clone(), "mini-sheet-axis".to_string(), *vt))
+            .collect();
+        generic_axis::registry_from(entries)
+    })
+    .clone()
+}
+
+fn sheet_bridge() -> Bridge {
+    let dbs: HashMap<String, Arc<dyn DataAccessor>> = HashMap::from([(
+        "default".to_string(),
+        Arc::new(db::InMemoryAccessor::new()) as Arc<dyn DataAccessor>,
+    )]);
+    Bridge::with_dbs_and_loader(
+        dbs,
+        Arc::new(kv::InMemoryKV::new()),
+        SchemaRegistry::new(),
+        false,
+        None,
+        Extras {
+            generic_axes: Some(sheet_axis_registry()),
+            ..Default::default()
+        },
+    )
+}
+
+/// REQ-S1 探针腿：sheet.open → read_range → close 全链过真实分发管道（信封解包后
+/// JS 拿到的就是 result 本体）。
+#[tokio::test(flavor = "current_thread")]
+async fn sheet_axis_dispatch_end_to_end() {
+    let b = sheet_bridge();
+    let cap = b
+        .run_with(
+            r#"(async () => {
+                const s = await sheet.open({ path: "staged.xlsx" });
+                const r = await sheet.read_range({ sessionId: s.sessionId, sheetId: 1, range: "A1:B2" });
+                const c = await sheet.close({ sessionId: s.sessionId });
+                json.ok({ s, r, c });
+            })();"#,
+            RequestInfo::default(),
+        )
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_slice(&cap.body).unwrap();
+    assert!(
+        v["data"]["s"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .starts_with("mini-"),
+        "{v}"
+    );
+    assert_eq!(v["data"]["r"]["range"], "A1:B2", "{v}");
+    assert_eq!(v["data"]["c"], json!({}), "{v}");
+}
+
+/// 错误信封结构化透传：unknown_op / invalid_request / payload_too_large 逐 code 可辨。
+#[tokio::test(flavor = "current_thread")]
+async fn sheet_axis_errors_carry_code() {
+    let b = sheet_bridge();
+    let cap = b
+        .run_with(
+            r#"(async () => {
+                const out = {};
+                try { await sheet.nope({}); } catch (e) { out.unknownOp = e.code; }
+                try { await sheet.read_range({ sessionId: "ghost" }); } catch (e) { out.ghost = e.code; }
+                const big = new Uint8Array(300 * 1024).fill(120);
+                try { await sheet.find_cells({ query: big }); } catch (e) { out.big = e.code; }
+                json.ok(out);
+            })();"#,
+            RequestInfo::default(),
+        )
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_slice(&cap.body).unwrap();
+    assert_eq!(v["data"]["unknownOp"], "unknown_op", "{v}");
+    assert_eq!(v["data"]["ghost"], "invalid_request", "{v}");
+    assert_eq!(v["data"]["big"], "payload_too_large", "{v}");
+}
+
+/// REQ-S2 内联腿：64KiB Uint8Array → base64（绑定编码）→ 夹具逐字回声 → 解码逐字节等。
+#[tokio::test(flavor = "current_thread")]
+async fn sheet_axis_inline_bytes_roundtrip() {
+    let b = sheet_bridge();
+    let cap = b
+        .run_with(
+            r#"(async () => {
+                const u = new Uint8Array(64 * 1024);
+                for (let i = 0; i < u.length; i++) u[i] = i & 0xff;
+                const r = await sheet.find_cells({ query: u });
+                // atob：bootstrap 模块内 const（ojB64ToBytes）对 handler 不可见，用全局解码。
+                const dec = atob(r.query);
+                let same = dec.length === u.length;
+                let m0 = -1;
+                if (same) {
+                    for (let i = 0; i < u.length; i++) { if (dec.charCodeAt(i) !== u[i]) { same = false; m0 = i; break; } }
+                }
+                json.ok({ same, len: dec.length, m0, qlen: r.query.length });
+            })();"#,
+            RequestInfo::default(),
+        )
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_slice(&cap.body).unwrap();
+    assert_eq!(v["data"]["same"], true, "{v}");
+    assert_eq!(v["data"]["len"], 64 * 1024, "{v}");
 }

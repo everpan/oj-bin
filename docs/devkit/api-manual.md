@@ -1148,7 +1148,7 @@ const n = await db.exec("update user set name = ? where id = ?", ["b", 1]);
 | `es.search / index / del` | Elasticsearch 薄客户端（`es:` 段启用） |
 | `Mail(key)` / `mail` | 邮件投递（`smtp:` 段 + `oj-mail` 插件启用）：`send / sendSync / enqueue / result / sendRaw`，见下「mail」 |
 | `axis(name)` | 泛型插件轴调用面（v0.1.54）：`axis("cache").get("k")`；未知轴抛错并列出可用轴名，见下「axis(name)」 |
-| `sheet` | 表格轴**保留名**（v0.1.152，P1.5 提案态）：`sheet.*` 当前为**抛错桩**——任何属性访问/调用即抛 `sheet axis not provided (plugin oj-xlsx-sheet missing or not enabled)`；分发管道待 oj-office 追认后接线，**勿写消费代码**，见下「sheet 轴」 |
+| `sheet` | 表格轴泛型分发（v0.1.156，docs/19 S1/S2）：`sheet.<op>(args)` 经 `generic(sheet)` 插件分发 + §3.4 信封解包（`e.code` 结构化错误）；19 op 词表、args 顶层 `Uint8Array` 自动 base64、内联 256KiB 上限；缺插件调用 fail loud，见下「sheet 轴」 |
 | `predict.run(opts)` | 预测执行合规网关（v0.1.145，REQ-PREDICT；`predict:` 段 + 预测引擎插件启用）：宿主侧三闸（dataScope 白名单 fail-closed / consent 静态授权表 / 引擎在位 + 有界超时 + ticket 回显契约），引擎轴装配期**收编**出 `axis()` 公开面——只可经网关触达；PREDICT_AUDIT/PREDICT_DENY 全程审计（零凭据、无 PQL 原文），见下「predict.run」 |
 | `new Worker(spec, opts?)` | **worker isolate 执行体**（v0.1.149 P0 契约；**v0.1.150 起 serve/exec/test 接线可用**）：独立 OS 线程 + 独立 isolate 承载重计算/可能崩溃/超时的作业，拉取式消息（`post` resolve 首条回报 / `recv` 拉缓冲 / `terminate` / `onerror` 死亡类），错误信封按 `kind` 分流。`work:` 配置段生效（嵌套 worker 计入同配额），见下「Worker」 |
 | `chrome.navigate / evaluate / printToPDF / setScriptExecutionDisabled` | **headless Chrome/Chromium 原语**（v0.1.153 P4，REQ-U7a；serve/exec/test 可用）：CDP over `--remote-debugging-pipe`（unix 主路径）或 `port_mode` WS；错误信封 kind=`chrome`。`chrome:` 段未配也**自动探测系统 Chrome**（`CHROME_PATH` → 平台候选），全落空 reject 冻结文案，见下「chrome」 |
@@ -2394,34 +2394,47 @@ await axis("ldap").search_paged("dc=example,dc=com", { pageSize: 1000, key: "ad"
 - **信任边界**：泛型轴是插件自报的任意调用面——参数与返回值都是跨 FFI 边界的 JSON，
   插件自身负责校验（与类型化轴同一信任模型）；handler 侧把 axis 当「带名字的
   `fetch`」对待，别把不可信输入直接拼进 op 语义。
-- 泛型轴名**应避开** 10 个保留名（es/db/blob/bus/kv/auth/mq/mail/ldap/sheet——其中
-  `sheet` 撞名装配期直接 fail-fast，见下「sheet 轴」）；确要撞名（如
-  oj-ldap 即 `ldap`）须部署宿主 ≥ v0.1.54——旧宿主会经 per-axis 符号把泛型轴误 cast
-  成类型化轴，UB。
+- 泛型轴名**应避开** 10 个保留名（es/db/blob/bus/kv/auth/mq/mail/ldap/sheet）；确要
+  撞名（如 oj-ldap 即 `ldap`）须部署宿主 ≥ v0.1.54——旧宿主会经 per-axis 符号把泛型轴
+  误 cast 成类型化轴，UB。`sheet` 自 v0.1.156 起即泛型分发通道（见下「sheet 轴」），
+  与 typed SheetVtable 槽互斥。
 
-### sheet 轴（P1.5 提案态，v0.1.152——勿写消费代码）
+### sheet 轴 —— 泛型轴分发（docs/19 S1/S2，v0.1.156）
 
-宿主已为 typed 表格轴（oj-xlsx-sheet）保留 `sheet` 轴名（TYPED_AXES 第 10 轴），但
-**分发管道未接线**（op 词表与载荷编码待 oj-office 追认后冻结，spec §5.8）——`sheet`
-全局当前是**抛错桩**：任何属性访问、任何调用都抛冻结文案，fail loud 绝不读 undefined：
+sheet 表格轴的分发通道自 v0.1.156 起按**泛型轴**落地：插件经 `generic(sheet)` 声明
+（GenericVtable，零 ABI 变更），`sheet.<op>(args)` 即分发到该轴并解包 docs/19 §3.4
+响应信封：
 
+```ts
+const s = await sheet.open({ path: "staged.xlsx" });          // -> result 本体 {sessionId:...}
+const r = await sheet.read_range({ sessionId: s.sessionId, sheetId: 1, range: "A1:B2" });
+await sheet.close({ sessionId: s.sessionId });                // 会话/handle 生命周期绑定 close
 ```
-sheet axis not provided (plugin oj-xlsx-sheet missing or not enabled)
-```
 
-分发接线落地前，即使 sheet 轴插件已装载，`sheet.*` 仍抛此文案（抛错桩为当前唯一形态）。
-
-- **勿写消费代码**：抛错桩即信号——op 词表未冻结前写的 `sheet.*` 业务代码在追认任务
-  接线后必然返工；插件缺位时本版零行为。
-- **保留名 fail-fast**：插件经 `generic(sheet)`（清单 kind = GENERIC）声明该名 →
-  **装配期整包拒载**（先例：mgmt/predict 轴收编同口径——防追认接线后遮蔽 typed 轴），
-  文案 `[oj-plugin] '<plugin>': axis 'sheet' is reserved for the typed sheet axis
-  (generic declaration not allowed)`（`<plugin>` = 插件名）。
+- **op 词表 19 个**（docs/19 §3.2，op 名逐字透传）：open / read_range / close /
+  read_media / read_formula_cells / find_cells / filter_rows / read_row_outline /
+  cancel / archive_manifest / read_entries / scan_entries / convert_workbook /
+  save_archive / recalc_cells / update_external_links / read_external_links /
+  list_external_links / read_external_link_usage。词表外 op → 结构化错误 `unknown_op`
+  （fail-fast，拒绝拼写漂移）。
+- **响应信封**（docs/19 §3.4）：插件返回 `{version, requestId, ok, result?|error?}`；
+  `ok:true` → 解包 resolve `result` 本体；`ok:false` → throw `Error`（`e.message` =
+  `error.message`，`e.code` = `error.code`——`unknown_op` / `payload_too_large` /
+  `invalid_request` / `invalid_json` 等）。非信封形态的返回值原样透传（容忍手写轴）。
+- **字节面（S2 约定）**：args 顶层 `Uint8Array`/`ArrayBuffer` 字段由绑定自动 base64
+  编码进 JSON（仅一层字段，嵌套不转）；内联 JSON 上限 **256 KiB**，超限 →
+  `payload_too_large`。更大字节按约定走 blob 键（`blob.writeChunks`）传递，不内联进
+  JSON 消息。响应侧不自动解码——base64 字段由 handler 自行 `atob` 还原。
+- **缺插件 fail loud**：调用抛 `unknown generic axis 'sheet' (available: [...])`——与
+  旧抛错桩同哲学，handler 引用 sheet 不得静默得 undefined；属性**访问**不抛（懒派发，
+  返回派发函数）；`sheet.then === undefined`（不可 thenable，`await sheet` 不误派发）。
+- **typed SheetVtable 槽仍在**（ABI 面，能力探测/对拍用）但**无 JS 分发**；typed 槽与
+  `generic(sheet)` 声明**互斥**——同现装配期整包拒载，文案
+  `[oj-plugin] '<plugin>': axis 'sheet' is provided both by typed slot ('<typed>') and generic declaration — sheet dispatch rides the generic axis (docs/19); remove one of the two declarations`（`<plugin>` = 泛型声明方插件名，`<typed>` = typed 槽占用方插件名）。
 - **SheetVtable 提案形态**（ABI 面已冻结，两字段）：`caps: u64`（能力协商字，**首槽
   偏移 0**，宿主可零调用读协商位；bit0 = 基础 open/inspect/apply 语义占位，后续位随
-  追认任务分配）+ `call(op, args) -> FfiFuture`（**二进制安全** RPC 面：载荷 `RVec<u8>`
-  进出，拒绝 JSON-string 通道——1.33× base64 反模式；编码协议由追认任务冻结，插件侧
-  实现须经 `catch_future` 收敛 panic）。真实实现见 oj-office（待追认）。
+  追认任务分配）+ `call(op, args) -> FfiFuture`。分发契约与 19 op 词表见 oj-office
+  `docs/19-sheet-axis-dispatch-requirements.md`。
 
 ### ojInfo() —— 装配期固化诊断（v0.1.54）
 
@@ -4547,8 +4560,8 @@ await db.query("select id from account where id = " + id, []);   // 禁止
 | `db.ddlDiff` 反向 DDL（U-14，v0.1.109；v0.1.112 加 rename/schema 定向；v0.1.113 REQ-09 剩余收口） | `{objectType:"table", name, from, to}` → `{diff, statements, warnings}`：结构化四维 diff（columns/constraints/indexes/foreignKeys × added/removed/changed）+ 有序可重放 statements（DROP：FK→约束→索引→列 → 列变更 → ADD → 约束/索引 → FK 最后；`from=null` → CREATE TABLE 主键内联）。**纯渲染零 DB I/O**，执行走 `db.exec` + `allow_ddl`。**缺省维度 = 不参与 diff；空数组 = DROP 全量**（省略 `indexes` 绝不生成 DROP INDEX 全家桶）。注入防线：标识符方言引号+翻倍（NUL/控制字符拒，不复用 charset 白名单）；verbatim 片段（nativeType/default/definition）拒含 `;`。方言差：pg 改类型 `USING col::type`；mysql 位置差 `AFTER`/`FIRST`（pg 无列位置 DDL → 忽略）；identity 翻转出 changed（field=`identity`）+ PG ADD/DROP IDENTITY（identity 为 pg-only，mysql 参数错误）；同名 changed 约束/索引/FK 先 DROP 再 ADD；mysql 约束 DROP 按类型（pk→DROP PRIMARY KEY / uq→DROP INDEX / ck→DROP CHECK）；建表路径 diff 同 alter 形状（四维 added/removed/changed）；列维度任一端缺省 = 不参与（不产全量 ADD/DROP COLUMN）；不生成序列对象。**列改名（REQ-13，v0.1.112）**：`to.columns[].previousName` 产单条 `RENAME COLUMN`（PG/MySQL 8.0+，改名不动数据，索引/约束成员自动跟随）——六类边界报错（from 找不到/一对多/目标冲突/占用旧名/两列互换/同名列跳过），`diff.columns.renamed` 恒在（含 `from`/`to`）；**不填 `previousName` 的同型一删一增 = 疑似改名 → `warnings`**（数据会按删+增丢失，告警不静默；多列场景按 removed 列聚类——一列一条，列名给出全部同型新增候选）；列定义比较时 definition 里的旧列名做词边界替换（窄窗：字符串字面量撞列名可能漏发 DDL）。**schema 定向（REQ-09-2）**：可选 `schema` 段 → 表引用渲染 `"schema"."name"` / `` `schema`.`name` ``（NUL/控制字符拒，报错点名 schema；diff 输出键仍裸名）。**建表保真（REQ-09 §4.2，v0.1.113）**：`to` 顶层 `partitionBy`（文本原样拼 `)` 后，两方言）+ `options`（仅 MySQL，`engine`/`charset`/`collate`/`comment` 固定序，comment 单引号翻倍；PG 出现 → 参数错误；非对象/非字符串值/NUL 同参数错误，不静默忽略）；与 `catalog("ddl")` 互为逆运算。**分区/表选项变更（§4.3）**：`from != null` 有差异 → `OJ_DB_UNSUPPORTED`（`capability="ddl_diff_partition"`/`"ddl_diff_table_options"`）。**非表对象（§4.4）**：`objectType` 扩 `"view"\|"index"\|"sequence"\|"routine"\|"trigger"`——view 支持 create/definition 文本 diff（PG `CREATE OR REPLACE VIEW`、MySQL `ALTER VIEW`，挂 `diff.definition`）/drop；其余四型 create（`definition` 原样）+ drop（MySQL index drop 需 `from.table`；routine drop 需 `from.type`+`from.args` 签名——MySQL 分支裸 `DROP FUNCTION/PROCEDURE name`（签名是 PG 专属语法）；MySQL 无序列，sequence 在任何路径都参数错误）；`definition`/`partitionBy` 是**语句体**——含 `;`/换行合法（拒 NUL/限 64 KiB），与列 default 等**嵌入片段**的 `;` 拒绝不同档。**表改名（§4.1）**：spec 顶层 `previousName` → `ALTER TABLE old RENAME TO new` 恒首条（RENAME TO 目标恒裸名，schema 段只限定旧引用；`diff.renamed` 恒在与 diff.columns 平级）。**table 的 `to:null` 参数错误**（不产 DROP TABLE）。**限制**：MySQL 分区 DDL 不受 prepared 协议支持——`db.exec` 重放含分区的建表语句会 1064，走迁移/raw 通道。create 路径不渲染 `FIRST`/`AFTER`（位置由声明序决定）。sqlite/未知方言 → `OJ_DB_UNSUPPORTED`（`capability="ddl_diff"`）；版本错位探 `typeof db.ddlDiff === "function"`。MySQL DDL 隐式提交（Tx 臂断事务，同 explain 表口径）。见 `db-guide.md` §3.3 |
 | `mgmt` 管理面（v0.1.100，M1 宿主面） | 缺省 disabled（`mgmt.*` 报 `mgmt is disabled…`）；`mgmt.axes` 收编的轴从 `axis()` 公开面消失（旁路封堵）；未声明 op → 结构化 `OJ_DB_UNSUPPORTED`（`e.data.capability` = op 名）；register 探活失败即拒；双档 allow（read/write，缺省 fail-closed，enabled 时 allow 全缺拒启）。**readOnly 是插件自报、宿主不可验证**（connector 须第一方）。mongo 真 connector（M2）未交付。见 `db-guide.md` §11.8 |
 | `predict` 预测网关边界（v0.1.145，REQ-PREDICT） | 引擎缺席报 `OJ_PREDICT_ENGINE`（能力缺席不静默降级）；`predict.axis` 收编出 `axis()`（`axis("predict")` 报 `unknown generic axis 'predict'`，`ojInfo().generic_axes` 不含）——引擎只可经 `predict.run` 三闸触达；**grants 是部署期静态治理**（config + `not_after_ms` unix 毫秒，过期 fail-closed；改授权须重启），非交互式 consent；**dataScope 是声明式**——校验「声明 ⊆ 白名单」不解析 PQL 验证取数一致（引擎契约自律）；超时是放弃等待非取消（外部引擎自备服务端超时）；审计 detail 零凭据、PQL 只出 sha256 前 12 hex。引擎契约与合规边界见 `docs/plugins/predict.md` |
-| `sheet.*` 抛错桩（v0.1.152，P1.5 提案态） | `sheet` 全局任何属性访问/调用抛 `sheet axis not provided (plugin oj-xlsx-sheet missing or not enabled)`——分发接线落地前，即使 sheet 轴插件已装载仍抛此文案（抛错桩为当前唯一形态）；宿主已保留轴名（TYPED_AXES 第 10 轴）但分发管道未接线（op 词表与载荷编码待 oj-office 追认），**勿写消费代码**；见 §6「sheet 轴」 |
-| generic 声明 `sheet` 装配期 fail-fast（v0.1.152） | 插件经 `generic(sheet)`（清单 kind = GENERIC）声明保留名 → **整包拒载**：`[oj-plugin] '<plugin>': axis 'sheet' is reserved for the typed sheet axis (generic declaration not allowed)`（`<plugin>` 为模板变量 = 插件名）——防追认任务接线后遮蔽 typed sheet 轴（mgmt/predict 收编同口径） |
+| `sheet.*` 泛型轴分发（v0.1.156，docs/19 S1/S2） | `sheet.<op>(args)` 经 `generic(sheet)` 插件分发并解包 docs/19 §3.4 信封：`ok` → resolve `result` 本体，`ok:false` → throw `Error`（`e.code` = `error.code`：`unknown_op` / `payload_too_large` / `invalid_request` / `invalid_json`…）；词表外 op fail-fast。args 顶层 `Uint8Array`/`ArrayBuffer` 字段自动 base64（浅层；响应侧 handler 自行 `atob` 还原），内联 JSON 上限 256 KiB。缺插件调用抛 `unknown generic axis 'sheet' (available: [...])`（fail loud）；属性访问不抛（懒派发）。见 §6「sheet 轴」 |
+| typed sheet 槽与 `generic(sheet)` 声明互斥（v0.1.156，取代 v0.1.152 保留名拒载） | typed SheetVtable 槽（探测面）与泛型声明同现 → **装配期整包拒载**：`[oj-plugin] '<plugin>': axis 'sheet' is provided both by typed slot ('<typed>') and generic declaration — sheet dispatch rides the generic axis (docs/19); remove one of the two declarations`（`<plugin>` = 泛型声明方，`<typed>` = typed 槽占用方）——JS 分发权威通道是泛型轴；两个泛型 `sheet` 提供者仍受单提供者规则拒绝（v0.1.54 原口径） |
 | Worker 执行体可用范围（v0.1.149 P0 契约；**v0.1.150 接线**） | `oj serve` / `oj exec` / `oj test` 三形态 `new Worker` 均可用（解 v0.1.149「探针与测试可用」披露）——worker manager 随 Backend 在 `assemble_backend` 装配单例、`work:` 配置段生效、跨热更代际存活（reload 换代 generation bump + sweep 清扫）；嵌套 worker 计入同 manager 配额。裸嵌入式 Bridge（不经 `App::from_config`）无 worker 平面，见下行 |
 | Worker 消息模型限制（v0.1.149 P0 契约） | 诚实版结构化克隆：JSON 走 serde_v8、`ArrayBuffer`/`Uint8Array` 走字节通道——**Map/Set/Date 不承诺**、无 transferable（拷贝语义）；处理深度 1（在途再 post → busy reject）；worker 代码**钉死构造时刻**（dev 热重载不生效，重建 = `new Worker`）；worker 内嵌套 `new Worker` 自 v0.1.150 支持且计入同配额（`work.max_workers` 全局共享）；worker 后端全局（db/kv/blob…）运行于**系统作用域**、不继承创建者租户；请求态全局（`http.user`/`finish`…）为抛错桩。spec 不写扩展名（写了在 release/dist 形态逐字解析必 404） |
 | `new Worker` 报 `worker plane not configured`（v0.1.149 P0；v0.1.150 起仅剩裸嵌入式） | 该进程未装配 worker 平面——v0.1.150 起 serve/exec/test 已接线装配，**只剩裸嵌入式 Bridge**（不经 `App::from_config` 直建 Bridge）会触发；升级后 serve/exec 里见此错说明跑的是旧二进制 |

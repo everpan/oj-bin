@@ -16,6 +16,36 @@
 
 详见 `docs/devkit/README.md`「版本同步要求」。
 
+## v0.1.156
+
+**sheet 轴分发管道落地（docs/19 S1/S2，泛型轴通道；v0.1.152 抛错桩解除）**：
+
+- **分发通道**（`src/bridge/bootstrap.js`）：sheet 轴插件经 `generic(sheet)` 声明
+  （GenericVtable，零 ABI 变更），`sheet.<op>(args)` 经 `op_axis_call("sheet", …)`
+  分发并解包 oj-office docs/19 §3.4 响应信封——`ok` → resolve `result` 本体；
+  `ok:false` → throw `Error`（`e.code` = `error.code`：`unknown_op` /
+  `payload_too_large` / `invalid_request` / `invalid_json`…）；非信封返回值原样透传。
+  19 op 词表逐字透传（docs/19 §3.2），词表外 fail-fast。缺插件调用 fail loud
+  （`unknown generic axis 'sheet' (available: [...])`）；属性**访问**不抛（懒派发）；
+  `sheet.then === undefined`（不可 thenable）。
+- **字节面（S2 约定）**：args 顶层 `Uint8Array`/`ArrayBuffer` 字段绑定自动 base64
+  （浅层；响应侧 handler 自行 `atob` 还原）；内联 JSON 上限 256 KiB（插件侧
+  `payload_too_large`）；更大字节按约定走 blob 键（`blob.writeChunks`）。
+- **`ojBytesToB64` 分块修正**（`src/bridge/bootstrap.js`）：分块从 0x8000（≡2 mod 3，
+  每块 b64 末尾带 `=`）改为 0xC000（3×16384）——拼接结果即整串规范 b64，杜绝
+  atob 遇**中间 padding** 提前截断（sheet 内联字节 64KiB 往返实测只解出首块）；
+  同型隐患惠及 `bridge.call` 大 body。apply 参数量仍在限额内。
+- **装配规则**（`oj/src/serve_cmd.rs`）：v0.1.152 的「generic 声明 sheet 保留名拒载」
+  解除，改为 **typed SheetVtable 槽与 `generic(sheet)` 声明互斥**（同现装配期整包
+  拒载，文案逐字冻结）；typed 槽保留为能力探测/对拍面（无 JS 分发）；两个 generic
+  `sheet` 提供者仍受单提供者规则拒（v0.1.54 原口径）。
+- **分发夹具** `tests/plugins/mini-sheet-axis`（`generic(sheet)`）：19 op 词表门禁 +
+  §3.4 信封 + 会话簿记（open/read_range/close/cancel）+ find_cells 回声（内联保真腿）
+  + 256KiB 上限腿；随仓双跑（plugin_loader 契约 + mod_tests JS e2e 全链）。
+- **文档**：api-manual §6「sheet 轴」改写（分发语义/信封/字节面/互斥）+ 全局表两行
+  更新；SKILL 陷阱两行更新；scenarios 场景 92 新增；README v0.1.156 段；
+  plugin-development §3/§5 轴名口径同步；CLAUDE.md 全局清单补 `sheet`。
+
 ## v0.1.155
 
 **Windows 构建修复（cdp.rs 三处 cfg 门）**：

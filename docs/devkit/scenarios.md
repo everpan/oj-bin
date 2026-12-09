@@ -5969,3 +5969,57 @@ async function dispatch(msg: unknown) {
 3. **预算声明只认正整数**。任务文件 `export const budgetMs = 0` 当缺失处理（0ms 看门狗
    曾把任务首跑永久打进 Failed 且日志误导）；`post` opts 的 `budgetMs` 传非整数
    （如 0.5）回落 Worker 缺省预算，不会误报「message not serializable (circular?)」。
+
+## 场景 92：sheet 轴——泛型通道分发、信封错误码与内联字节往返（v0.1.156，docs/19 S1/S2）
+
+> 何时抄我：装载了 sheet 轴插件（`generic(sheet)` 声明）后的表格业务 handler；
+> 需要 64KiB 内字节进/出 sheet op 的场景；想知道 `sheet.*` 为什么抛错。
+> 机制见 api-manual §6「sheet 轴」；词表 19 op 见 oj-office docs/19 §3.2。
+
+**代码骨架**（会话生命周期 + 信封错误码 + 内联字节）：
+
+```ts
+// src/report/sheet/api.ts
+export async function get() {
+  // 1) 会话创建 → 读 → 关：sessionId 句柄，生命周期绑定 close（REQ-S2）
+  const s = await sheet.open({ path: "staged.xlsx" });
+  try {
+    const r = await sheet.read_range({
+      sessionId: s.sessionId, sheetId: 1, range: "A1:B2",
+    });
+    return json.ok(r);            // ok 信封已解包：拿到的是 result 本体
+  } finally {
+    await sheet.close({ sessionId: s.sessionId });
+  }
+}
+
+// 2) 错误信封：ok:false → throw Error，e.code 结构化可辨（unknown_op/payload_too_large/…）
+export async function post() {
+  try {
+    await sheet.filter_rows({ sessionId: "ghost", sheetId: 1 });
+  } catch (e) {
+    return json.ok({ code: e.code, msg: e.message }); // e.code = "invalid_request"
+  }
+}
+
+// 3) 内联字节：顶层 Uint8Array/ArrayBuffer 字段自动 base64（浅层；响应侧自行 atob 还原）
+export async function put() {
+  const bytes = new Uint8Array(64 * 1024).fill(120);
+  const r = await sheet.find_cells({ query: bytes });     // < 256KiB 内联 JSON 上限
+  const back = atob(r.query);                              // 逐字回声 → byte-exact
+  // > 256KiB 会抛 e.code = "payload_too_large"——大件走 blob 键：
+  //   await blob.writeChunks("sheet/big.bin", chunks) 后把 key 放进 args 传递
+  return json.ok({ len: back.length });
+}
+```
+
+**陷阱**：
+1. **词表外 op fail-fast**。`sheet.nope({})` 抛 `e.code = "unknown_op"`——op 名是
+   docs/19 §3.2 词表 19 个之一、逐字传递（camelCase 字段名同 sidecar 协议）。
+2. **缺插件 fail loud**。`sheet.open({})` 抛 `unknown generic axis 'sheet'
+   (available: [...])`——属性**访问**不抛（懒派发返回派发函数），调用才抛；
+   `sheet.then === undefined`（不可 thenable）。
+3. **内联上限 256KiB 指 JSON**。顶层 `Uint8Array` 字段 base64 后 ≈ 1.33×——
+   256KiB 原始字节必然超限；大件按约定走 blob 键（`blob.writeChunks`），不内联。
+4. **typed 槽与泛型声明互斥**。typed SheetVtable 插件与 `generic(sheet)` 插件同现 →
+   装配期整包拒载（JS 分发权威通道是泛型轴）；两个 generic sheet 提供者同现同拒。

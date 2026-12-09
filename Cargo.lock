@@ -4316,7 +4316,7 @@ dependencies = [
 
 [[package]]
 name = "oj"
-version = "0.1.155"
+version = "0.1.156"
 dependencies = [
  "async-trait",
  "axum",
@@ -4565,6 +4565,14 @@ name = "oj-plugin-test-mini-sheet"
 version = "0.1.0"
 dependencies = [
  "oj-plugin-ffi",
+]
+
+[[package]]
+name = "oj-plugin-test-mini-sheet-axis"
+version = "0.1.0"
+dependencies = [
+ "oj-plugin-ffi",
+ "serde_json",
 ]
 
 [[package]]

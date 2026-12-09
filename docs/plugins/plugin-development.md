@@ -50,8 +50,8 @@ v0.1.54 起任意自命名泛型轴）抽成**动态链接库**，宿主按平�
    descriptor（`OnceLock`/`get_or_init` 兜底）。
 4. **轴注册（探测）**：v0.1.54 起**自报清单优先**——`dlsym("oj_plugin_axes")`
    取 `RVec<AxisDecl>`（轴名 + kind + vtable），按 kind 分类：TYPED 且名在
-   `TYPED_AXES`（es/db/blob/bus/kv/auth/mq/mail/ldap/sheet，10 个；sheet 为 v0.1.152
-   起的保留名，generic 声明装配期 fail-fast）→ 填 typed 槽；
+   `TYPED_AXES`（es/db/blob/bus/kv/auth/mq/mail/ldap/sheet，10 个；sheet 的泛型
+   声明自 v0.1.156 起允许——分发通道落泛型轴，与 typed 槽互斥，见 §5）→ 填 typed 槽；
    GENERIC → 泛型轴注册表（JS `axis("name")` 面）；名不在 TYPED_AXES 的类型化
    自报 typed 轴名不在宿主表 → stderr 告警并忽略（v0.1.58 起不再收进
    `unknown_axes` 字段——泛型轴通道承接一切合法新轴）。清单符号缺失的**旧插件回落逐轴 dlsym**
@@ -187,7 +187,7 @@ oj_plugin_entry!(init, config: "cache", kv => &KV_VT, generic(cache) => &CACHE_V
 
 | | 类型化轴（10 槽） | 泛型轴（v0.1.54 起） |
 |---|---|---|
-| 轴名 | 只能是 es/db/blob/bus/kv/auth/mq/mail/ldap/sheet | 任意小写名（**避开 10 个保留名**；`sheet` 撞名装配期 fail-fast——typed sheet 轴保留名，v0.1.152） |
+| 轴名 | 只能是 es/db/blob/bus/kv/auth/mq/mail/ldap/sheet | 任意小写名（**避开 10 个保留名**；`sheet` 自 v0.1.156 起即泛型分发通道——docs/19 S1：sheet 轴插件经 `generic(sheet)` 声明，JS 面为 `sheet.<op>(args)` 信封分发，与 typed SheetVtable 槽**互斥**——同现装配期 fail-fast） |
 | 宿主改动 | 加新类型化轴要改宿主（`TYPED_AXES` + `Registrations` + `fill_typed_slot`） | **零宿主改动、零 ABI 变更** |
 | JS 调用面 | 宿主装配的全局对象（`db`/`kv`/`mail`…，签名由宿主全局类定义） | `axis("name").op(...args, opts?)` Proxy |
 | 入参校验 | 宿主白名单层（如 ldap/mail 的宿主 `validate_call`）+ 插件纵深 | **插件全权负责**（宿主只查表转发） |

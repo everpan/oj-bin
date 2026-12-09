@@ -1349,11 +1349,18 @@ declare global {
   const chrome: ChromeApi;
   // server.*：平台级控制（platform 特权；见 ServerApi JSDoc 与 api-manual §6「server」）。
   const server: ServerApi;
-  // sheet：表格轴保留名（v0.1.152 P1.5 提案态）——**抛错桩**：任何属性访问/调用即抛
-  // `sheet axis not provided (plugin oj-xlsx-sheet missing or not enabled)`；
-  // 分发管道待 oj-office 追认后接线，勿写消费代码（api-manual §6「sheet 轴」）。
-  // 类型故意为 never：消费即 TS2339/TS2349 编译错，与运行期恒抛同构。
-  const sheet: never;
+  // sheet：表格轴泛型分发（v0.1.156，docs/19 S1/S2）——sheet 轴插件经 generic(sheet)
+  // 声明后 `sheet.<op>(args)` 分发并解包响应信封：ok → resolve result 本体；
+  // ok:false → throw Error（e.code = error.code）。19 op 词表（docs/19 §3.2）逐字传递，
+  // 词表外 unknown_op fail-fast；args 顶层 Uint8Array/ArrayBuffer 自动 base64（浅层，
+  // 响应侧自行 atob 还原），内联 JSON 上限 256KiB（超限 payload_too_large）。
+  // 缺插件调用抛 unknown generic axis 'sheet'（属性访问返回派发函数，不抛）。
+  const sheet: SheetAxis;
+  interface SheetAxis {
+    /** 泛型分发入口：op 名 = docs/19 §3.2 词表（open/read_range/close/cancel/…）。
+     *  args 为单对象（§3.2 字段 camelCase）；resolve = 信封 result 本体。 */
+    [op: string]: (args?: Record<string, unknown>) => Promise<unknown>;
+  }
   const bus: BusApi;
   const es: EsApi;
   // 默认 profile（"default"）的 mail 实例；其它 profile 用 new Mail("name")。

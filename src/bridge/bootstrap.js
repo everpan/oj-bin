@@ -464,11 +464,15 @@ const ojB64ToBytes = (b64) => {
   return u;
 };
 // chunked btoa: String.fromCharCode on the whole array hits the arg-count limit
-// for large bodies; 0x8000-char chunks keep it safe.
+// for large bodies. Chunks must be a MULTIPLE OF 3 (0xC000 = 3*16384, still under
+// the apply arg limit): a 0x8000 chunk (32768 % 3 == 2) ends btoa output with "=",
+// and concatenated mid-string padding makes atob stop at the first "=" (truncated
+// decode; sheet axis inline-bytes roundtrip v0.1.156). Multiple-of-3 chunking makes
+// the concatenation the canonical base64 of the whole input -- one trailing pad only.
 const ojBytesToB64 = (u8) => {
   let out = "";
-  for (let i = 0; i < u8.length; i += 0x8000) {
-    out += btoa(String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)));
+  for (let i = 0; i < u8.length; i += 0xc000) {
+    out += btoa(String.fromCharCode.apply(null, u8.subarray(i, i + 0xc000)));
   }
   return out;
 };
@@ -1263,17 +1267,39 @@ globalThis.predict = {
   run: (opts) => op_predict_run(ojStringify(opts ?? {})),
 };
 
-// ----- sheet: typed spreadsheet axis (P1.5 proposal, ABI frozen; spec section 5.8) -----
-// The host recognizes the sheet plugin axis (oj-xlsx-sheet) but the dispatch pipeline
-// is NOT wired yet (op vocabulary + payload codec pending oj-office adoption), so the
-// global is a stub: every property access and every call throws the frozen copy --
-// a handler referencing sheet must fail loud, never read undefined. Kept ASCII
-// (bootstrap must stay 7-bit).
-function ojSheetMissing() {
-  throw new Error("sheet axis not provided (plugin oj-xlsx-sheet missing or not enabled)");
-}
-globalThis.sheet = new Proxy(ojSheetMissing, {
-  get: () => ojSheetMissing(),
+// ----- sheet: spreadsheet axis (docs/19 S1/S2; rides the generic axis channel) -----
+// Plugins provide sheet via a generic("sheet") declaration; sheet.<op>(args) dispatches
+// op_axis_call("sheet", op, args) and unwraps the docs/19 section 3.4 response envelope:
+// ok -> result, ok:false -> throw Error(.code); non-envelope results pass through.
+// Top-level Uint8Array/ArrayBuffer fields are base64-encoded (S2 inline convention --
+// the 256KiB JSON cap is enforced plugin-side as payload_too_large); larger bytes move
+// via blob keys (blob.writeChunks) by convention. Missing plugin -> op_axis_call throws
+// "unknown generic axis 'sheet'" (fail loud, same as axis()). Kept ASCII (bootstrap
+// must stay 7-bit).
+globalThis.sheet = new Proxy({}, {
+  get: (_, op) => {
+    if (typeof op !== "string" || op === "then") return undefined;
+    return async (...args) => {
+      const a = args[0] === undefined || args[0] === null ? {} : args[0];
+      const out = {};
+      for (const k of Object.keys(a)) {
+        const v = a[k];
+        if (v instanceof Uint8Array) out[k] = ojBytesToB64(v);
+        else if (v instanceof ArrayBuffer) out[k] = ojBytesToB64(new Uint8Array(v));
+        else out[k] = v;
+      }
+      const env = await op_axis_call("sheet", String(op), ojStringify(out));
+      if (env && typeof env === "object" && typeof env.ok === "boolean") {
+        if (env.ok) return env.result === undefined ? null : env.result;
+        const e = new Error(
+          env.error && env.error.message ? env.error.message : "sheet op failed",
+        );
+        e.code = env.error && env.error.code ? env.error.code : "sheet_error";
+        throw e;
+      }
+      return env;
+    };
+  },
 });
 
 // ----- vars: deployment-time constants (config `vars:` section) -----

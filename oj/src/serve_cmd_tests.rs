@@ -611,24 +611,53 @@ fn predict_axis_overlap_with_mgmt_axes_fails_fast() {
     assert!(ok.generic.is_empty() && ok.mgmt_generic.is_empty());
 }
 
-/// P1.5（spec §5.8）：`sheet` 自本版起为 typed sheet 轴保留名——generic 声明名 sheet
-/// 若静默落公开 axis() 面，追认任务接线后会与 typed 轴遮蔽 → 装配期 fail-fast
-///（先例：predict/mgmt 重叠检查同口径），文案逐字冻结。
+/// docs/19 S1（v0.1.156）：sheet 分发落泛型轴通道，generic 声明 `sheet` 不再是保留名
+/// 拒载；typed 槽与 generic 声明**互斥**（同现 = sheet 表面两个提供者，typed 槽无
+/// 分发管道）→ 装配期 fail-fast，文案逐字冻结。
+extern "C" fn nop_sheet_call(
+    _op: oj_plugin_ffi::RString,
+    _args: oj_plugin_ffi::RVec<u8>,
+) -> oj_plugin_ffi::FfiFuture {
+    oj_plugin_ffi::ready_err(String::from("nop"))
+}
+static NOP_SHEET_VT: oj_plugin_ffi::SheetVtable = oj_plugin_ffi::SheetVtable {
+    caps: 1,
+    call: nop_sheet_call,
+};
+
 #[test]
-fn generic_sheet_declaration_fails_fast() {
-    let loaded = vec![gen_plugin("oj-some-office", "sheet")];
+fn generic_sheet_and_typed_slot_coexistence_fails_fast() {
+    // 互斥：generic sheet + typed 槽（任意插件）→ fail-fast。
+    let mut typed = gen_plugin("oj-office-typed", "unused-typed-name");
+    typed.registrations.sheet = Some(&NOP_SHEET_VT);
+    let loaded = vec![gen_plugin("oj-some-office", "sheet"), typed];
     let err = build_registries(&Config::default(), &loaded)
         .err()
-        .expect("generic sheet declaration must fail-fast");
+        .expect("coexistence must fail-fast");
     assert!(
         err.contains(
-            "[oj-plugin] 'oj-some-office': axis 'sheet' is reserved for the typed sheet axis \
-             (generic declaration not allowed)"
+            "[oj-plugin] 'oj-some-office': axis 'sheet' is provided both by typed slot \
+             ('oj-office-typed') and generic declaration"
         ),
         "{err}"
     );
-    // 正向：同名 typed 轴声明不受影响（Registrations.sheet 由 loader 填，不经此检查）。
-    assert!(build_registries(&Config::default(), &[]).is_ok());
+
+    // 正向 1：仅 generic sheet → 正常装配（进公开 axis() 面）。
+    let ok = build_registries(&Config::default(), &[gen_plugin("oj-some-office", "sheet")])
+        .expect("generic-only sheet must assemble");
+    assert_eq!(ok.generic.len(), 1);
+    // 正向 2：仅 typed 槽 → 正常装配（无分发面，能力探测照旧）。
+    let mut typed_only = gen_plugin("oj-office-typed", "unused-typed-name");
+    typed_only.registrations.sheet = Some(&NOP_SHEET_VT);
+    assert!(build_registries(&Config::default(), &[typed_only]).is_ok());
+    // 正向 3：两个 generic sheet 提供者仍被单提供者规则拒绝（原有口径不变）。
+    let err = build_registries(
+        &Config::default(),
+        &[gen_plugin("p1", "sheet"), gen_plugin("p2", "sheet")],
+    )
+    .err()
+    .expect("dual generic provider must fail-fast");
+    assert!(err.contains("single-provider"), "{err}");
 }
 
 /// timeout_ms=0 会让 tokio timeout 恒立即触发（网关静默全废）→ 装配期 fail-fast。

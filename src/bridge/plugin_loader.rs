@@ -137,8 +137,9 @@ pub struct Registrations {
     pub mq: Option<&'static oj_plugin_ffi::MqVtable>,        // mq 命名客户端（spec 2026-09-07）
     pub mail: Option<&'static oj_plugin_ffi::MailVtable>,    // mail 投递（spec 2026-09-15）
     pub ldap: Option<&'static oj_plugin_ffi::LdapVtable>,    // ldap 目录/鉴权（oj-ldap 轴）
-    // sheet 表格轴（P1.5 提案 v0.1.152，op 词表待 oj-office 追认——spec §5.8）。
-    // 本版只冻结 ABI 面：槽位照常探测填写，分发管道随追认任务落地（`sheet.*` 恒抛错桩）。
+    // sheet 表格轴（P1.5 提案 v0.1.152，spec §5.8）。ABI 面照常探测填写；JS 分发自
+    // v0.1.156 起走泛型轴通道（docs/19 S1：`generic(sheet)` → op_axis_call），typed
+    // 槽仅作能力探测/对拍面（与 generic 声明互斥，见装配层）。
     pub sheet: Option<&'static oj_plugin_ffi::SheetVtable>,
 }
 
@@ -146,7 +147,7 @@ pub struct LoadedPlugin {
     pub descriptor: PluginDescriptor,
     pub registrations: Registrations,
     /// 泛型轴：kind = GENERIC 的声明落此 vec（vtable 按 GenericVtable 解释）——
-    /// 轴名撞保留名（如 sheet）也在此，由装配层 fail-fast 拒绝。
+    /// 轴名重复或与 typed sheet 槽同现由装配层 fail-fast。
     pub generic_axes: Vec<(String, &'static oj_plugin_ffi::GenericVtable)>,
     /// init 前探测的声明配置段键（oj_plugin_config_key；旧插件 None）。
     pub config_key: Option<String>,
@@ -629,8 +630,8 @@ fn reject_unlocked_files(
     }
 }
 
-/// 宿主认识的类型化轴（10 个；P1.5 起 sheet 为保留名——generic 声明同名在装配层
-/// 拒绝）。清单按名匹配的右值表 + 回退逐轴 dlsym 共用。
+/// 宿主认识的类型化轴（10 个；sheet 的泛型声明自 v0.1.156 起允许——与 typed 槽
+/// 互斥，装配层裁决）。清单按名匹配的右值表 + 回退逐轴 dlsym 共用。
 /// pub(crate)：crate 内部实现细节（评审 M2/M4——非公共契约，xtask 不再 import）。
 pub(crate) const TYPED_AXES: &[&str] = &[
     "es", "db", "blob", "bus", "kv", "auth", "mq", "mail", "ldap", "sheet",
