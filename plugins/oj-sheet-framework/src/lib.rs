@@ -8,15 +8,15 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as Base64Engine;
 use base64::engine::general_purpose::STANDARD;
 use oj_plugin_ffi::{
-    ABI_VERSION, FfiFuture, HOST_FINGERPRINT, GenericVtable, PluginDescriptor, RString, catch_future,
-    ready_err, ready_ok,
+    ABI_VERSION, FfiFuture, GenericVtable, HOST_FINGERPRINT, PluginDescriptor, RString,
+    catch_future, ready_err,
 };
 use serde_json::{Map, Value, json};
 
@@ -63,11 +63,13 @@ pub fn register_engine<E: SheetEngine + 'static>(engine: E) {
     let _ = AXIS.set(Mutex::new(Box::new(engine)));
 }
 
-/// 框架侧插件描述（下游 `init` 原样返回，保证 abi/fingerprint 与宿主一致）。
-pub fn descriptor() -> PluginDescriptor {
+/// 框架侧插件描述骨架（下游 `init` 传入**自己的** name/semver 原样返回）。
+/// abi/fingerprint 由框架钉死与宿主一致；semver 若钉成本 crate 版本，宿主
+/// `plugins:` 的 semver pin（`oj-xlsx-sheet@0.1.x`）将永远匹配不上。
+pub fn descriptor(name: &str, semver: &str) -> PluginDescriptor {
     PluginDescriptor {
-        name: RString::from("oj-xlsx-sheet"),
-        semver: RString::from(env!("CARGO_PKG_VERSION")),
+        name: RString::from(name),
+        semver: RString::from(semver),
         abi_version: ABI_VERSION,
         fingerprint: RString::from(HOST_FINGERPRINT),
         desc: RString::from("xlsx-engine generic sheet axis with inline open staging"),
@@ -103,7 +105,9 @@ pub fn error_envelope(request_id: &str, code: &'static str, message: impl Into<S
     .expect("json! is serializable")
 }
 
-/// 清洗调用方给的文档名：只留 basename 与安全字符，杜绝 `..`/路径穿越。
+/// 清洗调用方给的文档名：只留 basename，剥路径分隔符与控制字符（**保留非 ASCII**——
+/// 中文等工作簿名是常态，ASCII 白名单会把 "预算表.xlsx" 剁成 "xlsx"）；尾点/尾空格
+/// 去除（Windows 兼容），空则回落缺省名。杜绝 `..`/路径穿越（basename 已断目录）。
 /// 引擎的 `open` 用文件名（含扩展）作响应 `name`，所以内联腿必须把它带过来。
 fn safe_doc_name(raw: Option<&str>) -> String {
     let base = raw
@@ -112,13 +116,57 @@ fn safe_doc_name(raw: Option<&str>) -> String {
         .unwrap_or("workbook.xlsx");
     let cleaned: String = base
         .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ' '))
+        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\'))
         .collect();
     let cleaned = cleaned.trim_matches(|c| c == '.' || c == ' ');
     if cleaned.is_empty() {
         "workbook.xlsx".into()
     } else {
         cleaned.into()
+    }
+}
+
+/// 暂存孤儿判定 TTL：超过即视为被遗弃（handler 超时 / panic / 从不 close）。
+const STAGE_TTL: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// 孤儿暂存清扫（own-pid only）：被遗弃的 session 会把 staged 目录永久留在
+/// TMPDIR。每次 inline open 前清扫本进程 `sheet-stage-<pid>-*` 中**未登记**且
+/// 超过 TTL 的目录（STAGED 在册 = 活会话，跳过）。只扫 own-pid：其他进程的
+/// staged 目录归其进程管——跨进程删活会话文件会打断正在进行的读面。
+fn sweep_orphan_stage(ttl: std::time::Duration) {
+    let now = std::time::SystemTime::now();
+    let held: Vec<PathBuf> = staged()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .values()
+        .cloned()
+        .collect();
+    let prefix = format!("sheet-stage-{}-", std::process::id());
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.starts_with(&prefix) {
+            continue;
+        }
+        let dir = entry.path();
+        if held.iter().any(|p| p.parent() == Some(&dir)) {
+            continue;
+        }
+        let age_ok = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .map(|age| age > ttl)
+            .unwrap_or(false);
+        if age_ok {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
 
@@ -163,6 +211,7 @@ fn stage_inline_open(
         std::process::id(),
         TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
     ));
+    sweep_orphan_stage(STAGE_TTL);
     if let Err(error) = std::fs::create_dir(&dir) {
         return Err(error_envelope(
             request_id,
@@ -183,9 +232,9 @@ fn stage_inline_open(
     Ok(Some(path))
 }
 
-/// `close` 前回收该 session 的临时文件（best-effort：删不掉也不影响引擎 close）。
-fn unstage_close(fields: &Map<String, Value>) {
-    let Some(sid) = fields.get("sessionId").and_then(Value::as_str) else {
+/// close 后回收该 session 的临时文件（best-effort：删不掉也不影响语义）。
+fn unstage_close(session_id: Option<&str>) {
+    let Some(sid) = session_id else {
         return;
     };
     let path = staged()
@@ -236,11 +285,7 @@ pub fn dispatch_core_with_id<E: SheetEngine + ?Sized>(
         return Ok(error_envelope(
             request_id,
             "payload_too_large",
-            format!(
-                "inline args {} bytes exceed {} byte cap; stage bytes via blob-key (REQ-S2)",
-                args.len(),
-                MAX_INLINE_OPEN_ARGS
-            ),
+            too_large_message(args.len(), MAX_INLINE_OPEN_ARGS),
         ));
     }
     if !OPS.contains(&op) {
@@ -278,18 +323,10 @@ pub fn dispatch_core_with_id<E: SheetEngine + ?Sized>(
         return Ok(error_envelope(
             request_id,
             "payload_too_large",
-            format!(
-                "inline args {} bytes exceed {} byte cap; stage bytes via blob-key (REQ-S2)",
-                args.len(),
-                cap
-            ),
+            too_large_message(args.len(), cap),
         ));
     }
 
-    // close 先回收临时文件（在引擎 close 之前，sessionId 取自 args）。
-    if op == "close" {
-        unstage_close(&fields);
-    }
     // open 的 inline 腿：base64 → 临时文件，args 改写成引擎认的 path。
     let staged_path = if op == "open" {
         match stage_inline_open(request_id, &mut fields) {
@@ -301,6 +338,15 @@ pub fn dispatch_core_with_id<E: SheetEngine + ?Sized>(
     };
 
     // op 来自 FFI 参数，是唯一权威；args 中携带的 command/version/requestId 一律覆盖。
+    // close 的 sessionId 提前取出（fields 随 line 序列化被消费；回收在引擎 close 之后）。
+    let close_sid = if op == "close" {
+        fields
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    } else {
+        None
+    };
     fields.insert("command".into(), json!(op));
     fields.insert("version".into(), json!(1u8));
     fields.insert("requestId".into(), json!(request_id));
@@ -309,17 +355,57 @@ pub fn dispatch_core_with_id<E: SheetEngine + ?Sized>(
 
     let response = match engine.handle_line(&line) {
         Some(response) => response.into_bytes(),
-        None => return Err("engine deferred response to stdout (recalc off-loop)".into()),
+        None => {
+            return Ok(error_envelope(
+                request_id,
+                "engine_deferred",
+                "engine deferred this op off-loop (multi-thread recalc writes its response to \
+                 stdout, which the axis cannot deliver); build xlsx-engine with the \
+                 `single-thread` feature for inline recalc, or await the S3 async legs",
+            ));
+        }
     };
     if let Some(path) = staged_path {
         record_staged_path(path, &response);
     }
+    // close 的暂存回收放在引擎 close **之后**：Windows 上引擎仍持有 staged 文件句柄时
+    // 删除必失败（句柄随引擎 close 释放）。
+    if op == "close" {
+        unstage_close(close_sid.as_deref());
+    }
     Ok(response)
 }
 
+/// payload_too_large 文案：blob-key 暂存通道（REQ-S2）框架侧尚未接线，文案必须指向
+/// 真实可行的替代（inline open 64MiB），否则超限调用方拿到的是死胡同。
+fn too_large_message(len: usize, cap: usize) -> String {
+    format!(
+        "inline args {len} bytes exceed {cap} byte cap; for workbooks use inline open \
+         (bytes+name, up to {MAX_INLINE_OPEN_ARGS} byte args); blob-key staging (REQ-S2) \
+         is not wired yet"
+    )
+}
+
 /// 自动生成 requestId 的分发核心。
-pub fn dispatch_core<E: SheetEngine + ?Sized>(engine: &mut E, op: &str, args: &str) -> Result<Vec<u8>, String> {
+pub fn dispatch_core<E: SheetEngine + ?Sized>(
+    engine: &mut E,
+    op: &str,
+    args: &str,
+) -> Result<Vec<u8>, String> {
     dispatch_core_with_id(engine, &request_id(), op, args)
+}
+
+/// 框架自有 tokio 运行时：引擎分发卸载到这里（大工作簿解析数秒级，同步跑在
+/// `call` 里会钉死宿主 bridge 线程且看门狗不可取消——与 oj-bus-kafka/oj-blob-s3
+/// 同一 `spawn_ffi_future` 先例）。
+fn axis_rt() -> &'static tokio::runtime::Runtime {
+    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("sheet axis runtime build")
+    })
 }
 
 extern "C" fn call(op: RString, args: RString) -> FfiFuture {
@@ -330,14 +416,15 @@ extern "C" fn call(op: RString, args: RString) -> FfiFuture {
             Some(axis) => axis,
             None => return ready_err("sheet engine not registered (missing register_engine)"),
         };
-        let mut axis = match axis.lock() {
-            Ok(guard) => guard,
-            Err(error) => return ready_err(format!("sheet axis lock poisoned: {error}")),
-        };
-        match dispatch_core(axis.as_mut(), &op, &args) {
-            Ok(bytes) => ready_ok(bytes),
-            Err(message) => ready_err(message),
-        }
+        // 引擎 panic 发生在持锁期间 → Mutex 恒 poisoned；into_inner 收敛为继续服务
+        //（catch_future 已把 panic 折成 FFI Err，锁数据仍是有效的 Box<dyn SheetEngine>）。
+        oj_plugin_ffi::spawn_ffi_future(axis_rt(), async move {
+            let mut axis = axis.lock().unwrap_or_else(|error| error.into_inner());
+            match dispatch_core(axis.as_mut(), &op, &args) {
+                Ok(bytes) => Ok(bytes),
+                Err(message) => Err(message),
+            }
+        })
     })
 }
 
@@ -349,6 +436,10 @@ pub const fn sheet_vtable() -> GenericVtable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 全 crate 测试串行：TTL=0 的 sweep 腿会扫进程级 TMPDIR，与并行 staging 腿
+    /// 在「create_dir → 登记」窗口竞态（sweep 可删掉 in-flight 未登记目录）。
+    static GATE: Mutex<()> = Mutex::new(());
 
     /// 最小引擎桩：把 path 腿落盘的文件大小回显在 result 里，验证框架改写 args 正确。
     struct StubEngine;
@@ -375,15 +466,29 @@ mod tests {
     fn vocabulary_and_envelope_gate() {
         assert_eq!(OPS.len(), 19);
         let mut engine = StubEngine;
-        assert_eq!(code(&dispatch_core_with_id(&mut engine, "rid", "not_an_op", "{}").unwrap()), "unknown_op");
-        assert_eq!(code(&dispatch_core_with_id(&mut engine, "rid", "open", "bad").unwrap()), "invalid_json");
-        assert_eq!(code(&dispatch_core_with_id(&mut engine, "rid", "open", "[]").unwrap()), "invalid_request");
+        assert_eq!(
+            code(&dispatch_core_with_id(&mut engine, "rid", "not_an_op", "{}").unwrap()),
+            "unknown_op"
+        );
+        assert_eq!(
+            code(&dispatch_core_with_id(&mut engine, "rid", "open", "bad").unwrap()),
+            "invalid_json"
+        );
+        assert_eq!(
+            code(&dispatch_core_with_id(&mut engine, "rid", "open", "[]").unwrap()),
+            "invalid_request"
+        );
         let huge = format!("{{\"path\":\"{}\"}}", "x".repeat(MAX_INLINE_ARGS));
-        assert_eq!(code(&dispatch_core_with_id(&mut engine, "rid", "open", &huge).unwrap()), "payload_too_large");
+        assert_eq!(
+            code(&dispatch_core_with_id(&mut engine, "rid", "open", &huge).unwrap()),
+            "payload_too_large"
+        );
     }
 
     #[test]
     fn inline_open_stages_and_close_cleans() {
+        let _g = GATE.lock().unwrap();
+
         let mut engine = StubEngine;
         let b64 = STANDARD.encode(b"stub-workbook-bytes");
         let args = json!({ "bytes": b64, "name": "../evil.xlsx" }).to_string();
@@ -391,20 +496,102 @@ mod tests {
         let value: Value = serde_json::from_slice(&response).expect("response is JSON");
         assert_eq!(value["ok"], true);
         assert_eq!(value["result"]["size"], 19);
-        assert_eq!(value["result"]["name"], "evil.xlsx", "path traversal cleaned");
-        let path = staged().lock().unwrap().get("stub-session").cloned().expect("staged path");
+        assert_eq!(
+            value["result"]["name"], "evil.xlsx",
+            "path traversal cleaned"
+        );
+        let path = staged()
+            .lock()
+            .unwrap()
+            .get("stub-session")
+            .cloned()
+            .expect("staged path");
         assert!(path.exists());
         assert_eq!(std::fs::read(&path).unwrap(), b"stub-workbook-bytes");
 
-        let _ = dispatch_core_with_id(&mut engine, "rid2", "close", r#"{"sessionId":"stub-session"}"#).unwrap();
+        let _ = dispatch_core_with_id(
+            &mut engine,
+            "rid2",
+            "close",
+            r#"{"sessionId":"stub-session"}"#,
+        )
+        .unwrap();
         assert!(!path.exists(), "close removed staged file");
-        assert!(!path.parent().unwrap().exists(), "close removed staging dir");
+        assert!(
+            !path.parent().unwrap().exists(),
+            "close removed staging dir"
+        );
     }
 
     #[test]
     fn bad_base64_stages_nothing() {
         let mut engine = StubEngine;
         let args = json!({ "bytes": "!!!", "name": "bad.xlsx" }).to_string();
-        assert_eq!(code(&dispatch_core_with_id(&mut engine, "rid", "open", &args).unwrap()), "invalid_base64");
+        assert_eq!(
+            code(&dispatch_core_with_id(&mut engine, "rid", "open", &args).unwrap()),
+            "invalid_base64"
+        );
+    }
+
+    /// 非 ASCII 文档名保留（ASCII 白名单曾把 "预算表.xlsx" 剁成 "xlsx"）。
+    #[test]
+    fn non_ascii_doc_name_is_preserved() {
+        let _g = GATE.lock().unwrap();
+
+        let mut engine = StubEngine;
+        let b64 = STANDARD.encode(b"stub-bytes");
+        let args = json!({ "bytes": b64, "name": "预算表.xlsx" }).to_string();
+        let value: Value = serde_json::from_slice(
+            &dispatch_core_with_id(&mut engine, "rid", "open", &args).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(value["result"]["name"], "预算表.xlsx");
+    }
+
+    /// 引擎 off-loop（多线程 recalc 腿）→ 结构化 engine_deferred 信封，响应不再
+    /// 丢失到宿主 stdout 也不是无 code 的 FFI Err。
+    #[test]
+    fn deferred_engine_leg_returns_structured_envelope() {
+        struct DeferringEngine;
+        impl SheetEngine for DeferringEngine {
+            fn handle_line(&mut self, _line: &str) -> Option<String> {
+                None
+            }
+        }
+        let mut engine = DeferringEngine;
+        assert_eq!(
+            code(&dispatch_core_with_id(&mut engine, "rid", "recalc_cells", "{}").unwrap()),
+            "engine_deferred"
+        );
+    }
+
+    /// 孤儿清扫：未登记超龄目录回收、在册活会话跳过。TTL=0 的 sweep 侧用有界轮询
+    /// 等 mtime 粒度（不许固定 sleep 当同步——样板见 deadline 纪律）。
+    #[test]
+    fn orphan_stage_sweep_skips_registered() {
+        let _g = GATE.lock().unwrap();
+
+        let pid = std::process::id();
+        let live = std::env::temp_dir().join(format!("sheet-stage-{pid}-swl"));
+        let orphan = std::env::temp_dir().join(format!("sheet-stage-{pid}-swo"));
+        let _ = std::fs::remove_dir_all(&live);
+        let _ = std::fs::remove_dir_all(&orphan);
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::create_dir_all(&orphan).unwrap();
+        let live_file = live.join("wb.xlsx");
+        std::fs::write(&live_file, b"x").unwrap();
+        staged()
+            .lock()
+            .unwrap()
+            .insert("swl-sweep".into(), live_file.clone());
+        sweep_orphan_stage(std::time::Duration::ZERO);
+        assert!(live_file.exists(), "registered session survives sweep");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while orphan.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!orphan.exists(), "orphan swept at TTL 0");
+        let _ = std::fs::remove_dir_all(&live);
+        staged().lock().unwrap().remove("swl-sweep");
     }
 }
