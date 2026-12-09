@@ -464,15 +464,17 @@ const ojB64ToBytes = (b64) => {
   return u;
 };
 // chunked btoa: String.fromCharCode on the whole array hits the arg-count limit
-// for large bodies. Chunks must be a MULTIPLE OF 3 (0xC000 = 3*16384, still under
-// the apply arg limit): a 0x8000 chunk (32768 % 3 == 2) ends btoa output with "=",
-// and concatenated mid-string padding makes atob stop at the first "=" (truncated
-// decode; sheet axis inline-bytes roundtrip v0.1.156). Multiple-of-3 chunking makes
-// the concatenation the canonical base64 of the whole input -- one trailing pad only.
+// for large bodies. Chunks must be a MULTIPLE OF 3 (0x7800 = 3*10240): a 0x8000
+// chunk (32768 % 3 == 2) ends btoa output with "=", and concatenated mid-string
+// padding makes atob stop at the first "=" (truncated decode; sheet axis
+// inline-bytes roundtrip v0.1.156). Multiple-of-3 chunking makes the concatenation
+// the canonical base64 of the whole input -- one trailing pad only. Chunk stays at
+// the old 0x8000-era size: apply arg count is stack-depth-sensitive, so do not grow
+// it toward the ~65535 hard limit.
 const ojBytesToB64 = (u8) => {
   let out = "";
-  for (let i = 0; i < u8.length; i += 0xc000) {
-    out += btoa(String.fromCharCode.apply(null, u8.subarray(i, i + 0xc000)));
+  for (let i = 0; i < u8.length; i += 0x7800) {
+    out += btoa(String.fromCharCode.apply(null, u8.subarray(i, i + 0x7800)));
   }
   return out;
 };
@@ -1280,7 +1282,23 @@ globalThis.sheet = new Proxy({}, {
   get: (_, op) => {
     if (typeof op !== "string" || op === "then") return undefined;
     return async (...args) => {
+      // args must be one plain object (or none): anything else would be reshaped by
+      // Object.keys into an indexed-char/index-value object and silently lose the
+      // intended payload (sheet.open("f.xlsx") would dispatch {"0":"f",...}).
       const a = args[0] === undefined || args[0] === null ? {} : args[0];
+      if (
+        typeof a !== "object" ||
+        Array.isArray(a) ||
+        a instanceof ArrayBuffer ||
+        ArrayBuffer.isView(a) ||
+        a.constructor !== Object
+      ) {
+        const e = new Error(
+          "sheet." + String(op) + " takes a single plain-object argument (docs/19 section 3.2)",
+        );
+        e.code = "invalid_request";
+        throw e;
+      }
       const out = {};
       for (const k of Object.keys(a)) {
         const v = a[k];

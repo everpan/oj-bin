@@ -2416,7 +2416,9 @@ await sheet.close({ sessionId: s.sessionId });                // 会话/handle �
   cancel / archive_manifest / read_entries / scan_entries / convert_workbook /
   save_archive / recalc_cells / update_external_links / read_external_links /
   list_external_links / read_external_link_usage。词表外 op → 结构化错误 `unknown_op`
-  （fail-fast，拒绝拼写漂移）。
+  （fail-fast，拒绝拼写漂移）。**args 必须是单个普通对象**（或缺省）：非对象/数组/
+  `Date`/TypedArray → 绑定层立即 throw（`e.code = "invalid_request"`），不做索引对象
+  整形（`sheet.open("f.xlsx")` 拒绝而非静默丢 path）。
 - **响应信封**（docs/19 §3.4）：插件返回 `{version, requestId, ok, result?|error?}`；
   `ok:true` → 解包 resolve `result` 本体；`ok:false` → throw `Error`（`e.message` =
   `error.message`，`e.code` = `error.code`——`unknown_op` / `payload_too_large` /

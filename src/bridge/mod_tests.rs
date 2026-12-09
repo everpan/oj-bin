@@ -3165,6 +3165,7 @@ async fn sheet_axis_errors_carry_code() {
                 const out = {};
                 try { await sheet.nope({}); } catch (e) { out.unknownOp = e.code; }
                 try { await sheet.read_range({ sessionId: "ghost" }); } catch (e) { out.ghost = e.code; }
+                try { await sheet.open("staged.xlsx"); } catch (e) { out.misShaped = e.code; }
                 const big = new Uint8Array(300 * 1024).fill(120);
                 try { await sheet.find_cells({ query: big }); } catch (e) { out.big = e.code; }
                 json.ok(out);
@@ -3176,6 +3177,8 @@ async fn sheet_axis_errors_carry_code() {
     let v: Value = serde_json::from_slice(&cap.body).unwrap();
     assert_eq!(v["data"]["unknownOp"], "unknown_op", "{v}");
     assert_eq!(v["data"]["ghost"], "invalid_request", "{v}");
+    // 非普通对象 args（字符串会被 Object.keys 整形成索引对象）→ 绑定层立即 invalid_request。
+    assert_eq!(v["data"]["misShaped"], "invalid_request", "{v}");
     assert_eq!(v["data"]["big"], "payload_too_large", "{v}");
 }
 

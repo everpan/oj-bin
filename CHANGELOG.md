@@ -16,6 +16,22 @@
 
 详见 `docs/devkit/README.md`「版本同步要求」。
 
+## v0.1.157
+
+**sheet 分发绑定评审修复两条（/code-review v0.1.156 增量；行为契约见场景 92）**：
+
+- **args 形态门**（`src/bridge/bootstrap.js`）：`sheet.<op>(args)` 强制单普通对象——
+  字符串/数组/`Date`/TypedArray 会被 `Object.keys` 整形成索引对象、预期载荷静默丢失
+  （`sheet.open("f.xlsx")` 曾派发 `{"0":"f",...}`），现绑定层立即 throw
+  `invalid_request`（`e.message` 点名 op 与 docs/19 §3.2）。
+- **`ojBytesToB64` 分块 0xC000 → 0x7800**：评审指出 apply 参数量对栈深敏感，
+  49152 砍半递归余量；0x7800（3×10240）保住「3 的倍数无中间 padding」不变量并
+  恢复 v0.1.155 时代的 0x8000 级安全边际。行为不变（仍是整串规范 b64）。
+
+裸调用形态（`sheet()` / `String(sheet)`）维持与 `axis()` 面同形的 V8 标准错误
+（评审第 1 条拒改：加 callable target 会让 `String(sheet)` 从抛错变为返回源码；
+fail-loud 红线本义是「绝不静默」，各形态均已满足）。
+
 ## v0.1.156
 
 **sheet 轴分发管道落地（docs/19 S1/S2，泛型轴通道；v0.1.152 抛错桩解除）**：
