@@ -1,0 +1,15 @@
+[package]
+name = "oj-sheet-framework"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "sheet 泛型轴框架骨架：op 门禁 / §3.4 信封 / inline 字节自暂存 / session 簿记"
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+oj-plugin-ffi = { path = "../../oj-plugin-ffi" }
+serde_json = "1"
+# inline open：顶层字节字段到插件时已是 base64，框架侧解码落盘。
+base64 = "0.23"
