@@ -166,7 +166,6 @@ pub fn spawn_transport(
         child,
         pid,
         ctrl: None,
-        listen_fd: 0,
         pending_pipe: Some(server),
         listen_socket: listener.as_raw_socket() as usize,
     })

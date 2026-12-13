@@ -223,6 +223,7 @@ impl Supervisor {
             .await
             .map_err(|e| format!("bind {addr}: {e}"))?;
         let target_workers = cfg.server.effective_worker_processes();
+        #[cfg(unix)]
         unix::init_subreaper();
         Ok(Self {
             args,
