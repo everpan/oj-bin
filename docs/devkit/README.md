@@ -754,3 +754,6 @@ v0.1.52 为评审修复版（无新 API）：`ws.broadcast` 收二进制（与 `
 > v0.2.0 同步记录：`api-manual.md` 新增 `_system/config` CRUD（DSN 模式）语义与状态码表；
 > `scenarios.md` 新增场景 95（`config init` → supervisor 启动 → CRUD 与热换代）；
 > `SKILL.md` 陷阱速查新增 v0.2.0 `_system/config` 写路径条目。
+>
+> v0.2.1 同步记录：无用户可见 API / 行为变更（仅 Windows CI 测试探针与构建缓存修复），
+> `api-manual.md` / `scenarios.md` / `SKILL.md` 无需变更。

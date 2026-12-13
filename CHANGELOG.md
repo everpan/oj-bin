@@ -16,7 +16,17 @@
 
 详见 `docs/devkit/README.md`「版本同步要求」。
 
-## v0.2.0（未打标签）
+## v0.2.1
+
+**测试与 CI 稳定性修复（无用户可见 API 变更）**：
+
+- 修复 Windows supervisor 集成测试（`supervisor_windows.rs`）在高负载 CI 下的偶发失败：
+  子进程探针由每 100ms 调用 PowerShell/WMI `Get-CimInstance`（查询失败被静默当成无子进程）
+  改为直接读取 Win32 Toolhelp32 内核进程快照，失败时报告真实 OS 错误。
+- CI 构建加速：`plugin-matrix.yml` / `release.yml` 接入 `Swatinem/rust-cache` 缓存依赖编译产物，
+  并移除 `plugin-matrix.yml` 中 `cargo build --release -p oj` 的重复重编步骤。
+
+## v0.2.0
 
 **表配置管理（`--config` DSN + `_system/config` CRUD + 父子进程热换代）**：
 
