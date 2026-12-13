@@ -29,6 +29,8 @@ pub enum WorkerToSup {
         req_id: u64,
         patch: Vec<(String, Option<Value>)>,
         actor: String,
+        #[serde(default)]
+        force: bool,
     },
     TasksStopped,
     QueryMeta {

@@ -93,9 +93,8 @@ enum SupEvent {
         req_id: u64,
         patch: Vec<(String, Option<Value>)>,
         actor: String,
+        force: bool,
         writer: ControlWriter,
-        #[cfg(windows)]
-        job: windows::JobGuard,
     },
 }
 
@@ -103,6 +102,9 @@ enum SupEvent {
 pub struct Supervisor {
     args: ServeArgs,
     config_dir: PathBuf,
+    /// YAML 模式下启动时解析出的真实配置文件（`-c` 可能不是 `config.yaml`）；
+    /// 热更 diff 必须读同一文件，否则会把别的配置当成"已变更"误触发换代。
+    yaml_path: Option<PathBuf>,
     store: Option<ConfigStore>,
     dsn_mode: bool,
     doc: Value,
@@ -116,6 +118,10 @@ pub struct Supervisor {
     pending_doc: Option<Value>,
     pending_exits: Vec<(usize, u32)>,
     pending_applies: std::collections::VecDeque<SupEvent>,
+    /// YAML 模式已上报 restart_pending 的段及其盘上值：重复触发去重（值未再变则归
+    /// unchanged），重启（supervisor 进程重启）即清空、pending 生效。
+    pending_reported: std::collections::BTreeMap<String, serde_yaml::Value>,
+    reload_generation: u64,
 }
 
 #[cfg(any(unix, windows))]
@@ -130,12 +136,12 @@ impl Supervisor {
             }
         };
         let dsn_mode = matches!(source, ConfigSource::Dsn { .. });
-        let (store, doc, config_dir) = match source {
+        let (store, doc, config_dir, yaml_path) = match source {
             ConfigSource::File(path) => {
                 let dir = serve_cmd::config_dir_of(&path);
                 let LoadedConfig { top, .. } =
                     load_with_extra(&path, &dir).map_err(|e| format!("load yaml: {e}"))?;
-                (None, top, dir)
+                (None, top, dir, Some(path))
             }
             ConfigSource::Dsn { url, config_dir } => {
                 let registry = DbBackendRegistry::builtin();
@@ -167,7 +173,7 @@ impl Supervisor {
                         imported.top
                     }
                 };
-                (Some(store), doc, config_dir)
+                (Some(store), doc, config_dir, None)
             }
         };
         let yaml: serde_yaml::Value =
@@ -195,6 +201,7 @@ impl Supervisor {
         Ok(Self {
             args,
             config_dir,
+            yaml_path,
             store,
             dsn_mode,
             doc,
@@ -208,6 +215,8 @@ impl Supervisor {
             pending_doc: None,
             pending_exits: Vec::new(),
             pending_applies: std::collections::VecDeque::new(),
+            pending_reported: std::collections::BTreeMap::new(),
+            reload_generation: 0,
         })
     }
 
@@ -288,6 +297,7 @@ impl Supervisor {
                         req_id,
                         patch,
                         actor,
+                        force,
                     }) => {
                         let _ = tx_rd.send(SupEvent::Apply {
                             slot,
@@ -295,6 +305,7 @@ impl Supervisor {
                             req_id,
                             patch,
                             actor,
+                            force,
                             writer: rd_writer.clone(),
                         });
                     }
@@ -541,6 +552,7 @@ impl Supervisor {
         patch: Vec<(String, Option<Value>)>,
         actor: &str,
         caller: Option<(usize, u32)>,
+        force: bool,
         events_tx: &mpsc::UnboundedSender<SupEvent>,
         events: &mut mpsc::UnboundedReceiver<SupEvent>,
     ) -> Result<(Value, Option<WorkerSlot>), (u16, String)> {
@@ -548,22 +560,71 @@ impl Supervisor {
         let _guard = lock
             .try_lock()
             .map_err(|_| (409, "config rollout in progress".into()))?;
-        let (candidate, next_cfg) = if self.dsn_mode {
+        let mut diff = (Vec::new(), Vec::new(), Vec::new());
+        let (candidate, next_cfg, reported_pending) = if self.dsn_mode {
             let dsn_section = self.args.config.as_deref();
-            build_candidate_doc(&self.doc, &patch, &self.config_dir, dsn_section)
-                .map_err(|e| (400, e))?
+            let (cand, cfg) = build_candidate_doc(&self.doc, &patch, &self.config_dir, dsn_section)
+                .map_err(|e| (400, e))?;
+            (cand, cfg, Vec::new())
         } else {
-            let yaml_path = self.config_dir.join("config.yaml");
+            let yaml_path = self
+                .yaml_path
+                .clone()
+                .unwrap_or_else(|| self.config_dir.join("config.yaml"));
             let LoadedConfig { top, .. } = load_with_extra(&yaml_path, &self.config_dir)
                 .map_err(|e| (400, format!("reload yaml: {e}")))?;
             let y: serde_yaml::Value =
                 serde_json::from_value(top.clone()).map_err(|e| (500, e.to_string()))?;
-            let mut c = load_cfg_from_doc(&y, &self.config_dir, "reload")
+            let old_y: serde_yaml::Value =
+                serde_json::from_value(self.doc.clone()).map_err(|e| (500, e.to_string()))?;
+            let mut d = serve_cmd::diff_configs(&old_y, &y);
+            // 特权段（platform/fs，自提权封堵红线 v0.1.122 D4 / ojm PR-3）不进本代
+            // effective doc：换代候选把这类段回退为当前生效值，纯特权变更则无候选
+            // 差异、只推进代际。其余 restart_pending 段（vars/db/...）随换代生效——
+            // 「需重启」由滚动换代本身兑现（新 worker 重建 StableState）。
+            const PRIVILEGE_SEGS: [&str; 2] = ["platform", "fs"];
+            let mut effective = y.clone();
+            for seg in d.1.iter().filter(|s| PRIVILEGE_SEGS.contains(&s.as_str())) {
+                match old_y.get(seg) {
+                    Some(v) => effective[seg.as_str()] = v.clone(),
+                    None => {
+                        if let Some(obj) = effective.as_mapping_mut() {
+                            obj.remove(serde_yaml::Value::from(seg.as_str()));
+                        }
+                    }
+                }
+            }
+            // 已上报过的 pending 段（盘上值未再变）不再重复报、不算变更——重复触发
+            // 归 unchanged，对齐 v1「restart_pending 只报一次，重启才生效」契约。
+            d.1.retain(|seg| self.pending_reported.get(seg) != y.get(seg));
+            diff = d;
+            let ecfg = load_cfg_from_doc(&effective, &self.config_dir, "reload-effective")
                 .map_err(|e| (400, e))?
                 .config;
+            let mut c = ecfg;
             serve_cmd::fold_cli_mounts(&mut c, &self.args).map_err(|e| (400, e))?;
-            (top, c)
+            let candidate: Value =
+                serde_json::to_value(&effective).map_err(|e| (500, e.to_string()))?;
+            let reported: Vec<(String, serde_yaml::Value)> = diff
+                .1
+                .iter()
+                .filter_map(|seg| y.get(seg).map(|v| (seg.clone(), v.clone())))
+                .collect();
+            (candidate, c, reported)
         };
+        let unchanged = diff.0.is_empty() && diff.1.is_empty() && diff.2.is_empty();
+        if unchanged && !force {
+            return Ok((
+                serde_json::json!({
+                    "unchanged": true,
+                    "generation": self.reload_generation,
+                    "applied": [],
+                    "restart_pending": [],
+                    "kept_listener": [],
+                }),
+                None,
+            ));
+        }
         if !self.dsn_mode {
             serve_cmd::admission_gate(&next_cfg).map_err(|e| (400, e))?;
         }
@@ -581,31 +642,48 @@ impl Supervisor {
         let prev_doc = self.doc.clone();
         let prev_cfg = cfg_from_doc(&prev_doc, &self.config_dir, &self.args, self.dsn_mode)?;
         let prev_target = self.target_workers;
-        match self
-            .roll_slots(&candidate, &next_cfg, new_target, caller, events_tx, events)
-            .await
-        {
+        // YAML 纯 pending 变更：生效文档无候选差异 → 跳过物理换代（worker 与授权面
+        // 保持原样），只推进代际并上报；DSN 模式恒走完整换代。
+        let effective_same = !self.dsn_mode && candidate == self.doc;
+        let rollout = if effective_same {
+            Ok(None)
+        } else {
+            self.roll_slots(&candidate, &next_cfg, new_target, caller, events_tx, events)
+                .await
+        };
+        match rollout {
             Ok(held_caller) => {
                 if let (Some(store), Some(ro)) = (&self.store, &rollout_id) {
                     store.commit_rollout(ro).await.map_err(|e| (500, e))?;
                 }
-                for slot in self.slots.iter().flatten() {
-                    let _ = write_frame(
-                        &mut *slot.writer.lock().await,
-                        &SupToWorker::Commit {
-                            value_doc: candidate.clone(),
-                            pending_cleared: true,
-                        },
-                    )
-                    .await;
+                for (seg, v) in &reported_pending {
+                    self.pending_reported.insert(seg.clone(), v.clone());
+                }
+                if !effective_same {
+                    for slot in self.slots.iter().flatten() {
+                        let _ = write_frame(
+                            &mut *slot.writer.lock().await,
+                            &SupToWorker::Commit {
+                                value_doc: candidate.clone(),
+                                pending_cleared: true,
+                            },
+                        )
+                        .await;
+                    }
                 }
                 self.previous_doc = Some(prev_doc);
                 self.doc = candidate;
                 self.cfg = next_cfg;
                 self.target_workers = new_target;
+                self.reload_generation += 1;
+                let forced_empty = force && unchanged;
                 Ok((
                     serde_json::json!({
-                        "applied": true,
+                        "unchanged": false,
+                        "applied": if forced_empty { Vec::<String>::new() } else { diff.0 },
+                        "restart_pending": diff.1,
+                        "kept_listener": diff.2,
+                        "generation": self.reload_generation,
                         "rollout_complete": true,
                         "rollout_id": rollout_id,
                         "workers": new_target,
@@ -715,10 +793,11 @@ pub async fn run(args: ServeArgs) -> Result<(), String> {
                     req_id,
                     patch,
                     actor,
+                    force,
                     writer,
                 }) => {
                     let (status, body, held) =
-                        match sup.apply_patch(patch, &actor, Some((slot, pid)), &tx, &mut rx).await {
+                        match sup.apply_patch(patch, &actor, Some((slot, pid)), force, &tx, &mut rx).await {
                             Ok((v, held)) => (200, v, held),
                             Err((code, msg)) => (code, serde_json::Value::String(msg), None),
                         };

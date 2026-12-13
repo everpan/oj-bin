@@ -64,6 +64,26 @@ pub async fn run_command(cmd: Command) -> i32 {
                 1
             }
         },
+        Command::ConfigInit(a) => match oj::config_cmd::run_init(a).await {
+            Ok(v) => {
+                println!("{v}");
+                0
+            }
+            Err(e) => {
+                eprintln!("oj config init: {e}");
+                1
+            }
+        },
+        Command::ConfigExport(a) => match oj::config_cmd::run_export(a).await {
+            Ok(text) => {
+                println!("{text}");
+                0
+            }
+            Err(e) => {
+                eprintln!("oj config export: {e}");
+                1
+            }
+        },
         Command::SecretKeygen(a) => match oj::secret_cmd::run_keygen(&a) {
             Ok(()) => 0,
             Err(e) => {

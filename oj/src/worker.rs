@@ -12,37 +12,35 @@ use serde_json::Value;
 use crate::app::App;
 use crate::args::ServeArgs;
 use crate::supervisor::ipc::{SupToWorker, WorkerToSup, read_frame, write_frame};
-use crate::supervisor::unix;
+#[cfg(unix)]
+use crate::supervisor::unix as plat;
+#[cfg(windows)]
+use crate::supervisor::windows as plat;
 use crate::tasks::Tasking;
 use only_js::bridge::reload_bridge::ReloadOutcome;
 
 pub fn is_supervised_worker() -> bool {
-    std::env::var_os("OJ_SUPERVISOR_FD").is_some()
+    plat::is_worker_env()
 }
 
 pub async fn run_worker(a: ServeArgs) -> Result<(), String> {
-    let raw_fd: i32 = std::env::var("OJ_SUPERVISOR_FD")
-        .map_err(|_| "missing OJ_SUPERVISOR_FD".to_string())?
-        .parse()
-        .map_err(|e| format!("invalid OJ_SUPERVISOR_FD: {e}"))?;
-    let std_ctrl = unix::adopt_control_fd(raw_fd).map_err(|e| format!("adopt ctrl fd: {e}"))?;
-    let mut ctrl = unix::to_std_stream(std_ctrl).map_err(|e| format!("tokio ctrl: {e}"))?;
+    let mut ctrl = plat::adopt_control().map_err(|e| format!("adopt ctrl: {e}"))?;
 
     let init: SupToWorker = read_frame(&mut ctrl)
         .await
         .map_err(|e| format!("read supervisor init: {e}"))?;
+    let listener = plat::adopt_listener(&init).map_err(|e| format!("adopt listener: {e}"))?;
     let SupToWorker::Init {
-        listen_fd,
         worker_index,
         generation,
         dsn_mode,
         config_dir,
         top,
+        ..
     } = init
     else {
         return Err("first supervisor frame must be init".into());
     };
-    let listener = unix::adopt_listen_fd(listen_fd).map_err(|e| format!("adopt listen fd: {e}"))?;
     let config_dir = PathBuf::from(config_dir);
     let (cfg, top) = prepare_config(&a, &top, &config_dir, dsn_mode)?;
     let bound_addr = listener
@@ -68,6 +66,10 @@ pub async fn run_worker(a: ServeArgs) -> Result<(), String> {
     let rollout_wait = Duration::from_secs(cfg.server.drain_timeout + 60);
 
     let module_index = crate::serve_cmd::resolve_module_index(&a)?;
+    // JS `server.reloadConfig` 的触发槽：与 HTTP 侧共用同一 supervisor round-trip
+    // executor（下方 set），槽空时 op 报 reload not available。
+    let reload_slot: Arc<only_js::bridge::reload_bridge::ReloadSlot> =
+        Arc::new(std::sync::OnceLock::new());
     let mut app = App::from_config_as_worker(
         cfg,
         &top,
@@ -75,7 +77,7 @@ pub async fn run_worker(a: ServeArgs) -> Result<(), String> {
         false,
         &Default::default(),
         None,
-        None,
+        Some(reload_slot.clone()),
         module_index,
         worker_index,
     )
@@ -113,7 +115,8 @@ pub async fn run_worker(a: ServeArgs) -> Result<(), String> {
     let shutdown_task = shutdown_tx.clone();
     let ctrl_task = tokio::spawn(async move {
         loop {
-            match read_frame::<_, SupToWorker>(&mut ctrl_read).await {
+            let f = read_frame::<_, SupToWorker>(&mut ctrl_read).await;
+            match f {
                 Ok(SupToWorker::OpenTasks) => {
                     resume.store(true, Ordering::SeqCst);
                 }
@@ -132,15 +135,28 @@ pub async fn run_worker(a: ServeArgs) -> Result<(), String> {
                 }) => {
                     if let Some(tx) = pending_task.lock().unwrap().remove(&req_id) {
                         let res = if status == 200 {
+                            let strs = |k: &str| {
+                                body.get(k)
+                                    .and_then(|v| v.as_array())
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(|x| x.as_str().map(str::to_string))
+                                            .collect()
+                                    })
+                                    .unwrap_or_default()
+                            };
                             Ok(ReloadOutcome {
                                 generation: body
                                     .get("generation")
                                     .and_then(|v| v.as_u64())
                                     .unwrap_or(1),
-                                unchanged: false,
-                                applied: vec!["*".into()],
-                                restart_pending: Vec::new(),
-                                kept_listener: Vec::new(),
+                                unchanged: body
+                                    .get("unchanged")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false),
+                                applied: strs("applied"),
+                                restart_pending: strs("restart_pending"),
+                                kept_listener: strs("kept_listener"),
                             })
                         } else {
                             Err((
@@ -167,32 +183,32 @@ pub async fn run_worker(a: ServeArgs) -> Result<(), String> {
         let pending_exec = pending.clone();
         let ctrl_exec = ctrl_write.clone();
         let next_req_exec = next_req.clone();
-        let executor: only_js::bridge::reload_bridge::ReloadExecutorLike =
-            Arc::new(move |_force| {
-                let req_id = next_req_exec.fetch_add(1, Ordering::Relaxed);
-                let (tx, rx) = std::sync::mpsc::channel();
-                pending_exec.lock().unwrap().insert(req_id, tx);
-                let handle = tokio::runtime::Handle::current();
-                let sent = tokio::task::block_in_place(|| {
-                    handle.block_on(async {
-                        write_frame(
-                            &mut *ctrl_exec.lock().await,
-                            &WorkerToSup::Apply {
-                                req_id,
-                                patch: Vec::new(),
-                                actor: "reload_api".into(),
-                            },
-                        )
-                        .await
-                    })
-                });
-                if let Err(e) = sent {
-                    pending_exec.lock().unwrap().remove(&req_id);
-                    return Err((503, format!("send apply to supervisor: {e}")));
-                }
-                rx.recv_timeout(rollout_wait)
-                    .map_err(|_| (504, "supervisor rollout timed out".into()))?
+        let executor: only_js::bridge::reload_bridge::ReloadExecutorLike = Arc::new(move |force| {
+            let req_id = next_req_exec.fetch_add(1, Ordering::Relaxed);
+            let (tx, rx) = std::sync::mpsc::channel();
+            pending_exec.lock().unwrap().insert(req_id, tx);
+            let handle = tokio::runtime::Handle::current();
+            // 本闭包只在阻塞池线程上执行（HTTP trigger / JS op 均经 spawn_blocking）：
+            // 阻塞线程可直接 Handle::block_on，无需也不可 block_in_place。
+            let sent = handle.block_on(async {
+                write_frame(
+                    &mut *ctrl_exec.lock().await,
+                    &WorkerToSup::Apply {
+                        req_id,
+                        patch: Vec::new(),
+                        actor: "reload_api".into(),
+                        force,
+                    },
+                )
+                .await
             });
+            if let Err(e) = sent {
+                pending_exec.lock().unwrap().remove(&req_id);
+                return Err((503, format!("send apply to supervisor: {e}")));
+            }
+            rx.recv_timeout(rollout_wait)
+                .unwrap_or_else(|_| Err((504, "supervisor rollout timed out".into())))
+        });
         let rs = serve::reload::ReloadState::new(
             Arc::new(app.router()),
             prefixes,
@@ -202,6 +218,15 @@ pub async fn run_worker(a: ServeArgs) -> Result<(), String> {
             Some(executor),
             Vec::new(),
         );
+        // JS `server.reloadConfig` 经 trigger_sync 走同一把 reload_lock（legacy 同构）：
+        // 同 worker 并发双触发时第二方立即 busy，不会向 supervisor 发出第二个 Apply——
+        // 否则 held-caller 排空会孤儿化队列里的后续 Apply（S6 死锁根因）。
+        let rs_for_slot = rs.clone();
+        let slot_exec: only_js::bridge::reload_bridge::ReloadExecutorLike =
+            Arc::new(move |force: bool| rs_for_slot.trigger_sync(force));
+        if reload_slot.set(slot_exec).is_err() {
+            tracing::warn!("reload slot already set; keeping the first executor");
+        }
         app.serve_hot_reload_on(listener, rs, async move {
             let _ = shutdown_rx.changed().await;
         })

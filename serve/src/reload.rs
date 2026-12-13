@@ -168,8 +168,12 @@ impl ReloadState {
     pub async fn trigger(&self, force: bool) -> Result<ReloadOutcome, (u16, String)> {
         let _guard = self.reload_lock.try_lock().map_err(|_| Self::busy())?;
         let exec = self.executor.lock().await;
-        let exec = exec.as_ref().ok_or_else(Self::not_ready)?;
-        exec(force)
+        let exec = exec.as_ref().ok_or_else(Self::not_ready)?.clone();
+        // executor 是同步阻塞闭包（等 supervisor 滚动换代，秒级）：必须在阻塞池线程
+        // 执行——async 线程上直调会裸阻塞 tokio worker，饿死同运行时的 ctrl 读任务。
+        tokio::task::spawn_blocking(move || exec(force))
+            .await
+            .map_err(|e| (500u16, format!("reload executor join: {e}")))?
     }
 
     /// 共享触发入口（同步形态，JS `server.reloadConfig` 经 spawn_blocking 调用）。

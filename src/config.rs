@@ -429,7 +429,12 @@ impl ServerCfg {
     }
 
     /// `worker_processes: 0` 解析为可用并行度（至少 1）。
+    /// Windows 侧沿用 nginx 策略：单 worker（nginx 在 Windows 上 worker_processes
+    /// 恒为 1）；监听共享机制（WSADuplicateSocketW）保留，多 worker 仅 Unix 生效。
     pub fn effective_worker_processes(&self) -> usize {
+        if cfg!(windows) {
+            return 1;
+        }
         if self.worker_processes == 0 {
             std::thread::available_parallelism()
                 .map(|n| n.get())

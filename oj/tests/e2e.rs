@@ -2038,12 +2038,23 @@ async fn given_reload_api_when_post_config_then_swaps_and_reports_diff() {
     );
     std::fs::write(&cfg_path, &cfg).unwrap();
 
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_oj"))
-        .args(["serve", "-c", &cfg_path.display().to_string()])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("spawn oj serve child");
+    // 端口预占检查：残留进程占口时立即归因失败，避免就绪探测打到旧服务上。
+    let probe = std::net::TcpListener::bind("127.0.0.1:19978");
+    if probe.is_err() {
+        panic!(
+            "port 19978 occupied before boot (stale process?): {:?}",
+            probe.err()
+        );
+    }
+    drop(probe);
+    let mut child = ServeChild(
+        std::process::Command::new(env!("CARGO_BIN_EXE_oj"))
+            .args(["serve", "-c", &cfg_path.display().to_string()])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn oj serve child"),
+    );
 
     // stdout/stderr 收集进同一缓冲（仅用于失败诊断，不用于就绪探测）。
     let out_buf = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
@@ -2087,6 +2098,10 @@ async fn given_reload_api_when_post_config_then_swaps_and_reports_diff() {
         };
         if ready {
             break;
+        }
+        // 子进程已退出（如端口被占 bind 失败）→ 立即归因，别等 120s deadline。
+        if let Some(st) = child.try_wait().expect("try_wait") {
+            panic!("serve exited early ({st:?}):\n{}", out_buf.lock().unwrap());
         }
         assert!(
             std::time::Instant::now() < deadline,
@@ -2189,12 +2204,22 @@ async fn given_reload_api_when_backend_and_listener_segments_change_then_classif
     );
     std::fs::write(&cfg_path, &cfg).unwrap();
 
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_oj"))
-        .args(["serve", "-c", &cfg_path.display().to_string()])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("spawn oj serve child");
+    let probe = std::net::TcpListener::bind("127.0.0.1:19978");
+    if probe.is_err() {
+        panic!(
+            "port 19978 occupied before boot (stale process?): {:?}",
+            probe.err()
+        );
+    }
+    drop(probe);
+    let mut child = ServeChild(
+        std::process::Command::new(env!("CARGO_BIN_EXE_oj"))
+            .args(["serve", "-c", &cfg_path.display().to_string()])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn oj serve child"),
+    );
 
     let out_buf = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     let mut readers = Vec::new();
@@ -2235,6 +2260,10 @@ async fn given_reload_api_when_backend_and_listener_segments_change_then_classif
         };
         if ready {
             break;
+        }
+        // 子进程已退出（如端口被占 bind 失败）→ 立即归因，别等 120s deadline。
+        if let Some(st) = child.try_wait().expect("try_wait") {
+            panic!("serve exited early ({st:?}):\n{}", out_buf.lock().unwrap());
         }
         assert!(
             std::time::Instant::now() < deadline,
@@ -2392,16 +2421,25 @@ async fn boot_reload_serve(
     cfg_path: &Path,
     port: u16,
     health_base: &str,
-) -> (
-    std::process::Child,
-    std::sync::Arc<std::sync::Mutex<String>>,
-) {
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_oj"))
-        .args(["serve", "-c", &cfg_path.display().to_string()])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("spawn oj serve child");
+) -> (ServeChild, std::sync::Arc<std::sync::Mutex<String>>) {
+    // 端口预占检查：残留进程占口时立即归因失败，避免就绪探测打到旧服务上。
+    let probe_addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let probe = std::net::TcpListener::bind(probe_addr);
+    if probe.is_err() {
+        panic!(
+            "port {port} occupied before boot (stale process?): {:?}",
+            probe.err()
+        );
+    }
+    drop(probe);
+    let mut child = ServeChild(
+        std::process::Command::new(env!("CARGO_BIN_EXE_oj"))
+            .args(["serve", "-c", &cfg_path.display().to_string()])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn oj serve child"),
+    );
     let out_buf = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     let mut readers = Vec::new();
     for stream in [
@@ -2439,6 +2477,10 @@ async fn boot_reload_serve(
         if ready {
             break;
         }
+        // 子进程已退出（如端口被占 bind 失败）→ 立即归因，别等 120s deadline。
+        if let Some(st) = child.try_wait().expect("try_wait") {
+            panic!("serve exited early ({st:?}):\n{}", out_buf.lock().unwrap());
+        }
         assert!(
             std::time::Instant::now() < deadline,
             "server not ready in time:\n{}",
@@ -2450,6 +2492,31 @@ async fn boot_reload_serve(
 }
 
 // 仅 reload 相关 unix 用例使用（`kill -TERM` 不可移植；Windows 编译下避免 dead_code）。
+/// reload e2e 专用：panic 时 Drop 兜底 SIGKILL supervisor（worker 经 ctrl EOF 自行退出），
+/// 杜绝残留进程占端口污染后续用例。
+#[cfg(unix)]
+struct ServeChild(std::process::Child);
+#[cfg(unix)]
+impl Drop for ServeChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+#[cfg(unix)]
+impl std::ops::Deref for ServeChild {
+    type Target = std::process::Child;
+    fn deref(&self) -> &std::process::Child {
+        &self.0
+    }
+}
+#[cfg(unix)]
+impl std::ops::DerefMut for ServeChild {
+    fn deref_mut(&mut self) -> &mut std::process::Child {
+        &mut self.0
+    }
+}
+
 #[cfg(unix)]
 async fn stop_reload_serve(child: &mut std::process::Child) {
     let _ = std::process::Command::new("kill")

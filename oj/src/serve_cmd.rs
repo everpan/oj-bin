@@ -669,7 +669,7 @@ fn doc_sha(doc: &serde_yaml::Value) -> Result<String, String> {
 
 /// 新旧归一 raw 文档顶层段逐段 diff → 三清单（§6 矩阵）。
 /// 比对 `known_top_level_keys` 范围内各段（serde_yaml::Value 的 PartialEq）。
-fn diff_configs(
+pub(crate) fn diff_configs(
     old: &serde_yaml::Value,
     new: &serde_yaml::Value,
 ) -> (Vec<String>, Vec<String>, Vec<String>) {

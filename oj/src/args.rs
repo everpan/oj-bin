@@ -248,6 +248,8 @@ pub enum Command {
     SchemaDiff(SchemaDiffArgs),
     Exec(ExecArgs),
     Probe(ProbeArgs),
+    ConfigInit(crate::config_cmd::ConfigInitArgs),
+    ConfigExport(crate::config_cmd::ConfigExportArgs),
     SecretKeygen(SecretKeygenArgs),
     SecretSeal(SecretSealArgs),
     SecretOpen(SecretOpenArgs),
@@ -538,6 +540,11 @@ enum Commands {
         #[command(subcommand)]
         command: SecretCmd,
     },
+    /// 管理 DSN 模式下的 `_oj_config` 配置表（离线初始化 / 导出备份）
+    Config {
+        #[command(subcommand)]
+        command: ConfigCmd,
+    },
     /// 运行期能力探针（REQ-U8）：bundle/worker/budget/nodecompat/wasm/channel/cdp，CI 门禁用
     Probe {
         #[command(subcommand)]
@@ -691,6 +698,37 @@ pub enum TestSub {
 }
 
 /// `oj secret <sub>`。
+#[derive(Debug, Subcommand)]
+pub enum ConfigCmd {
+    /// 建表并从 YAML 导入可写段（默认读 <config-dir>/config.yaml）
+    Init {
+        /// 目标配置库 DSN
+        #[arg(short = 'c', long)]
+        dsn: String,
+        /// 只校验并打印计划导入段，不建表不写库
+        #[arg(long)]
+        dry_run: bool,
+        /// 源 YAML 路径（默认 <config-dir>/config.yaml）
+        #[arg(long)]
+        from: Option<std::path::PathBuf>,
+        /// 配置基准目录（默认 OJ_CONFIG_DIR 或 CWD）
+        #[arg(long)]
+        config_dir: Option<std::path::PathBuf>,
+    },
+    /// 导出 `_oj_config` 中的配置文档（保留 ENC[...]）
+    Export {
+        /// 目标配置库 DSN
+        #[arg(short = 'c', long)]
+        dsn: String,
+        /// 合并导出未提交的 pending_json（含删除墓碑）
+        #[arg(long)]
+        include_pending: bool,
+        /// 输出文件（缺省打印到 stdout）
+        #[arg(short = 'o', long)]
+        output: Option<std::path::PathBuf>,
+    },
+}
+
 #[derive(Debug, Subcommand)]
 pub enum SecretCmd {
     /// 生成密钥对：密封（X25519，默认）或签名（Ed25519，--alg ed25519；私钥留在本机）
@@ -891,6 +929,32 @@ fn to_command(cli: Cli) -> Command {
             dir,
             module_root,
             db,
+        }),
+        Commands::Config {
+            command:
+                ConfigCmd::Init {
+                    dsn,
+                    dry_run,
+                    from,
+                    config_dir,
+                },
+        } => Command::ConfigInit(crate::config_cmd::ConfigInitArgs {
+            dsn,
+            dry_run,
+            from,
+            config_dir,
+        }),
+        Commands::Config {
+            command:
+                ConfigCmd::Export {
+                    dsn,
+                    include_pending,
+                    output,
+                },
+        } => Command::ConfigExport(crate::config_cmd::ConfigExportArgs {
+            dsn,
+            include_pending,
+            output,
         }),
         Commands::Secret {
             command:
