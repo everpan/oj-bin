@@ -9,7 +9,8 @@
 #   - workflow 级 concurrency：同一「ref + 平台选择」只留最新一次派发，旧矩阵被取代即取消
 #     （否则连续推修复 = 多份全量矩阵同时在跑）。
 #   - 矩阵腿 fail-fast: false（不因一条腿失败取消另两条：取消掉的那两条要重跑等于白烧）。
-#   - 缓存只覆盖「下载成本高、体积可控」的两块（见各 job 的 cache 步骤注释）。
+#   - 缓存用 Swatinem/rust-cache：只保留依赖编译产物（剔除本仓 crate/测试二进制，
+#     单条约几百 MB）+ gn_out（V8 静态库）+ cargo registry，失败也落盘供重跑热启动。
 
 name: plugin-matrix
 
@@ -97,16 +98,11 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      # 见 matrix job 同名步骤的注释（只缓 crate 源码/索引与 rusty_v8 预编译库）。
-      - uses: actions/cache@v4
+      # 见 matrix job 同名步骤的注释（依赖编译产物 + gn_out + cargo registry）。
+      - uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target/release/gn_out
-          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-
+          cache-directories: target/release/gn_out
+          cache-on-failure: true
 
       - name: cargo fmt --check
         run: cargo fmt --check
@@ -134,20 +130,15 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      # 缓存**只**覆盖两块：crate 源码/索引（省下载）与 rusty_v8 预编译库（150M 起，
-      # 省下载 + 解包）。**不缓存 `target/`**：本仓库 release target 实测 12G+（deno 栈），
-      # 三平台相加远超 GitHub 每仓 10G 缓存上限，条目会被 LRU 互相挤出——命中率归零还倒赔
-      # 上传时间。要缓存整份 target/ 需接受该上限（或改用自建缓存），故有意不做。
-      # key 带 Cargo.lock 哈希：依赖一变即换条目；restore-keys 前缀做部分复用。
-      - uses: actions/cache@v4
+      # Swatinem/rust-cache 只缓存「依赖」的编译产物（自动剔除本仓 crate、测试二进制与
+      # 增量文件，单条压缩后约几百 MB，不再像整份 target/ 12G+ 那样撑爆 10G 配额），
+      # 按 job + OS + rustc 版本 + Cargo.lock 自动分 key，lockfile 变更亦可部分复用。
+      # gn_out 存 rusty_v8 预编译静态库（非 cargo 依赖产物，需显式加入 cache-directories）；
+      # cache-on-failure 保证单腿失败修错后重跑可直接命中已编好的依赖。
+      - uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target/release/gn_out
-          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-
+          cache-directories: target/release/gn_out
+          cache-on-failure: true
 
       # Windows 上 rdkafka-sys（oj-bus-kafka 的依赖）经 cmake 从源码编 librdkafka。
       # 镜像只装 VS2026，cmake 3.29 不认识其 "Visual Studio 18 2026" 生成器；若改钉
@@ -285,17 +276,14 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 20
+          cache: npm
+          cache-dependency-path: sample/unit/package-lock.json
 
-      # 见 matrix job 同名步骤的注释（只缓 crate 源码/索引与 rusty_v8 预编译库）。
-      - uses: actions/cache@v4
+      # 见 matrix job 同名步骤的注释（依赖编译产物 + gn_out + cargo registry）。
+      - uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target/release/gn_out
-          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-
+          cache-directories: target/release/gn_out
+          cache-on-failure: true
 
       # L2 依赖（vitest + typescript）先装：把类型检查放在昂贵的 Rust 构建**之前**，
       # 类型错误 30 秒内失败，不用等一轮 release 构建。

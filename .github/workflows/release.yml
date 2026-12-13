@@ -85,17 +85,11 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      # 见 package job 同名步骤的注释（只缓 crate 源码/索引与 rusty_v8 预编译库，
-      # 不缓存 target/——本仓 release target 12G+，超 GitHub 每仓 10G 缓存上限）。
-      - uses: actions/cache@v4
+      # 见 package job 同名步骤的注释（依赖编译产物 + gn_out + cargo registry）。
+      - uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target/release/gn_out
-          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-
+          cache-directories: target/release/gn_out
+          cache-on-failure: true
 
       - name: cargo fmt --check
         run: cargo fmt --check
@@ -106,6 +100,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+          cache: npm
+          cache-dependency-path: sample/unit/package-lock.json
 
       - name: npm packaging tests (postinstall + dry-run publish)
         run: |
@@ -157,19 +153,15 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      # 缓存**只**覆盖两块：crate 源码/索引（省下载）与 rusty_v8 预编译库（省下载 + 解包）。
-      # **不缓存 `target/`**：本仓库 release target 实测 12G+（deno 栈），三平台相加远超
-      # GitHub 每仓 10G 缓存上限，条目会被 LRU 互相挤出——命中率归零还倒赔上传时间。
-      # key 带 Cargo.lock 哈希：依赖一变即换条目；restore-keys 前缀做部分复用。
-      - uses: actions/cache@v4
+      # Swatinem/rust-cache 只缓存「依赖」的编译产物（自动剔除本仓 crate、测试二进制与
+      # 增量文件，单条压缩后约几百 MB，不再像整份 target/ 12G+ 那样撑爆 10G 配额），
+      # 按 job + OS + rustc 版本 + Cargo.lock 自动分 key，lockfile 变更亦可部分复用。
+      # gn_out 存 rusty_v8 预编译静态库（非 cargo 依赖产物，需显式加入 cache-directories）；
+      # cache-on-failure 保证单腿失败修错后重跑可直接命中已编好的依赖。
+      - uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target/release/gn_out
-          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-
+          cache-directories: target/release/gn_out
+          cache-on-failure: true
 
       # 见 plugin-matrix.yml 同名步骤：`cargo xtask build` 归置 oj-db-jdbc 桥 jar 是发行
       # 门禁，缺 jar 即失败——发版打包必须含桥 jar，故三平台腿都先构建它（不跑 h2_smoke：
