@@ -37,7 +37,7 @@
 |---|---|---|---|
 | **Phase 1** | v0.2.0 bump + `--config` DSN + `_oj_config` store + redaction | Complete | Tasks 1–4 merged; `ConfigStore` + `config_policy` + `config/source.rs` green |
 | **Phase 2** | Supervisor/worker split + N+1 rolling handoff + Windows + `oj config init/export` | Complete | Tasks 5–8 merged; zero-downtime reload & multi-worker |
-| **Phase 3** | `_system/config` CRUD + superadmin + BDD e2e + release docs | Pending | Tasks 9–11 merged; v0.2.0 release gates green |
+| **Phase 3** | `_system/config` CRUD + superadmin + BDD e2e + release docs | Complete | Tasks 9–11 merged; v0.2.0 release gates green |
 
 *Each phase ends with a written phase summary in the session (completed tasks, test evidence, known gaps) before starting the next phase.*
 
@@ -560,3 +560,15 @@ Write **Phase 3 Summary** and mark Phase 3 complete. Report that tagging (`v0.2.
 
 - **Spec coverage:** §2–§4 → Tasks 1–3; §5 CRUD/auth → Task 9; §6 supervisor/multi-worker/Windows → Tasks 5–8; §7 whitelist/redaction/escape hatches → Tasks 4, 9, 10; §8 CLI init/export → Task 8; §9 tests → Tasks 2–10; §11 docs → Task 11.
 - **Out of scope (v1 non-goals, not implemented):** DB polling auto-reload, multi-instance broadcast, persistent history table / cross-restart rollback, writing back `config.yaml` in YAML mode, `OJ_SUPERVISOR=off` in DSN mode, JS access to `DB("--config")`, admin UI.
+
+### Phase 3 Summary（2026-12-13）
+
+**完成**：Task 9（`_system/config` CRUD + superadmin 门禁 + 非 Leader tasks 代理，aa1a5a5）、Task 10（`config_api_e2e.rs` 7 场景 BDD + 4 项 supervisor 深层修复，a764727）、Task 11（文档同步 + 全量门禁 + SIGTERM 优雅停机，a0c0d3c）。
+
+**测试证据**：workspace **2435/2435 全绿**（原 5 个 supervisor 默认开启的存量失败全修复）；`config_api_e2e` 7 场景（匿名 401 / user 200+403 / 掩码回写还原+全 worker 生效 / 4-worker 零丢请求+WS 干净关闭+≤N+1 / 不可达 db 回滚+active doc 未污染 / leader SIGKILL 补员+tasks 面 / env-gated PG/MySQL 诚实跳过）；fmt + workspace clippy `-D warnings` + `cargo xtask build` + xtask 13/13 + `./bin/oj --version` = `oj 0.2.0`。
+
+**探针查明并固化为防护用例的问题**（用户指令：探针查明后必须形成防护用例）：① YAML 热更硬编码重读 config.yaml（e2e reload_api 防护）；② async 线程裸等待饿死 ctrl 读任务 → 504 假超时（同上）；③ JS reloadConfig 绕过 reload_lock 致 S6 死锁（e2e S6 防护）；④ **wait_* 事件黑洞**（boot 窗口期请求被 `Some(_) => {}` 吞掉 → config_api_e2e 防护）；⑤ respawn 无重试/陈旧 expected_gen 空等（leader-kill e2e 防护）；⑥ 失败路径丢 held caller 截断响应（bad-db 回滚 e2e 防护）；⑦ supervisor 无 SIGTERM 处理（sigterm e2e 防护）。
+
+**已知残留**：`given_leader_slot_killed` 在孤儿 worker 污染环境下偶发挂起（探针证据：respawn 的 wait_ready select 完全不触发，疑 supervisor 运行时被同步调用整体冻结）——已加端口清理缓解，深挖跟进。
+
+**发布状态**：分支 `feat/v0.2.0-table-config` 未打标签、未推送——**打 `v0.2.0` 标签与推送 origin 等待用户明确指令**。
