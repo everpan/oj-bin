@@ -34,6 +34,33 @@ pub use only_js::bridge::reload_bridge::ReloadOutcome;
 /// 槽位（Extras/StableState.reload）与 HTTP 侧注入的是同一 executor 实例。
 pub type ReloadExecutor = only_js::bridge::reload_bridge::ReloadExecutorLike;
 
+/// `_system/config` CRUD 的 supervisor 通道操作（Task 9）：serve 侧仅定义契约，
+/// `oj` worker 经 IPC 帧（WorkerToSup::ConfigOp）实现，测试用 mock 闭包实现。
+pub type ConfigOpFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, (u16, String)>> + Send>>;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub enum ConfigOp {
+    /// 取生效 doc（脱敏后）+ supervisor 元数据（sha/rollout/workers/leader）。
+    Get,
+    /// 段级补丁或整段置空（墓碑 = `None`）；`wait=false` → 调用方拿 rollout_id（202）。
+    Apply {
+        patch: Vec<(String, Option<Value>)>,
+        actor: String,
+        force: bool,
+        wait: bool,
+    },
+    /// 清除未提交 pending（`?revert=1`）。
+    Revert,
+    /// 回滚到 supervisor 内存 previous_doc（`?rollback=1`）。
+    Rollback,
+}
+
+/// supervisor 控制通道（`oj` worker 注入；serve 不反向依赖 oj）。
+pub trait ConfigChannel: Send + Sync {
+    fn call(&self, op: ConfigOp) -> ConfigOpFuture;
+}
+
 /// 代际元数据（GET 摘要来源）。
 #[derive(Clone, Debug)]
 struct ReloadMeta {
@@ -63,6 +90,10 @@ pub struct ReloadState {
     /// 热更执行闭包（`oj` 侧注入；构造后由 `set_executor` 填入，避免与
     /// `ReloadState` 的构造循环依赖）。
     executor: Mutex<Option<ReloadExecutor>>,
+    /// DSN 模式（v0.2.0）：true → PUT/DELETE 直写配置表；false（YAML）→ PUT 恒 409。
+    dsn_mode: std::sync::atomic::AtomicBool,
+    /// supervisor 控制通道（`oj` worker 注入；`set_config_channel` 后置）。
+    config_channel: Mutex<Option<Arc<dyn ConfigChannel>>>,
 }
 
 /// 提交句柄：`reload_executor` 闭包捕获它来 swap 内层 Router + 推进代际。
@@ -138,7 +169,34 @@ impl ReloadState {
             })),
             executor: Mutex::new(executor),
             started_at: now,
+            dsn_mode: std::sync::atomic::AtomicBool::new(false),
+            config_channel: Mutex::new(None),
         })
+    }
+
+    /// 标记 DSN 模式（worker 启动期调用）：PUT/DELETE 直写配置表。
+    pub fn set_dsn_mode(&self, v: bool) {
+        self.dsn_mode.store(v, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// 注入 supervisor 控制通道（worker 启动期调用）。
+    pub async fn set_config_channel(&self, ch: Arc<dyn ConfigChannel>) {
+        *self.config_channel.lock().await = Some(ch);
+    }
+
+    /// DSN 模式标记。
+    pub fn dsn_mode(&self) -> bool {
+        self.dsn_mode.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// 控制通道是否已注入。
+    pub async fn config_channel_ready(&self) -> bool {
+        self.config_channel.lock().await.is_some()
+    }
+
+    /// 取控制通道克隆（未注入 → None）。
+    pub async fn config_channel(&self) -> Option<Arc<dyn ConfigChannel>> {
+        self.config_channel.lock().await.clone()
     }
 
     /// 注入热更执行闭包（构造 `ReloadState` 后再填，避免循环依赖）。
@@ -320,6 +378,11 @@ async fn handle_config(
 
     match *req.method() {
         Method::GET => {
+            // DSN 模式 + 通道就绪 → supervisor 全量摘要（脱敏 doc + 元数据）；
+            // 否则保持 v1 本地摘要（YAML 单进程语义）。
+            if rs.dsn_mode() && rs.config_channel_ready().await {
+                return channel_response(&rs, ConfigOp::Get).await;
+            }
             let meta = rs.meta.lock().await;
             Json(serde_json::json!({
                 "config_path": meta.config_path.display().to_string(),
@@ -330,7 +393,120 @@ async fn handle_config(
             }))
             .into_response()
         }
+        Method::PUT => {
+            // 写门禁（401/403 先于任何通道写，防 DB 副作用）。
+            if let Some(resp) = gate_superadmin(&rs, addr, &req) {
+                return resp;
+            }
+            if !rs.dsn_mode() {
+                // YAML 直写恒 409：YAML 模式经 POST 触发（diff 盘上文件）。
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({
+                        "code": 409,
+                        "msg": "direct config writes require DSN mode (yaml uses POST trigger)",
+                        "data": null
+                    })),
+                )
+                    .into_response();
+            }
+            // query 在 into_body 消耗 req 前取出（?wait=0 → 暂存即返 202）。
+            let wait = query_value(req.uri().query(), "wait")
+                .map(|v| v != "0")
+                .unwrap_or(true);
+            let bytes = match axum::body::to_bytes(req.into_body(), 1 << 20).await {
+                Ok(b) => b,
+                Err(e) => return bad_request(format!("read body: {e}")),
+            };
+            let doc: Value = match serde_json::from_slice(&bytes) {
+                Ok(v) => v,
+                Err(e) => return bad_request(format!("parse body: {e}")),
+            };
+            let patch = match doc {
+                // {"patch": {section: value|null}} —— 显式段补丁；null = 墓碑。
+                Value::Object(ref o) if o.contains_key("patch") => {
+                    match doc.get("patch").and_then(|p| p.as_object()) {
+                        Some(obj) => obj
+                            .iter()
+                            .map(|(k, v)| {
+                                (k.clone(), if v.is_null() { None } else { Some(v.clone()) })
+                            })
+                            .collect(),
+                        None => return bad_request("\"patch\" must be an object".into()),
+                    }
+                }
+                // 全量（脱敏）doc：按顶层段逐段 upsert（缺段不删除）。
+                Value::Object(o) => o.into_iter().map(|(k, v)| (k, Some(v))).collect(),
+                _ => return bad_request("body must be a config doc or {\"patch\": {...}}".into()),
+            };
+            channel_response(
+                &rs,
+                ConfigOp::Apply {
+                    patch,
+                    actor: "http_put".into(),
+                    force: false,
+                    wait,
+                },
+            )
+            .await
+        }
+        Method::DELETE => {
+            if let Some(resp) = gate_superadmin(&rs, addr, &req) {
+                return resp;
+            }
+            if !rs.dsn_mode() {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({"code": 409, "msg": "deletes require DSN mode", "data": null})),
+                )
+                    .into_response();
+            }
+            let section = query_value(req.uri().query(), "section").unwrap_or_default();
+            if section.is_empty() {
+                return bad_request("missing ?section=<name>".into());
+            }
+            // 保护段：auth/db/server 重置须显式 confirm=reset-<name>（fail-closed）。
+            if matches!(section.as_str(), "auth" | "db" | "server") {
+                let want = format!("reset-{section}");
+                if query_value(req.uri().query(), "confirm").as_deref() != Some(want.as_str()) {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({
+                            "code": 400,
+                            "msg": format!("protected section \"{section}\" requires confirm={want}"),
+                            "data": null
+                        })),
+                    )
+                        .into_response();
+                }
+            }
+            channel_response(
+                &rs,
+                ConfigOp::Apply {
+                    patch: vec![(section, None)],
+                    actor: "http_delete".into(),
+                    force: false,
+                    wait: true,
+                },
+            )
+            .await
+        }
         Method::POST => {
+            let query = req.uri().query();
+            // `?revert=1`：清除未提交 pending（superadmin）。
+            if query_flag(query, "revert") {
+                if let Some(resp) = gate_superadmin(&rs, addr, &req) {
+                    return resp;
+                }
+                return channel_response(&rs, ConfigOp::Revert).await;
+            }
+            // `?rollback=1`：回滚到 supervisor 内存 previous_doc（superadmin）。
+            if query_flag(query, "rollback") {
+                if let Some(resp) = gate_superadmin(&rs, addr, &req) {
+                    return resp;
+                }
+                return channel_response(&rs, ConfigOp::Rollback).await;
+            }
             // `?force=1`（v0.1.123）：query 在 `into_body` 消耗 `req` 前取出。
             let force = query_flag(req.uri().query(), "force");
             // 无 body：非空 body 拒收 400（force 不豁免）。
@@ -382,6 +558,122 @@ fn query_flag(query: Option<&str>, key: &str) -> bool {
             k == key && matches!(v.to_ascii_lowercase().as_str(), "1" | "true")
         })
     })
+}
+
+/// query 值解析：返回 `key=value` 的 value（首次出现；键名精确匹配）。
+fn query_value(query: Option<&str>, key: &str) -> Option<String> {
+    query.unwrap_or("").split('&').find_map(|kv| {
+        kv.split_once('=')
+            .filter(|(k, _)| *k == key)
+            .map(|(_, v)| v.to_string())
+    })
+}
+
+/// 全部请求头 → 小写名 JSON map（与 serve/src/ws.rs:119 同构），供 cookie/CSRF 双提交。
+fn headers_json(req: &Request<Body>) -> String {
+    serde_json::to_string(
+        &req.headers()
+            .iter()
+            .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.as_str(), s)))
+            .collect::<std::collections::HashMap<_, _>>(),
+    )
+    .unwrap_or_default()
+}
+
+fn is_superadmin(user: &Value) -> bool {
+    user.get("roles")
+        .and_then(|r| r.as_array())
+        .is_some_and(|a| a.iter().any(|v| v.as_str() == Some("superadmin")))
+}
+
+/// 写门禁（PUT/DELETE/revert/rollback）：auth 已配 → 守卫验签（含 headers）+
+/// roles 必含 superadmin（匿名 401、用户 403）；auth 未配 → 仅回环（运维自举）。
+/// `Err(response)` = 已拦截，任何通道调用都不会发生。
+fn gate_superadmin(
+    rs: &ReloadState,
+    addr: SocketAddr,
+    req: &Request<Body>,
+) -> Option<Response<Body>> {
+    match rs.auth_guard() {
+        Some(g) => {
+            let authz = req
+                .headers()
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok());
+            match g.verify(
+                "/_system/config",
+                req.method().as_str(),
+                authz,
+                Some(&headers_json(req)),
+            ) {
+                Err(msg) => {
+                    Some((StatusCode::UNAUTHORIZED, Json(Value::String(msg))).into_response())
+                }
+                Ok(None) => Some(envelope_status(
+                    StatusCode::UNAUTHORIZED,
+                    401,
+                    "superadmin required",
+                )),
+                Ok(Some(u)) if !is_superadmin(&u) => Some(envelope_status(
+                    StatusCode::FORBIDDEN,
+                    403,
+                    "role superadmin required",
+                )),
+                Ok(Some(_)) => None,
+            }
+        }
+        None => {
+            if !is_loopback(addr) {
+                Some(envelope_status(
+                    StatusCode::FORBIDDEN,
+                    403,
+                    "config writes require loopback or auth",
+                ))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn envelope_status(status: StatusCode, code: u16, msg: &str) -> Response<Body> {
+    (
+        status,
+        Json(serde_json::json!({"code": code, "msg": msg, "data": null})),
+    )
+        .into_response()
+}
+
+fn bad_request(msg: String) -> Response<Body> {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({"code": 400, "msg": msg, "data": null})),
+    )
+        .into_response()
+}
+
+/// ConfigOp 经通道执行 → `{code,msg,data}` 信封响应。
+async fn channel_response(rs: &Arc<ReloadState>, op: ConfigOp) -> Response<Body> {
+    let ch = rs.config_channel().await;
+    let Some(ch) = ch else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "code": 503,
+                "msg": "supervisor control channel not ready",
+                "data": null
+            })),
+        )
+            .into_response();
+    };
+    match ch.call(op).await {
+        Ok(v) => Json(serde_json::json!({"code": 0, "msg": "ok", "data": v})).into_response(),
+        Err((st, msg)) => (
+            StatusCode::from_u16(st).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            Json(serde_json::json!({"code": st, "msg": msg, "data": null})),
+        )
+            .into_response(),
+    }
 }
 
 /// outcome → HTTP 响应（唯一映射点；v1 线上行为逐字节不变）：
@@ -679,5 +971,180 @@ mod tests {
         let (_status, v) = get(app, "/v1/api/_system/health").await;
         assert_eq!(v["generation"], 1);
         assert_eq!(v["cfg_sha256"], "deadbeef");
+    }
+}
+
+// ==== Task 9 BDD：`_system/config` 写门禁（401/403/409/400 先于任何通道写） ====
+
+#[cfg(test)]
+mod config_gate_tests {
+    use super::*;
+
+    use only_js::bridge::auth::AuthGuard;
+
+    /// 假守卫（oj-auth 同构）：Bearer super → superadmin；Bearer plain → 普通用户；
+    /// 其余 → 匿名 Ok(None)；cookie 会话 + 写动词缺 x-csrf-token → Err（401）。
+    struct FakeGuard;
+    impl AuthGuard for FakeGuard {
+        fn verify(
+            &self,
+            _path: &str,
+            method: &str,
+            authorization: Option<&str>,
+            headers: Option<&str>,
+        ) -> Result<Option<Value>, String> {
+            let h = headers.unwrap_or("");
+            if h.contains(r#""cookie":""#) && method != "GET" && !h.contains("x-csrf-token") {
+                return Err("csrf token missing".into());
+            }
+            match authorization {
+                Some("Bearer super") => Ok(Some(
+                    serde_json::json!({"id": "1", "roles": ["superadmin"]}),
+                )),
+                Some("Bearer plain") => Ok(Some(serde_json::json!({"id": "2", "roles": ["user"]}))),
+                _ => Ok(None),
+            }
+        }
+    }
+
+    /// 记录通道调用的 mock：门禁拦截 = 零调用（"无 DB 写"断言依据）。
+    struct RecordingChannel(std::sync::Mutex<Vec<ConfigOp>>);
+    impl ConfigChannel for RecordingChannel {
+        fn call(
+            &self,
+            op: ConfigOp,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, (u16, String)>> + Send>>
+        {
+            self.0.lock().unwrap().push(op);
+            Box::pin(async { Err((500u16, "test channel stub".into())) })
+        }
+    }
+
+    async fn gated_state() -> (Arc<ReloadState>, Arc<RecordingChannel>) {
+        let ch = Arc::new(RecordingChannel(std::sync::Mutex::new(Vec::new())));
+        let rs = ReloadState::new(
+            Arc::new(Router::new()),
+            vec![],
+            Some(Arc::new(FakeGuard) as Arc<dyn AuthGuard>),
+            true,
+            PathBuf::from("config.yaml"),
+            None,
+            vec![],
+        );
+        rs.set_dsn_mode(true);
+        rs.set_config_channel(ch.clone() as Arc<dyn ConfigChannel>)
+            .await;
+        (rs, ch)
+    }
+
+    fn cfg_req(method: &str, uri: &str, headers: &[(&str, &str)]) -> Request<Body> {
+        let mut b = axum::http::Request::builder()
+            .method(Method::from_bytes(method.as_bytes()).unwrap())
+            .uri(uri);
+        for (k, v) in headers {
+            b = b.header(*k, *v);
+        }
+        b.body(Body::empty()).unwrap()
+    }
+
+    async fn call(rs: &Arc<ReloadState>, req: Request<Body>) -> (axum::http::StatusCode, Value) {
+        let addr: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        let resp = handle_config(rs.clone(), addr, req, "/_system/config").await;
+        let st = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap_or_default();
+        let v = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (st, v)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn given_anonymous_or_non_superadmin_when_write_then_401_or_403_without_db_write() {
+        // Given：带假守卫与记录通道的 DSN 模式 ReloadState
+        let (rs, ch) = gated_state().await;
+
+        // When：匿名 PUT / 普通用户 PUT
+        let (st_anon, v_anon) = call(&rs, cfg_req("PUT", "/v1/api/_system/config", &[])).await;
+        let (st_plain, v_plain) = call(
+            &rs,
+            cfg_req(
+                "PUT",
+                "/v1/api/_system/config",
+                &[("authorization", "Bearer plain")],
+            ),
+        )
+        .await;
+
+        // Then：匿名 401、非 superadmin 403，通道零调用（无 DB 写）
+        assert_eq!(st_anon, StatusCode::UNAUTHORIZED, "{v_anon}");
+        assert_eq!(st_plain, StatusCode::FORBIDDEN, "{v_plain}");
+        assert!(
+            ch.0.lock().unwrap().is_empty(),
+            "gate must reject before channel: {:?}",
+            ch.0.lock().unwrap()
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn given_yaml_mode_when_put_then_409() {
+        // Given：YAML 模式（dsn_mode=false）+ superadmin
+        let (rs, ch) = gated_state().await;
+        rs.set_dsn_mode(false);
+
+        // When：superadmin PUT
+        let (st, v) = call(
+            &rs,
+            cfg_req(
+                "PUT",
+                "/v1/api/_system/config",
+                &[("authorization", "Bearer super")],
+            ),
+        )
+        .await;
+
+        // Then：YAML 直写恒 409，通道零调用
+        assert_eq!(st, StatusCode::CONFLICT, "{v}");
+        assert!(ch.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn given_cookie_session_without_csrf_when_put_then_401() {
+        // Given：cookie 会话形态（无 Bearer）
+        let (rs, _ch) = gated_state().await;
+
+        // When：cookie 会话 PUT 缺 x-csrf-token（守卫 Err）
+        let (st, v) = call(
+            &rs,
+            cfg_req(
+                "PUT",
+                "/v1/api/_system/config",
+                &[("cookie", "oj_sess=good")],
+            ),
+        )
+        .await;
+
+        // Then：守卫拒绝透传 401
+        assert_eq!(st, StatusCode::UNAUTHORIZED, "{v}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn given_reset_auth_without_confirm_when_delete_then_400() {
+        // Given：superadmin + 保护段确认契约
+        let (rs, ch) = gated_state().await;
+
+        // When：DELETE ?section=auth 无 confirm
+        let (st, v) = call(
+            &rs,
+            cfg_req(
+                "DELETE",
+                "/v1/api/_system/config?section=auth",
+                &[("authorization", "Bearer super")],
+            ),
+        )
+        .await;
+
+        // Then：400（缺 confirm=reset-auth），通道零调用
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+        assert!(ch.0.lock().unwrap().is_empty());
     }
 }

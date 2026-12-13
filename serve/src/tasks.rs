@@ -410,6 +410,131 @@ async fn delete_handler(
     json_response(only_js::bridge::ok(&serde_json::json!({ "deleted": name })))
 }
 
+// ==== Task 9：非 Leader worker 的 `/tasks*` 代理（IPC 转发到 0 号槽） ====
+
+/// 非 Leader `/tasks*` 转发契约：`oj` worker 经 supervisor IPC 帧实现（TasksCall）。
+pub type TasksForwardFuture = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<(u16, serde_json::Value), (u16, String)>> + Send>,
+>;
+
+pub trait TasksForward: Send + Sync {
+    fn forward(
+        &self,
+        method: &str,
+        path: &str,
+        headers_json: &str,
+        body: &str,
+    ) -> TasksForwardFuture;
+}
+
+/// 全部请求头 → 小写名 JSON map（与 ws.rs:119 同构）。
+fn request_headers_json(req: &axum::http::Request<axum::body::Body>) -> String {
+    serde_json::to_string(
+        &req.headers()
+            .iter()
+            .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.as_str(), s)))
+            .collect::<HashMap<_, _>>(),
+    )
+    .unwrap_or_default()
+}
+
+/// 代理执行：转发 → (status, body) 信封映射为响应。
+async fn proxy_call(
+    fwd: Arc<dyn TasksForward>,
+    method: &'static str,
+    path: String,
+    req: axum::http::Request<axum::body::Body>,
+) -> Response {
+    use axum::response::IntoResponse;
+    let headers_json = request_headers_json(&req);
+    let body = match axum::body::to_bytes(req.into_body(), 1 << 20).await {
+        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(serde_json::json!({"code": 400, "msg": format!("read body: {e}"), "data": null})),
+            )
+                .into_response();
+        }
+    };
+    match fwd.forward(method, &path, &headers_json, &body).await {
+        Ok((st, v)) => (
+            StatusCode::from_u16(st).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            axum::Json(v),
+        )
+            .into_response(),
+        Err((st, msg)) => (
+            StatusCode::from_u16(st).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            axum::Json(serde_json::json!({"code": st, "msg": msg, "data": null})),
+        )
+            .into_response(),
+    }
+}
+
+/// 非 Leader worker 的 `/tasks*` 代理路由：与 [`tasks_router`] 同形路径，全量转发。
+/// 转发器经 `Extension` 注入（router 末层 `.layer(Extension(fwd))`）。
+pub fn tasks_proxy_router(base: &str, fwd: Arc<dyn TasksForward>) -> axum::Router {
+    use axum::extract::Extension;
+    type Fwd = Extension<Arc<dyn TasksForward>>;
+    let base = base.trim_end_matches('/');
+    let p: Arc<str> = Arc::from(format!("{base}/tasks"));
+    macro_rules! handler {
+        ($method:expr, $sub:expr) => {{
+            let pp = p.clone();
+            |Path(name): Path<String>,
+                 state: Fwd,
+                 req: axum::http::Request<axum::body::Body>| async move {
+                let path = match $sub {
+                    None => format!("{pp}/{name}"),
+                    Some(seg) => format!("{pp}/{name}/{seg}"),
+                };
+                proxy_call(state.0.clone(), $method, path, req).await
+            }
+        }};
+    }
+    let list_pp = p.clone();
+    let list = |state: Fwd, req: axum::http::Request<axum::body::Body>| async move {
+        proxy_call(state.0.clone(), "GET", list_pp.to_string(), req).await
+    };
+    axum::Router::new()
+        .route(&p, axum::routing::get(list))
+        .route(
+            &format!("{p}/{{name}}"),
+            axum::routing::get(handler!("GET", None::<&str>))
+                .patch(handler!("PATCH", None::<&str>))
+                .delete(handler!("DELETE", None::<&str>)),
+        )
+        .route(
+            &format!("{p}/{{name}}/logs"),
+            axum::routing::get(handler!("GET", Some("logs"))),
+        )
+        .route(
+            &format!("{p}/{{name}}/start"),
+            axum::routing::post(handler!("POST", Some("start"))),
+        )
+        .route(
+            &format!("{p}/{{name}}/stop"),
+            axum::routing::post(handler!("POST", Some("stop"))),
+        )
+        .route(
+            &format!("{p}/{{name}}/reload"),
+            axum::routing::post(handler!("POST", Some("reload"))),
+        )
+        .route(
+            &format!("{p}/{{name}}/run-once"),
+            axum::routing::post(handler!("POST", Some("run-once"))),
+        )
+        .route(
+            &format!("{p}/{{name}}/enable"),
+            axum::routing::post(handler!("POST", Some("enable"))),
+        )
+        .route(
+            &format!("{p}/{{name}}/disable"),
+            axum::routing::post(handler!("POST", Some("disable"))),
+        )
+        .layer(Extension(fwd))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

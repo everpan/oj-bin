@@ -81,7 +81,17 @@ pub async fn run_init(args: ConfigInitArgs) -> Result<Value, String> {
 /// 内置最小配置（v0.2.0）：能引导 DSN 模式启动的必要字段——挂载/业务段由
 /// 运维经 `_system/config` 或 CLI 追加。
 fn builtin_minimal_doc() -> Value {
-    json!({"server": {"host": "127.0.0.1", "port": 9778}})
+    // 证书路径采用仓库约定布局（config/ 下）；部署机无此布局时经 `_system/config`
+    // PUT 或 config.yaml 导入覆盖。证书门禁强制（v0.1.139）：缺路径拒绝启动。
+    json!({
+        "server": {
+            "host": "127.0.0.1",
+            "port": 9778,
+            "public_key_path": "./config/public.pem",
+            "certificate_path": "./config/cert.jws"
+        },
+        "db": {"default": "sqlite://./data/oj.sqlite"}
+    })
 }
 
 pub async fn run_export(args: ConfigExportArgs) -> Result<String, String> {
@@ -155,9 +165,9 @@ mod tests {
         .await
         .unwrap();
 
-        // Then: 计划段仅内置最小 server 段；dry-run 不建表，真跑写入可启动的最小文档
+        // Then: 计划段为内置最小（server+db）；dry-run 不建表，真跑写入可启动的最小文档
         assert_eq!(dry["dry_run"], true);
-        assert_eq!(dry["sections"], json!(["server"]));
+        assert_eq!(dry["sections"], json!(["server", "db"]));
         assert_eq!(dry["source"], "<built-in minimal>");
         assert!(out["inserted"].as_i64().unwrap_or(0) > 0, "{out}");
         let registry = DbBackendRegistry::builtin();
@@ -170,6 +180,7 @@ mod tests {
             .expect("table created and doc active")
             .expect("active doc present after init");
         assert_eq!(doc["server"]["port"], json!(9778));
+        assert!(doc["db"]["default"].as_str().is_some());
     }
 
     #[tokio::test(flavor = "current_thread")]

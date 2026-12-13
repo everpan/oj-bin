@@ -96,6 +96,25 @@ enum SupEvent {
         force: bool,
         writer: ControlWriter,
     },
+    ConfigOp {
+        slot: usize,
+        pid: u32,
+        req_id: u64,
+        op: serve::reload::ConfigOp,
+        writer: ControlWriter,
+    },
+    /// 非 Leader worker 的 `/tasks*` 转发到达。
+    TasksCall {
+        req_id: u64,
+        req: Value,
+        writer: ControlWriter,
+    },
+    /// 0 号槽本地执行完毕（supervisor 中继回原 worker）。
+    TasksResp {
+        req_id: u64,
+        status: u16,
+        body: Value,
+    },
 }
 
 #[cfg(any(unix, windows))]
@@ -118,6 +137,9 @@ pub struct Supervisor {
     pending_doc: Option<Value>,
     pending_exits: Vec<(usize, u32)>,
     pending_applies: std::collections::VecDeque<SupEvent>,
+    /// `/tasks*` 中继登记：内部 req_id → (原 worker req_id, 原 writer)。
+    tasks_relay: std::collections::HashMap<u64, (u64, ControlWriter)>,
+    tasks_relay_next: u64,
     /// YAML 模式已上报 restart_pending 的段及其盘上值：重复触发去重（值未再变则归
     /// unchanged），重启（supervisor 进程重启）即清空、pending 生效。
     pending_reported: std::collections::BTreeMap<String, serde_yaml::Value>,
@@ -215,6 +237,8 @@ impl Supervisor {
             pending_doc: None,
             pending_exits: Vec::new(),
             pending_applies: std::collections::VecDeque::new(),
+            tasks_relay: std::collections::HashMap::new(),
+            tasks_relay_next: 1,
             pending_reported: std::collections::BTreeMap::new(),
             reload_generation: 0,
         })
@@ -307,6 +331,33 @@ impl Supervisor {
                             actor,
                             force,
                             writer: rd_writer.clone(),
+                        });
+                    }
+                    Ok(WorkerToSup::ConfigOp { req_id, op }) => {
+                        let _ = tx_rd.send(SupEvent::ConfigOp {
+                            slot,
+                            pid,
+                            req_id,
+                            op,
+                            writer: rd_writer.clone(),
+                        });
+                    }
+                    Ok(WorkerToSup::TasksCall { req_id, req }) => {
+                        let _ = tx_rd.send(SupEvent::TasksCall {
+                            req_id,
+                            req,
+                            writer: rd_writer.clone(),
+                        });
+                    }
+                    Ok(WorkerToSup::TasksResp {
+                        req_id,
+                        status,
+                        body,
+                    }) => {
+                        let _ = tx_rd.send(SupEvent::TasksResp {
+                            req_id,
+                            status,
+                            body,
                         });
                     }
                     Ok(_) => {}
@@ -560,11 +611,37 @@ impl Supervisor {
         let _guard = lock
             .try_lock()
             .map_err(|_| (409, "config rollout in progress".into()))?;
-        let mut diff = (Vec::new(), Vec::new(), Vec::new());
+        let diff: (Vec<String>, Vec<String>, Vec<String>);
+        let mut staged_rollout_slot: Option<String> = None;
         let (candidate, next_cfg, reported_pending) = if self.dsn_mode {
+            // reload_api 触发（patch 为空）：合并 DSN 表里未提交的 staged 段（CLI
+            // init/PUT ?wait=0 暂存的），沿用其 rollout_id——换代成功后 commit 清账。
+            let mut eff_patch = patch.clone();
+            let mut staged_rollout: Option<String> = None;
+            if patch.is_empty()
+                && let Some(store) = &self.store
+            {
+                let snap = store.snapshot().await.map_err(|e| (500u16, e))?;
+                staged_rollout = snap.rollout_id.clone();
+                if let Some(obj) = snap.pending.as_object() {
+                    for (k, v) in obj {
+                        eff_patch
+                            .push((k.clone(), if v.is_null() { None } else { Some(v.clone()) }));
+                    }
+                }
+            }
+            staged_rollout_slot = staged_rollout;
             let dsn_section = self.args.config.as_deref();
-            let (cand, cfg) = build_candidate_doc(&self.doc, &patch, &self.config_dir, dsn_section)
-                .map_err(|e| (400, e))?;
+            let (cand, cfg) =
+                build_candidate_doc(&self.doc, &eff_patch, &self.config_dir, dsn_section)
+                    .map_err(|e| (400, e))?;
+            // DSN 模式同样按 diff_configs 分类（三清单/unchanged 判定）——否则
+            // diff 恒空、一切非 force 写入被 unchanged 短路（Task 9 冒烟抓到）。
+            let old_y: serde_yaml::Value =
+                serde_json::from_value(self.doc.clone()).map_err(|e| (500, e.to_string()))?;
+            let new_y: serde_yaml::Value =
+                serde_json::from_value(cand.clone()).map_err(|e| (500, e.to_string()))?;
+            diff = serve_cmd::diff_configs(&old_y, &new_y);
             (cand, cfg, Vec::new())
         } else {
             let yaml_path = self
@@ -630,12 +707,17 @@ impl Supervisor {
         }
         let new_target = next_cfg.server.effective_worker_processes();
         let rollout_id = if let Some(store) = &self.store {
-            Some(
-                store
-                    .stage_sections(None, &patch, actor)
-                    .await
-                    .map_err(|e| (409, e))?,
-            )
+            // reload 触发（patch 为空）且已有 staged 账 → 沿用既有 rollout_id，
+            // 成功后 commit 清账；否则为本次 patch 新开账。
+            match staged_rollout_slot.take() {
+                Some(ro) => Some(ro),
+                None => Some(
+                    store
+                        .stage_sections(None, &patch, actor)
+                        .await
+                        .map_err(|e| (409, e))?,
+                ),
+            }
         } else {
             None
         };
@@ -704,6 +786,109 @@ impl Supervisor {
                 }
                 self.pending_doc = None;
                 Err((500, e))
+            }
+        }
+    }
+
+    /// `_system/config` CRUD 的 supervisor 侧处理（Task 9）。返回 (data, held_caller)：
+    /// Apply(wait=true) 走与 reload 触发同一套换代 + held-caller 语义。
+    async fn handle_config_op(
+        &mut self,
+        op: serve::reload::ConfigOp,
+        caller: Option<(usize, u32)>,
+        events_tx: &mpsc::UnboundedSender<SupEvent>,
+        events: &mut mpsc::UnboundedReceiver<SupEvent>,
+    ) -> Result<(Value, Option<WorkerSlot>), (u16, String)> {
+        match op {
+            serve::reload::ConfigOp::Get => {
+                let red = crate::config_policy::redact_config(&self.doc).doc;
+                let pending = if let Some(store) = &self.store {
+                    store.snapshot().await.map_err(|e| (500u16, e))?.pending
+                } else {
+                    Value::Null
+                };
+                let sha = {
+                    use sha2::{Digest, Sha256};
+                    let text = serde_json::to_string(&self.doc).unwrap_or_default();
+                    format!("{:x}", Sha256::digest(text.as_bytes()))
+                };
+                let staged = !pending.as_object().map(|o| o.is_empty()).unwrap_or(true);
+                let workers: Vec<Value> = self
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, s)| {
+                        s.as_ref().map(|s| {
+                            serde_json::json!({
+                                "worker_index": i,
+                                "pid": s.pid,
+                                "generation": s.generation
+                            })
+                        })
+                    })
+                    .collect();
+                Ok((
+                    serde_json::json!({
+                        "doc": red,
+                        "pending": pending,
+                        "sha256": sha,
+                        "apply_status": if staged { "staged" } else { "idle" },
+                        "generation": self.reload_generation,
+                        "workers": workers,
+                        "leader_status": "ok",
+                        "dsn_mode": self.dsn_mode,
+                    }),
+                    None,
+                ))
+            }
+            serve::reload::ConfigOp::Apply {
+                patch,
+                actor,
+                force,
+                wait,
+            } => {
+                if !wait {
+                    // `?wait=0`：仅 CAS 暂存（HTTP 层返 202），换代由后续 reload 触发
+                    // （patch 为空的 POST 会合并 staged 段）或下一次 PUT 同步生效。
+                    let store = self
+                        .store
+                        .as_ref()
+                        .ok_or_else(|| (409u16, "staging requires DSN mode".to_string()))?;
+                    let ro = store
+                        .stage_sections(None, &patch, &actor)
+                        .await
+                        .map_err(|e| (409u16, e))?;
+                    return Ok((serde_json::json!({"staged": true, "rollout_id": ro}), None));
+                }
+                self.apply_patch(patch, &actor, caller, force, events_tx, events)
+                    .await
+            }
+            serve::reload::ConfigOp::Revert => {
+                if let Some(store) = &self.store {
+                    store.revert_pending().await.map_err(|e| (500u16, e))?;
+                }
+                Ok((serde_json::json!({"reverted": true}), None))
+            }
+            serve::reload::ConfigOp::Rollback => {
+                let prev = self
+                    .previous_doc
+                    .clone()
+                    .ok_or_else(|| (409u16, "no previous doc to roll back to".to_string()))?;
+                let prev_cfg = cfg_from_doc(&prev, &self.config_dir, &self.args, self.dsn_mode)?;
+                let target = self.target_workers;
+                let held = self
+                    .roll_slots(&prev, &prev_cfg, target, None, events_tx, events)
+                    .await
+                    .map_err(|e| (500u16, e))?;
+                self.doc = prev;
+                self.reload_generation += 1;
+                Ok((
+                    serde_json::json!({
+                        "rolled_back": true,
+                        "generation": self.reload_generation
+                    }),
+                    held,
+                ))
             }
         }
     }
@@ -810,6 +995,77 @@ pub async fn run(args: ServeArgs) -> Result<(), String> {
                     if let Some(c) = held {
                         let timeout = Duration::from_secs(sup.cfg.server.drain_timeout);
                         sup.wait_drain(c, timeout, &mut rx).await;
+                    }
+                }
+                Some(SupEvent::ConfigOp {
+                    slot,
+                    pid,
+                    req_id,
+                    op,
+                    writer,
+                }) => {
+                    let (status, body, held) =
+                        match sup.handle_config_op(op, Some((slot, pid)), &tx, &mut rx).await {
+                            Ok((v, held)) => (200u16, v, held),
+                            Err((code, msg)) => {
+                                (code, serde_json::Value::String(msg), None)
+                            }
+                        };
+                    let _ = write_frame(
+                        &mut *writer.lock().await,
+                        &SupToWorker::ConfigResp { req_id, status, body },
+                    )
+                    .await;
+                    if let Some(c) = held {
+                        let timeout = Duration::from_secs(sup.cfg.server.drain_timeout);
+                        sup.wait_drain(c, timeout, &mut rx).await;
+                    }
+                }
+                Some(SupEvent::TasksCall { req_id, req, writer }) => {
+                    // 非 Leader 的 /tasks* 转发：登记原路信息 → 0 号槽本地执行。
+                    let relay_id = sup.tasks_relay_next;
+                    sup.tasks_relay_next += 1;
+                    sup.tasks_relay.insert(relay_id, (req_id, writer));
+                    if let Some(s0) = sup.slots.first().and_then(|s| s.as_ref()) {
+                        let mut call = req;
+                        if let Some(o) = call.as_object_mut() {
+                            o.insert("req_id".into(), serde_json::json!(relay_id));
+                        }
+                        let _ = write_frame(
+                            &mut *s0.writer.lock().await,
+                            &SupToWorker::TasksProxy(call),
+                        )
+                        .await;
+                    } else {
+                        // 0 号槽缺失：直接回 503（原路）。
+                        if let Some((orig_id, orig_writer)) = sup.tasks_relay.remove(&relay_id) {
+                            let _ = write_frame(
+                                &mut *orig_writer.lock().await,
+                                &SupToWorker::TasksResp {
+                                    req_id: orig_id,
+                                    status: 503,
+                                    body: serde_json::json!({"code": 503, "msg": "leader unavailable", "data": null}),
+                                },
+                            )
+                            .await;
+                        }
+                    }
+                }
+                Some(SupEvent::TasksResp {
+                    req_id,
+                    status,
+                    body,
+                }) => {
+                    if let Some((orig_id, orig_writer)) = sup.tasks_relay.remove(&req_id) {
+                        let _ = write_frame(
+                            &mut *orig_writer.lock().await,
+                            &SupToWorker::TasksResp {
+                                req_id: orig_id,
+                                status,
+                                body,
+                            },
+                        )
+                        .await;
                     }
                 }
                 Some(_) => {}

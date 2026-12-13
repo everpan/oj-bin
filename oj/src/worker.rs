@@ -18,6 +18,7 @@ use crate::supervisor::unix as plat;
 use crate::supervisor::windows as plat;
 use crate::tasks::Tasking;
 use only_js::bridge::reload_bridge::ReloadOutcome;
+use tower::util::ServiceExt;
 
 pub fn is_supervised_worker() -> bool {
     plat::is_worker_env()
@@ -98,11 +99,6 @@ pub async fn run_worker(a: ServeArgs) -> Result<(), String> {
             pool: None,
         }
     };
-    if let Some(pool) = tasking.pool.clone() {
-        let state = app.tasks_api_state(pool.registry.clone(), Some(pool));
-        app.merge_router(serve::tasks::tasks_router(&base, state));
-    }
-
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
     let (mut ctrl_read, ctrl_write) = tokio::io::split(ctrl);
     let ctrl_write = Arc::new(tokio::sync::Mutex::new(ctrl_write));
@@ -110,7 +106,39 @@ pub async fn run_worker(a: ServeArgs) -> Result<(), String> {
     let pending: Arc<std::sync::Mutex<HashMap<u64, ApplyReply>>> =
         Arc::new(std::sync::Mutex::new(HashMap::new()));
     let next_req = Arc::new(std::sync::atomic::AtomicU64::new(1));
+    // `_system/config` CRUD 与 `/tasks*` 代理的挂起表（tokio oneshot，全异步）。
+    type ConfigReply = tokio::sync::oneshot::Sender<Result<Value, (u16, String)>>;
+    let pending_config: Arc<std::sync::Mutex<HashMap<u64, ConfigReply>>> =
+        Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let next_config = Arc::new(std::sync::atomic::AtomicU64::new(1));
+    type TasksReply = tokio::sync::oneshot::Sender<Result<(u16, Value), (u16, String)>>;
+    let pending_tasks: Arc<std::sync::Mutex<HashMap<u64, TasksReply>>> =
+        Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let next_tasks = Arc::new(std::sync::atomic::AtomicU64::new(1));
+
+    // tasks：Leader（或 run_on=all）本地路由；其余 worker 代理到 0 号槽（Task 9）。
+    if let Some(pool) = tasking.pool.clone() {
+        let state = app.tasks_api_state(pool.registry.clone(), Some(pool));
+        app.merge_router(serve::tasks::tasks_router(&base, state));
+    } else if worker_index != 0 {
+        let fwd = Arc::new(IpcTasksForward {
+            ctrl: ctrl_write.clone(),
+            pending: pending_tasks.clone(),
+            next: next_tasks.clone(),
+            timeout: rollout_wait,
+        });
+        app.merge_router(serve::tasks::tasks_proxy_router(&base, fwd));
+    }
+
+    // 0 号槽本地执行代理请求所需的 tasks 路由材料（ctrl 任务闭包捕获）。
+    let tasks_local = tasking.pool.clone().map(|pool| {
+        let state = app.tasks_api_state(pool.registry.clone(), Some(pool));
+        serve::tasks::tasks_router(&base, state)
+    });
+
     let pending_task = pending.clone();
+    let pending_config_task = pending_config.clone();
+    let tasks_local_task = tasks_local.clone();
     let ctrl_write_task = ctrl_write.clone();
     let shutdown_task = shutdown_tx.clone();
     let ctrl_task = tokio::spawn(async move {
@@ -170,6 +198,96 @@ pub async fn run_worker(a: ServeArgs) -> Result<(), String> {
                     }
                 }
                 Ok(SupToWorker::Commit { .. }) => {}
+                Ok(SupToWorker::ConfigResp {
+                    req_id,
+                    status,
+                    body,
+                }) => {
+                    if let Some(tx) = pending_config_task.lock().unwrap().remove(&req_id) {
+                        let res = if status == 200 {
+                            Ok(body)
+                        } else {
+                            Err((
+                                status,
+                                body.as_str()
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| body.to_string()),
+                            ))
+                        };
+                        let _ = tx.send(res);
+                    }
+                }
+                Ok(SupToWorker::TasksProxy(v)) => {
+                    // 仅 0 号槽收到：本地 tasks 路由 oneshot 后原路应答。
+                    let req_id = v.get("req_id").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let (status, body) = match (
+                        &tasks_local_task,
+                        v.get("method").and_then(|x| x.as_str()),
+                        v.get("path").and_then(|x| x.as_str()),
+                    ) {
+                        (Some(router), Some(method), Some(path)) => {
+                            let body_text = v
+                                .get("body")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let req = axum::http::Request::builder()
+                                .method(method)
+                                .uri(path)
+                                .header("content-type", "application/json")
+                                .body(axum::body::Body::from(body_text))
+                                .expect("synthetic tasks request");
+                            match router.clone().oneshot(req).await {
+                                Ok(resp) => {
+                                    let st = resp.status().as_u16();
+                                    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                                        .await
+                                        .unwrap_or_default();
+                                    let bv: Value =
+                                        serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                                    (st, bv)
+                                }
+                                Err(e) => (
+                                    502u16,
+                                    serde_json::json!({"code": 502, "msg": format!("tasks oneshot: {e}"), "data": null}),
+                                ),
+                            }
+                        }
+                        _ => (
+                            503u16,
+                            serde_json::json!({"code": 503, "msg": "tasks router unavailable on leader", "data": null}),
+                        ),
+                    };
+                    let _ = write_frame(
+                        &mut *ctrl_write_task.lock().await,
+                        &WorkerToSup::TasksResp {
+                            req_id,
+                            status,
+                            body,
+                        },
+                    )
+                    .await;
+                }
+                Ok(SupToWorker::TasksResp {
+                    req_id,
+                    status,
+                    body,
+                }) => {
+                    if let Some(tx) = pending_tasks.lock().unwrap().remove(&req_id) {
+                        let res = if (200..300).contains(&status) {
+                            Ok((status, body))
+                        } else {
+                            Err((
+                                status,
+                                body.get("msg")
+                                    .and_then(|m| m.as_str())
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| body.to_string()),
+                            ))
+                        };
+                        let _ = tx.send(res);
+                    }
+                }
                 Ok(SupToWorker::Drain) | Err(_) => {
                     let _ = shutdown_task.send(true);
                     break;
@@ -218,6 +336,17 @@ pub async fn run_worker(a: ServeArgs) -> Result<(), String> {
             Some(executor),
             Vec::new(),
         );
+        // `_system/config` CRUD 通道（Task 9）：DSN 模式下 GET/PUT/DELETE/revert/
+        // rollback 经 IPC 帧到 supervisor；YAML 模式 PUT 侧恒 409（无通道也同理）。
+        let cfg_channel = Arc::new(WorkerConfigChannel {
+            ctrl: ctrl_write.clone(),
+            pending: pending_config.clone(),
+            next: next_config.clone(),
+            timeout: rollout_wait,
+        });
+        rs.set_dsn_mode(dsn_mode);
+        rs.set_config_channel(cfg_channel as Arc<dyn serve::reload::ConfigChannel>)
+            .await;
         // JS `server.reloadConfig` 经 trigger_sync 走同一把 reload_lock（legacy 同构）：
         // 同 worker 并发双触发时第二方立即 busy，不会向 supervisor 发出第二个 Apply——
         // 否则 held-caller 排空会孤儿化队列里的后续 Apply（S6 死锁根因）。
@@ -289,4 +418,102 @@ fn prepare_config(
     }
     crate::serve_cmd::admission_gate(&cfg)?;
     Ok((cfg, loaded.top))
+}
+
+type CtrlWriteHalf =
+    Arc<tokio::sync::Mutex<tokio::io::WriteHalf<Box<dyn crate::supervisor::ipc::ControlIo>>>>;
+type ConfigReplyMap =
+    Arc<std::sync::Mutex<HashMap<u64, tokio::sync::oneshot::Sender<Result<Value, (u16, String)>>>>>;
+type TasksReplyMap = Arc<
+    std::sync::Mutex<
+        HashMap<u64, tokio::sync::oneshot::Sender<Result<(u16, Value), (u16, String)>>>,
+    >,
+>;
+
+/// `_system/config` CRUD 的 IPC 实现（Task 9）：帧 `WorkerToSup::ConfigOp` →
+/// `SupToWorker::ConfigResp`；挂起表 tokio oneshot，等待全程异步（不占 worker 线程）。
+struct WorkerConfigChannel {
+    ctrl: CtrlWriteHalf,
+    pending: ConfigReplyMap,
+    next: Arc<std::sync::atomic::AtomicU64>,
+    timeout: Duration,
+}
+impl serve::reload::ConfigChannel for WorkerConfigChannel {
+    fn call(
+        &self,
+        op: serve::reload::ConfigOp,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, (u16, String)>> + Send>>
+    {
+        let req_id = self.next.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.pending.lock().unwrap().insert(req_id, tx);
+        let ctrl = self.ctrl.clone();
+        let pending = self.pending.clone();
+        let timeout = self.timeout;
+        Box::pin(async move {
+            if let Err(e) = write_frame(
+                &mut *ctrl.lock().await,
+                &WorkerToSup::ConfigOp { req_id, op },
+            )
+            .await
+            {
+                pending.lock().unwrap().remove(&req_id);
+                return Err((503, format!("send config op to supervisor: {e}")));
+            }
+            match tokio::time::timeout(timeout, rx).await {
+                Ok(Ok(r)) => r,
+                Ok(Err(_)) => Err((502, "config op reply dropped".into())),
+                Err(_) => Err((504, "supervisor config op timed out".into())),
+            }
+        })
+    }
+}
+
+/// 非 Leader `/tasks*` 转发的 IPC 实现：帧 `WorkerToSup::TasksCall` →
+/// `SupToWorker::TasksResp`（supervisor 经 0 号槽中继）。
+struct IpcTasksForward {
+    ctrl: CtrlWriteHalf,
+    pending: TasksReplyMap,
+    next: Arc<std::sync::atomic::AtomicU64>,
+    timeout: Duration,
+}
+impl serve::tasks::TasksForward for IpcTasksForward {
+    fn forward(
+        &self,
+        method: &str,
+        path: &str,
+        headers_json: &str,
+        body: &str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(u16, Value), (u16, String)>> + Send>,
+    > {
+        let req_id = self.next.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.pending.lock().unwrap().insert(req_id, tx);
+        let req = serde_json::json!({
+            "method": method,
+            "path": path,
+            "headers": headers_json,
+            "body": body,
+        });
+        let ctrl = self.ctrl.clone();
+        let pending = self.pending.clone();
+        let timeout = self.timeout;
+        Box::pin(async move {
+            if let Err(e) = write_frame(
+                &mut *ctrl.lock().await,
+                &WorkerToSup::TasksCall { req_id, req },
+            )
+            .await
+            {
+                pending.lock().unwrap().remove(&req_id);
+                return Err((503, format!("send tasks call to supervisor: {e}")));
+            }
+            match tokio::time::timeout(timeout, rx).await {
+                Ok(Ok(r)) => r,
+                Ok(Err(_)) => Err((502, "tasks call reply dropped".into())),
+                Err(_) => Err((504, "leader tasks call timed out".into())),
+            }
+        })
+    }
 }

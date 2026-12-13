@@ -36,6 +36,23 @@ pub enum WorkerToSup {
     QueryMeta {
         req_id: u64,
     },
+    /// `_system/config` CRUD（Task 9）：worker 把 serve 侧 ConfigOp 转发 supervisor。
+    ConfigOp {
+        req_id: u64,
+        op: serve::reload::ConfigOp,
+    },
+    /// 非 Leader worker 的 `/tasks*` 转发（Task 9）：supervisor 中继给 0 号槽。
+    TasksCall {
+        req_id: u64,
+        /// `{method, path, headers, body}`（headers = 小写名 JSON map，body = 原文）。
+        req: Value,
+    },
+    /// 0 号槽本地执行后的应答（supervisor 据此中继回原 worker）。
+    TasksResp {
+        req_id: u64,
+        status: u16,
+        body: Value,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,9 +84,22 @@ pub enum SupToWorker {
         status: u16,
         body: Value,
     },
+    /// ConfigOp 应答（`{code,msg,data}` 已在 supervisor 组好，body 为 data 部分）。
+    ConfigResp {
+        req_id: u64,
+        status: u16,
+        body: Value,
+    },
     Drain,
     QueryMetaResp(Value),
+    /// `/tasks*` 中继到 0 号槽（Task 9）：Value = `{req_id, method, path, headers, body}`。
     TasksProxy(Value),
+    /// tasks 转发的原路应答（发回发起 worker）。
+    TasksResp {
+        req_id: u64,
+        status: u16,
+        body: Value,
+    },
 }
 
 pub async fn write_frame<W: AsyncWrite + Unpin + ?Sized>(
