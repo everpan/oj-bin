@@ -136,7 +136,9 @@ pub struct Supervisor {
     pub previous_doc: Option<Value>,
     pending_doc: Option<Value>,
     pending_exits: Vec<(usize, u32)>,
-    pending_applies: std::collections::VecDeque<SupEvent>,
+    /// wait_* 辅助循环收到的非本臂事件统一入队（ConfigOp/TasksCall/Apply/...），
+    /// 主循环 FIFO 消费——此前 `Some(_) => {}` 会静默吞掉 boot 窗口期到达的事件。
+    pending_events: std::collections::VecDeque<SupEvent>,
     /// `/tasks*` 中继登记：内部 req_id → (原 worker req_id, 原 writer)。
     tasks_relay: std::collections::HashMap<u64, (u64, ControlWriter)>,
     tasks_relay_next: u64,
@@ -236,7 +238,7 @@ impl Supervisor {
             previous_doc: None,
             pending_doc: None,
             pending_exits: Vec::new(),
-            pending_applies: std::collections::VecDeque::new(),
+            pending_events: std::collections::VecDeque::new(),
             tasks_relay: std::collections::HashMap::new(),
             tasks_relay_next: 1,
             pending_reported: std::collections::BTreeMap::new(),
@@ -334,13 +336,14 @@ impl Supervisor {
                         });
                     }
                     Ok(WorkerToSup::ConfigOp { req_id, op }) => {
-                        let _ = tx_rd.send(SupEvent::ConfigOp {
+                        let sent = tx_rd.send(SupEvent::ConfigOp {
                             slot,
                             pid,
                             req_id,
                             op,
                             writer: rd_writer.clone(),
                         });
+                        let _ = sent;
                     }
                     Ok(WorkerToSup::TasksCall { req_id, req }) => {
                         let _ = tx_rd.send(SupEvent::TasksCall {
@@ -393,8 +396,7 @@ impl Supervisor {
                 ev = events.recv() => match ev {
                     Some(SupEvent::WorkerReady { slot: s, generation }) if s == slot && generation == expected_gen => return Ok(()),
                     Some(SupEvent::WorkerExited { slot: s, .. }) if s == slot => return Err(format!("slot {slot} exited before Ready")),
-                    Some(ev @ SupEvent::Apply { .. }) => self.pending_applies.push_back(ev),
-                    Some(_) => {}
+                    Some(other) => self.pending_events.push_back(other),
                     None => return Err("event channel closed".into()),
                 }
             }
@@ -415,8 +417,7 @@ impl Supervisor {
                 ev = events.recv() => match ev {
                     Some(SupEvent::WorkerTasksStopped { slot: s }) if s == slot => break,
                     Some(SupEvent::WorkerExited { slot: s, pid: p }) if s == slot && p == pid => break,
-                    Some(ev @ SupEvent::Apply { .. }) => self.pending_applies.push_back(ev),
-                    Some(_) => {}
+                    Some(other) => self.pending_events.push_back(other),
                     None => break,
                 }
             }
@@ -446,17 +447,44 @@ impl Supervisor {
                 }
                 ev = events.recv() => match ev {
                     Some(SupEvent::WorkerExited { pid: p, .. }) if p == pid => break,
-                    Some(ev @ SupEvent::Apply { .. }) => self.pending_applies.push_back(ev),
-                    Some(SupEvent::WorkerExited { slot: s, pid: p }) => {
-                        if self.slots.get(s).and_then(|x| x.as_ref()).is_some_and(|x| x.pid == p) {
-                            self.pending_exits.push((s, p));
-                        }
-                    }
-                    Some(_) => {}
+                    Some(other) => self.pending_events.push_back(other),
                     None => break,
                 }
             }
         }
+    }
+
+    /// 崩溃补员（3 次重试，与 roll_slots 同口径）：曾因单次瞬时失败直接 `?`
+    /// 退出 supervisor，令整个服务消亡。
+    async fn respawn_slot(
+        &mut self,
+        slot: usize,
+        events_tx: &mpsc::UnboundedSender<SupEvent>,
+        events: &mut mpsc::UnboundedReceiver<SupEvent>,
+    ) -> Result<(), String> {
+        // 清槽位：kill 若发生在别的 wait_ready 期间（WorkerExited 被其匹配臂消费），
+        // slots[slot] 仍持死槽 → expected_gen 过期 → 重生 worker 的 Ready 永不匹配。
+        if let Some(s) = self.slots.get_mut(slot) {
+            *s = None;
+        }
+        let mut last_err = String::new();
+        for attempt in 1..=3 {
+            if let Err(e) = self.spawn_slot(slot, events_tx).await {
+                last_err = format!("spawn: {e}");
+                tracing::warn!(attempt, "slot {slot} respawn failed: {e}");
+                continue;
+            }
+            if let Err(e) = self.wait_ready(slot, events, Duration::from_secs(60)).await {
+                last_err = format!("ready: {e}");
+                tracing::warn!(attempt, "slot {slot} respawn not ready: {e}");
+                continue;
+            }
+            if slot == 0 {
+                self.open_tasks(0).await;
+            }
+            return Ok(());
+        }
+        Err(last_err)
     }
 
     async fn open_tasks(&self, slot: usize) {
@@ -606,11 +634,18 @@ impl Supervisor {
         force: bool,
         events_tx: &mpsc::UnboundedSender<SupEvent>,
         events: &mut mpsc::UnboundedReceiver<SupEvent>,
-    ) -> Result<(Value, Option<WorkerSlot>), (u16, String)> {
+    ) -> (u16, Value, Option<WorkerSlot>) {
         let lock = self.global_lock.clone();
-        let _guard = lock
-            .try_lock()
-            .map_err(|_| (409, "config rollout in progress".into()))?;
+        let _guard = match lock.try_lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return (
+                    409,
+                    Value::String("config rollout in progress".into()),
+                    None,
+                );
+            }
+        };
         let diff: (Vec<String>, Vec<String>, Vec<String>);
         let mut staged_rollout_slot: Option<String> = None;
         let (candidate, next_cfg, reported_pending) = if self.dsn_mode {
@@ -621,7 +656,10 @@ impl Supervisor {
             if patch.is_empty()
                 && let Some(store) = &self.store
             {
-                let snap = store.snapshot().await.map_err(|e| (500u16, e))?;
+                let snap = match store.snapshot().await {
+                    Ok(v) => v,
+                    Err(e) => return (500, Value::String(e), None),
+                };
                 staged_rollout = snap.rollout_id.clone();
                 if let Some(obj) = snap.pending.as_object() {
                     for (k, v) in obj {
@@ -633,14 +671,21 @@ impl Supervisor {
             staged_rollout_slot = staged_rollout;
             let dsn_section = self.args.config.as_deref();
             let (cand, cfg) =
-                build_candidate_doc(&self.doc, &eff_patch, &self.config_dir, dsn_section)
-                    .map_err(|e| (400, e))?;
+                match build_candidate_doc(&self.doc, &eff_patch, &self.config_dir, dsn_section) {
+                    Ok(v) => v,
+                    Err(e) => return (400, Value::String(e), None),
+                };
             // DSN 模式同样按 diff_configs 分类（三清单/unchanged 判定）——否则
             // diff 恒空、一切非 force 写入被 unchanged 短路（Task 9 冒烟抓到）。
-            let old_y: serde_yaml::Value =
-                serde_json::from_value(self.doc.clone()).map_err(|e| (500, e.to_string()))?;
-            let new_y: serde_yaml::Value =
-                serde_json::from_value(cand.clone()).map_err(|e| (500, e.to_string()))?;
+            let (old_y, new_y) = match (
+                serde_json::from_value::<serde_yaml::Value>(self.doc.clone()),
+                serde_json::from_value::<serde_yaml::Value>(cand.clone()),
+            ) {
+                (Ok(o), Ok(n)) => (o, n),
+                (Err(e), _) | (_, Err(e)) => {
+                    return (500, Value::String(e.to_string()), None);
+                }
+            };
             diff = serve_cmd::diff_configs(&old_y, &new_y);
             (cand, cfg, Vec::new())
         } else {
@@ -648,12 +693,18 @@ impl Supervisor {
                 .yaml_path
                 .clone()
                 .unwrap_or_else(|| self.config_dir.join("config.yaml"));
-            let LoadedConfig { top, .. } = load_with_extra(&yaml_path, &self.config_dir)
-                .map_err(|e| (400, format!("reload yaml: {e}")))?;
-            let y: serde_yaml::Value =
-                serde_json::from_value(top.clone()).map_err(|e| (500, e.to_string()))?;
-            let old_y: serde_yaml::Value =
-                serde_json::from_value(self.doc.clone()).map_err(|e| (500, e.to_string()))?;
+            let LoadedConfig { top, .. } = match load_with_extra(&yaml_path, &self.config_dir) {
+                Ok(v) => v,
+                Err(e) => return (400, Value::String(format!("reload yaml: {e}")), None),
+            };
+            let y: serde_yaml::Value = match serde_json::from_value(top.clone()) {
+                Ok(v) => v,
+                Err(e) => return (500, Value::String(e.to_string()), None),
+            };
+            let old_y: serde_yaml::Value = match serde_json::from_value(self.doc.clone()) {
+                Ok(v) => v,
+                Err(e) => return (500, Value::String(e.to_string()), None),
+            };
             let mut d = serve_cmd::diff_configs(&old_y, &y);
             // 特权段（platform/fs，自提权封堵红线 v0.1.122 D4 / ojm PR-3）不进本代
             // effective doc：换代候选把这类段回退为当前生效值，纯特权变更则无候选
@@ -675,13 +726,18 @@ impl Supervisor {
             // 归 unchanged，对齐 v1「restart_pending 只报一次，重启才生效」契约。
             d.1.retain(|seg| self.pending_reported.get(seg) != y.get(seg));
             diff = d;
-            let ecfg = load_cfg_from_doc(&effective, &self.config_dir, "reload-effective")
-                .map_err(|e| (400, e))?
-                .config;
+            let ecfg = match load_cfg_from_doc(&effective, &self.config_dir, "reload-effective") {
+                Ok(v) => v.config,
+                Err(e) => return (400, Value::String(e), None),
+            };
             let mut c = ecfg;
-            serve_cmd::fold_cli_mounts(&mut c, &self.args).map_err(|e| (400, e))?;
-            let candidate: Value =
-                serde_json::to_value(&effective).map_err(|e| (500, e.to_string()))?;
+            if let Err(e) = serve_cmd::fold_cli_mounts(&mut c, &self.args) {
+                return (400, Value::String(e), None);
+            }
+            let candidate: Value = match serde_json::to_value(&effective) {
+                Ok(v) => v,
+                Err(e) => return (500, Value::String(e.to_string()), None),
+            };
             let reported: Vec<(String, serde_yaml::Value)> = diff
                 .1
                 .iter()
@@ -691,7 +747,8 @@ impl Supervisor {
         };
         let unchanged = diff.0.is_empty() && diff.1.is_empty() && diff.2.is_empty();
         if unchanged && !force {
-            return Ok((
+            return (
+                200,
                 serde_json::json!({
                     "unchanged": true,
                     "generation": self.reload_generation,
@@ -700,10 +757,12 @@ impl Supervisor {
                     "kept_listener": [],
                 }),
                 None,
-            ));
+            );
         }
-        if !self.dsn_mode {
-            serve_cmd::admission_gate(&next_cfg).map_err(|e| (400, e))?;
+        if !self.dsn_mode
+            && let Err(e) = serve_cmd::admission_gate(&next_cfg)
+        {
+            return (400, Value::String(e), None);
         }
         let new_target = next_cfg.server.effective_worker_processes();
         let rollout_id = if let Some(store) = &self.store {
@@ -711,18 +770,19 @@ impl Supervisor {
             // 成功后 commit 清账；否则为本次 patch 新开账。
             match staged_rollout_slot.take() {
                 Some(ro) => Some(ro),
-                None => Some(
-                    store
-                        .stage_sections(None, &patch, actor)
-                        .await
-                        .map_err(|e| (409, e))?,
-                ),
+                None => match store.stage_sections(None, &patch, actor).await {
+                    Ok(ro) => Some(ro),
+                    Err(e) => return (409, Value::String(e), None),
+                },
             }
         } else {
             None
         };
         let prev_doc = self.doc.clone();
-        let prev_cfg = cfg_from_doc(&prev_doc, &self.config_dir, &self.args, self.dsn_mode)?;
+        let prev_cfg = match cfg_from_doc(&prev_doc, &self.config_dir, &self.args, self.dsn_mode) {
+            Ok(v) => v,
+            Err((c, m)) => return (c, Value::String(m), None),
+        };
         let prev_target = self.target_workers;
         // YAML 纯 pending 变更：生效文档无候选差异 → 跳过物理换代（worker 与授权面
         // 保持原样），只推进代际并上报；DSN 模式恒走完整换代。
@@ -733,10 +793,12 @@ impl Supervisor {
             self.roll_slots(&candidate, &next_cfg, new_target, caller, events_tx, events)
                 .await
         };
-        match rollout {
+        let (status, body, held_out) = match rollout {
             Ok(held_caller) => {
-                if let (Some(store), Some(ro)) = (&self.store, &rollout_id) {
-                    store.commit_rollout(ro).await.map_err(|e| (500, e))?;
+                if let (Some(store), Some(ro)) = (&self.store, &rollout_id)
+                    && let Err(e) = store.commit_rollout(ro).await
+                {
+                    return (500, Value::String(e), held_caller);
                 }
                 for (seg, v) in &reported_pending {
                     self.pending_reported.insert(seg.clone(), v.clone());
@@ -759,7 +821,8 @@ impl Supervisor {
                 self.target_workers = new_target;
                 self.reload_generation += 1;
                 let forced_empty = force && unchanged;
-                Ok((
+                (
+                    200u16,
                     serde_json::json!({
                         "unchanged": false,
                         "applied": if forced_empty { Vec::<String>::new() } else { diff.0 },
@@ -771,23 +834,23 @@ impl Supervisor {
                         "workers": new_target,
                     }),
                     held_caller,
-                ))
+                )
             }
             Err(e) => {
                 if let Some(store) = &self.store {
                     let _ = store.revert_pending().await;
                 }
                 self.pending_doc = Some(prev_doc.clone());
-                if let Ok(Some(c)) = self
-                    .roll_slots(&prev_doc, &prev_cfg, prev_target, None, events_tx, events)
-                    .await
-                {
-                    self.wait_drain(c, Duration::from_secs(5), events).await;
-                }
+                // 回滚换代沿用 caller：调用方槽最后替换、held 返回给 run 循环——
+                // 先写响应再排空（曾因 caller=None 截断在途 HTTP 响应）。
+                let rollback_held = self
+                    .roll_slots(&prev_doc, &prev_cfg, prev_target, caller, events_tx, events)
+                    .await;
                 self.pending_doc = None;
-                Err((500, e))
+                (500, Value::String(e), rollback_held.ok().flatten())
             }
-        }
+        };
+        (status, body, held_out)
     }
 
     /// `_system/config` CRUD 的 supervisor 侧处理（Task 9）。返回 (data, held_caller)：
@@ -798,12 +861,15 @@ impl Supervisor {
         caller: Option<(usize, u32)>,
         events_tx: &mpsc::UnboundedSender<SupEvent>,
         events: &mut mpsc::UnboundedReceiver<SupEvent>,
-    ) -> Result<(Value, Option<WorkerSlot>), (u16, String)> {
+    ) -> (u16, Value, Option<WorkerSlot>) {
         match op {
             serve::reload::ConfigOp::Get => {
                 let red = crate::config_policy::redact_config(&self.doc).doc;
                 let pending = if let Some(store) = &self.store {
-                    store.snapshot().await.map_err(|e| (500u16, e))?.pending
+                    match store.snapshot().await {
+                        Ok(v) => v.pending,
+                        Err(e) => return (500, Value::String(e), None),
+                    }
                 } else {
                     Value::Null
                 };
@@ -827,7 +893,8 @@ impl Supervisor {
                         })
                     })
                     .collect();
-                Ok((
+                (
+                    200,
                     serde_json::json!({
                         "doc": red,
                         "pending": pending,
@@ -839,7 +906,7 @@ impl Supervisor {
                         "dsn_mode": self.dsn_mode,
                     }),
                     None,
-                ))
+                )
             }
             serve::reload::ConfigOp::Apply {
                 patch,
@@ -847,48 +914,94 @@ impl Supervisor {
                 force,
                 wait,
             } => {
+                // 掩码占位还原（Task 4 契约）：客户端回写含 `******` 的段（GET 脱敏
+                // 回文）时，仅 masked_paths 上的占位还原为库存原值，其余拒绝。
+                let masked = crate::config_policy::redact_config(&self.doc).masked_paths;
+                let mut restored = Vec::with_capacity(patch.len());
+                for (sec, val) in patch {
+                    match val {
+                        Some(v) if v.to_string().contains("******") => {
+                            let sec_paths: std::collections::BTreeSet<String> = masked
+                                .iter()
+                                .filter(|p| p.split('.').next() == Some(sec.as_str()))
+                                .cloned()
+                                .collect();
+                            // 段名包一层：restore 的 masked 路径带完整 `sec.key` 前缀。
+                            let stored_sec = self.doc.get(&sec).cloned().unwrap_or(Value::Null);
+                            let wrapped_in = serde_json::json!({ sec.clone(): v });
+                            let wrapped_stored = serde_json::json!({ sec.clone(): stored_sec });
+                            let r = match crate::config_policy::restore_masked_secrets(
+                                &wrapped_in,
+                                &wrapped_stored,
+                                &sec_paths,
+                            ) {
+                                Ok(v) => v,
+                                Err(e) => return (400, Value::String(e), None),
+                            };
+                            let restored_sec = r.get(&sec).cloned().unwrap_or(Value::Null);
+                            restored.push((sec, Some(restored_sec)));
+                        }
+                        other => restored.push((sec, other)),
+                    }
+                }
                 if !wait {
                     // `?wait=0`：仅 CAS 暂存（HTTP 层返 202），换代由后续 reload 触发
                     // （patch 为空的 POST 会合并 staged 段）或下一次 PUT 同步生效。
-                    let store = self
-                        .store
-                        .as_ref()
-                        .ok_or_else(|| (409u16, "staging requires DSN mode".to_string()))?;
-                    let ro = store
-                        .stage_sections(None, &patch, &actor)
-                        .await
-                        .map_err(|e| (409u16, e))?;
-                    return Ok((serde_json::json!({"staged": true, "rollout_id": ro}), None));
+                    let Some(store) = self.store.as_ref() else {
+                        return (409, Value::String("staging requires DSN mode".into()), None);
+                    };
+                    let ro = match store.stage_sections(None, &restored, &actor).await {
+                        Ok(v) => v,
+                        Err(e) => return (409, Value::String(e), None),
+                    };
+                    return (
+                        202,
+                        serde_json::json!({"staged": true, "rollout_id": ro}),
+                        None,
+                    );
                 }
-                self.apply_patch(patch, &actor, caller, force, events_tx, events)
+                self.apply_patch(restored, &actor, caller, force, events_tx, events)
                     .await
             }
             serve::reload::ConfigOp::Revert => {
-                if let Some(store) = &self.store {
-                    store.revert_pending().await.map_err(|e| (500u16, e))?;
+                if let Some(store) = &self.store
+                    && let Err(e) = store.revert_pending().await
+                {
+                    return (500, Value::String(e), None);
                 }
-                Ok((serde_json::json!({"reverted": true}), None))
+                (200, serde_json::json!({"reverted": true}), None)
             }
             serve::reload::ConfigOp::Rollback => {
-                let prev = self
-                    .previous_doc
-                    .clone()
-                    .ok_or_else(|| (409u16, "no previous doc to roll back to".to_string()))?;
-                let prev_cfg = cfg_from_doc(&prev, &self.config_dir, &self.args, self.dsn_mode)?;
+                let Some(prev) = self.previous_doc.clone() else {
+                    return (
+                        409,
+                        Value::String("no previous doc to roll back to".into()),
+                        None,
+                    );
+                };
+                let prev_cfg =
+                    match cfg_from_doc(&prev, &self.config_dir, &self.args, self.dsn_mode) {
+                        Ok(v) => v,
+                        Err((c, m)) => return (c, Value::String(m), None),
+                    };
                 let target = self.target_workers;
-                let held = self
+                let held = match self
                     .roll_slots(&prev, &prev_cfg, target, None, events_tx, events)
                     .await
-                    .map_err(|e| (500u16, e))?;
+                {
+                    Ok(v) => v,
+                    Err(e) => return (500, Value::String(e), None),
+                };
                 self.doc = prev;
                 self.reload_generation += 1;
-                Ok((
+                (
+                    200,
                     serde_json::json!({
                         "rolled_back": true,
                         "generation": self.reload_generation
                     }),
                     held,
-                ))
+                )
             }
         }
     }
@@ -936,10 +1049,8 @@ pub async fn run(args: ServeArgs) -> Result<(), String> {
     let mut sup = Supervisor::boot(args).await?;
     let (tx, mut rx) = mpsc::unbounded_channel();
     for i in 0..sup.target_workers {
-        sup.spawn_slot(i, &tx).await?;
-        sup.wait_ready(i, &mut rx, Duration::from_secs(60)).await?;
+        sup.respawn_slot(i, &tx, &mut rx).await?;
         if i == 0 {
-            sup.open_tasks(0).await;
             serve_cmd::daemon_ready::ok();
         }
     }
@@ -950,23 +1061,40 @@ pub async fn run(args: ServeArgs) -> Result<(), String> {
         std::process::id()
     );
     loop {
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_millis(100)) => {
-                continue;
+        tracing::debug!(pending = sup.pending_events.len(), "sup loop");
+        // 事件等待：pending 队列优先，否则阻塞 recv（与 ctrl_c 竞争）。tick 兜底
+        // 由 pending_exits 的消费点（循环尾）保证——事件到达时立刻处理。
+        let ev = if let Some(queued) = sup.pending_events.pop_front() {
+            Some(queued)
+        } else if tx.is_closed() {
+            break;
+        } else {
+            tokio::select! {
+                e = rx.recv() => e,
+                sig = tokio::signal::ctrl_c() => {
+                    let _ = sig;
+                    break;
+                }
+                // 2s tick 兜底：try_recv 的结果必须回到 ev（吞掉事件 = 事件黑洞）
+                _ = tokio::time::sleep(Duration::from_secs(2)) => rx.try_recv().ok(),
             }
-            sig = tokio::signal::ctrl_c() => {
-                let _ = sig;
-                break;
-            }
-            ev = async {
-                if let Some(queued) = sup.pending_applies.pop_front() { Some(queued) } else { rx.recv().await }
-            } => match ev {
+        };
+        {
+            let ev: Option<SupEvent> = ev;
+            match ev {
                 Some(SupEvent::WorkerExited { slot, pid }) => {
-                    let alive = sup.slots.get(slot).and_then(|s| s.as_ref()).is_some_and(|s| s.pid == pid);
+                    let alive = sup
+                        .slots
+                        .get(slot)
+                        .and_then(|s| s.as_ref())
+                        .is_some_and(|s| s.pid == pid);
                     if alive {
-                        if let Some(s) = sup.slots.get_mut(slot) { *s = None; }
+                        if let Some(s) = sup.slots.get_mut(slot) {
+                            *s = None;
+                        }
                         sup.spawn_slot(slot, &tx).await?;
-                        sup.wait_ready(slot, &mut rx, Duration::from_secs(60)).await?;
+                        sup.wait_ready(slot, &mut rx, Duration::from_secs(60))
+                            .await?;
                         if slot == 0 {
                             sup.open_tasks(0).await;
                         }
@@ -981,15 +1109,17 @@ pub async fn run(args: ServeArgs) -> Result<(), String> {
                     force,
                     writer,
                 }) => {
-                    let (status, body, held) =
-                        match sup.apply_patch(patch, &actor, Some((slot, pid)), force, &tx, &mut rx).await {
-                            Ok((v, held)) => (200, v, held),
-                            Err((code, msg)) => (code, serde_json::Value::String(msg), None),
-                        };
+                    let (status, body, held) = sup
+                        .apply_patch(patch, &actor, Some((slot, pid)), force, &tx, &mut rx)
+                        .await;
                     // 先回写 ApplyResp 并 flush，再排空调用方旧槽，避免 HTTP 响应被 Drain 截断。
                     let _ = write_frame(
                         &mut *writer.lock().await,
-                        &SupToWorker::ApplyResp { req_id, status, body },
+                        &SupToWorker::ApplyResp {
+                            req_id,
+                            status,
+                            body,
+                        },
                     )
                     .await;
                     if let Some(c) = held {
@@ -1004,16 +1134,16 @@ pub async fn run(args: ServeArgs) -> Result<(), String> {
                     op,
                     writer,
                 }) => {
-                    let (status, body, held) =
-                        match sup.handle_config_op(op, Some((slot, pid)), &tx, &mut rx).await {
-                            Ok((v, held)) => (200u16, v, held),
-                            Err((code, msg)) => {
-                                (code, serde_json::Value::String(msg), None)
-                            }
-                        };
+                    let (status, body, held) = sup
+                        .handle_config_op(op, Some((slot, pid)), &tx, &mut rx)
+                        .await;
                     let _ = write_frame(
                         &mut *writer.lock().await,
-                        &SupToWorker::ConfigResp { req_id, status, body },
+                        &SupToWorker::ConfigResp {
+                            req_id,
+                            status,
+                            body,
+                        },
                     )
                     .await;
                     if let Some(c) = held {
@@ -1021,7 +1151,11 @@ pub async fn run(args: ServeArgs) -> Result<(), String> {
                         sup.wait_drain(c, timeout, &mut rx).await;
                     }
                 }
-                Some(SupEvent::TasksCall { req_id, req, writer }) => {
+                Some(SupEvent::TasksCall {
+                    req_id,
+                    req,
+                    writer,
+                }) => {
                     // 非 Leader 的 /tasks* 转发：登记原路信息 → 0 号槽本地执行。
                     let relay_id = sup.tasks_relay_next;
                     sup.tasks_relay_next += 1;
@@ -1083,12 +1217,7 @@ pub async fn run(args: ServeArgs) -> Result<(), String> {
                 if let Some(s) = sup.slots.get_mut(slot) {
                     *s = None;
                 }
-                sup.spawn_slot(slot, &tx).await?;
-                sup.wait_ready(slot, &mut rx, Duration::from_secs(60))
-                    .await?;
-                if slot == 0 {
-                    sup.open_tasks(0).await;
-                }
+                sup.respawn_slot(slot, &tx, &mut rx).await?;
             }
         }
     }

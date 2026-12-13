@@ -378,6 +378,42 @@ async fn handle_config(
 
     match *req.method() {
         Method::GET => {
+            // 认证门禁（Task 10 契约）：匿名（即使 anonymous_paths 命中）→ 401；
+            // auth 未配 → 回环放行（v1 运维兼容）。
+            match rs.auth_guard() {
+                Some(g) => {
+                    let authz = req
+                        .headers()
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok());
+                    let vr = g.verify("/_system/config", "GET", authz, Some(&headers_json(&req)));
+                    match vr {
+                        Ok(Some(_)) => {}
+                        Ok(None) => {
+                            return envelope_status(
+                                StatusCode::UNAUTHORIZED,
+                                401,
+                                "authentication required",
+                            );
+                        }
+                        Err(msg) => {
+                            return (StatusCode::UNAUTHORIZED, Json(Value::String(msg)))
+                                .into_response();
+                        }
+                    }
+                }
+                None => {
+                    if !is_loopback(addr) {
+                        return (
+                            StatusCode::FORBIDDEN,
+                            Json(Value::String(
+                                "reload_api requires loopback or auth".to_string(),
+                            )),
+                        )
+                            .into_response();
+                    }
+                }
+            }
             // DSN 模式 + 通道就绪 → supervisor 全量摘要（脱敏 doc + 元数据）；
             // 否则保持 v1 本地摘要（YAML 单进程语义）。
             if rs.dsn_mode() && rs.config_channel_ready().await {

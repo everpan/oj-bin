@@ -4320,11 +4320,13 @@ version = "0.2.0"
 dependencies = [
  "async-trait",
  "axum",
+ "base64 0.23.1",
  "clap",
  "deno_core",
  "deno_error",
  "flate2",
  "futures-util",
+ "hmac 0.12.1",
  "jsonwebtoken 11.0.0",
  "libc",
  "oj-plugin-ffi",
