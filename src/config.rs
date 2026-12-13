@@ -1759,6 +1759,9 @@ pub fn known_top_level_keys() -> &'static [&'static str] {
         "mgmt",
         "predict",
         "vector",
+        "http_sso",
+        "db_export",
+        "db_import",
     ]
 }
 

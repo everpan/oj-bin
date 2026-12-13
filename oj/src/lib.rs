@@ -16,6 +16,7 @@ pub mod app;
 pub mod args;
 pub mod build_cmd;
 pub mod checks;
+pub mod config_policy;
 pub mod config_store;
 pub mod exec_cmd;
 pub mod exec_ext;
