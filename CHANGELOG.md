@@ -16,6 +16,14 @@
 
 详见 `docs/devkit/README.md`「版本同步要求」。
 
+## v0.2.0（未打标签）
+
+**表配置管理（`--config` DSN + `_system/config` CRUD + 父子进程热换代）**：
+
+- 版本推进至 `0.2.0`；分阶段交付 `--config <DSN>` 表配置源、superadmin 鉴权的
+  `_system/config` CRUD 与跨平台 supervisor/worker 零停机滚动换代（详见
+  `docs/superpowers/specs/2026-11-11-table-config-overlay-design.md`）。
+
 ## v0.1.159
 
 **评审收口修复（v0.1.148..HEAD 高优评审 8 项）**：
