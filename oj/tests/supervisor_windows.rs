@@ -53,19 +53,38 @@ async fn wait_http(port: u16, deadline: Duration) -> serde_json::Value {
 }
 
 fn child_pids(parent: u32) -> Vec<u32> {
-    let out = Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-Command",
-            &format!("(Get-CimInstance Win32_Process -Filter 'ParentProcessId={parent}').ProcessId -join ','"),
-        ])
-        .output()
-        .unwrap();
-    String::from_utf8_lossy(&out.stdout)
-        .trim()
-        .split(',')
-        .filter_map(|s| s.trim().parse().ok())
-        .collect()
+    use std::mem::{size_of, zeroed};
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+
+    // 直接读内核进程快照：避免每 100ms 起 PowerShell 调 WMI（高负载下 Get-CimInstance
+    // 偶发空结果/失败，且原实现丢弃 stderr 会把查询失败误报为无子进程 []）。
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        assert!(
+            snap != INVALID_HANDLE_VALUE,
+            "CreateToolhelp32Snapshot: {}",
+            std::io::Error::last_os_error()
+        );
+        let mut entry: PROCESSENTRY32W = zeroed();
+        entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        let mut out = Vec::new();
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                if entry.th32ParentProcessID == parent {
+                    out.push(entry.th32ProcessID);
+                }
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+        out
+    }
 }
 
 fn write_fixture(dir: &Path, port: u16, workers: usize, mark: &str) {
