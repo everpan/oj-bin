@@ -204,6 +204,7 @@ mod tests {
     async fn server_missing_config_returns_one() {
         let code = run_command(Command::Serve(oj::args::ServeArgs {
             config: Some("no-such-config.yaml".into()),
+            config_dir: None,
             base: None,
             api_path: None,
             module_root: None,

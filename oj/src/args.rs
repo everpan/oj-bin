@@ -11,6 +11,8 @@ use clap::{Parser, Subcommand};
 #[derive(Debug, Clone, Default)]
 pub struct ServeArgs {
     pub config: Option<String>,
+    /// `--config-dir`：DSN 配置模式下覆盖 `OJ_CONFIG_DIR` 与 CWD 的配置基准目录。
+    pub config_dir: Option<std::path::PathBuf>,
     /// None → 用 config 的 server.base（默认 /v1/api）。
     pub base: Option<String>,
     /// 后端 API 目录（src 源码树或 oj build 产物 dist），相对 CWD；模式按目录内容
@@ -363,6 +365,9 @@ enum Commands {
         /// 未找到用内置默认值——纯静态 serve / 无后端 exec 等场景无需配置）
         #[arg(short, long)]
         config: Option<String>,
+        /// DSN 配置模式下的配置基准目录（优先于 OJ_CONFIG_DIR 与 CWD）
+        #[arg(long = "config-dir")]
+        config_dir: Option<std::path::PathBuf>,
         /// API 基础路由前缀；缺省用 config 的 server.base（默认 /v1/api）
         #[arg(short, long)]
         base: Option<String>,
@@ -759,6 +764,7 @@ fn to_command(cli: Cli) -> Command {
     match cli.command {
         Commands::Serve {
             config,
+            config_dir,
             base,
             api_path,
             module_root,
@@ -769,6 +775,7 @@ fn to_command(cli: Cli) -> Command {
             daemon,
         } => Command::Serve(ServeArgs {
             config,
+            config_dir,
             base,
             api_path,
             module_root,

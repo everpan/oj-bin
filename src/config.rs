@@ -337,6 +337,15 @@ pub struct ServerCfg {
     /// 裸 JSON-RPC 2.0 端点：缺省 disabled。与 mcp 解耦的独立门。
     #[serde(default)]
     pub rpc: RpcCfg,
+    /// 多 worker 进程数（v0.2.0）：1 = 单 worker（默认）；0 = `available_parallelism()`。
+    #[serde(default = "default_worker_processes")]
+    pub worker_processes: usize,
+    /// 旧 worker 优雅停机上限（秒，v0.2.0）：滚动换代 / 停机时等待在途请求排空。
+    #[serde(default = "default_drain_timeout")]
+    pub drain_timeout: u64,
+    /// 单次滚动换代全局超时（秒，v0.2.0）：超时返回 `202 + rollout_id` 后台继续。
+    #[serde(default = "default_rollout_timeout")]
+    pub rollout_timeout: u64,
 }
 
 /// 站点级 CSP 调整（v0.1.148，REQ-G，见 ServerCfg.content_security_policy）。
@@ -385,6 +394,9 @@ impl Default for ServerCfg {
             reload_api: false,
             mcp: None,
             rpc: RpcCfg::default(),
+            worker_processes: default_worker_processes(),
+            drain_timeout: default_drain_timeout(),
+            rollout_timeout: default_rollout_timeout(),
         }
     }
 }
@@ -414,6 +426,17 @@ impl ServerCfg {
     /// 证书校验无任何开关——config 或 CLI 都无法绕过。
     pub fn cert_paths_configured(&self) -> bool {
         !self.public_key_path.trim().is_empty() && !self.certificate_path.trim().is_empty()
+    }
+
+    /// `worker_processes: 0` 解析为可用并行度（至少 1）。
+    pub fn effective_worker_processes(&self) -> usize {
+        if self.worker_processes == 0 {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+        } else {
+            self.worker_processes
+        }
     }
 }
 
@@ -1768,50 +1791,13 @@ pub struct LoadedConfig {
 pub fn load_with_extra(path: &Path, dir: &Path) -> Result<LoadedConfig, String> {
     let text =
         std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    // 密封值解密发生在 **Value 层**（`Config::deserialize` 之前）：ldap/plugins/kafkas
-    // 是不透明 Value，类型层够不着其中的 `bind_pw`；在树上递归替换则全段覆盖且
-    // schema 零改动。配置里没有 `ENC[...]` 时完全不碰密钥路径（旧配置逐字节不变）。
-    let mut value: serde_yaml::Value =
+    let value: serde_yaml::Value =
         serde_yaml::from_str(&text).map_err(|e| format!("parse {}: {e}", path.display()))?;
-    let plain;
-    let final_text = if crate::secret::has_sealed(&value) {
-        let cfg_path = value
-            .get("secrets")
-            .and_then(|s| s.get("private_key_path"))
-            .and_then(|v| v.as_str());
-        let key = crate::secret::load_private_key(cfg_path, dir).map_err(|e| {
-            format!(
-                "{}: config has ENC[...] sealed values but {e}",
-                path.display()
-            )
-        })?;
-        crate::secret::decrypt_tree(&mut value, &key)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        // 解密后**回经文本**再反序列化，而不是 `from_value`：serde_yaml 的 `from_str`
-        // 会把裸标量按字面量读成字符串（`vars: {PORT: 3000}` → `"3000"`，该段依赖此
-        // 行为），而 `from_value` 对 `Value::Number` 直接报 "invalid type: integer"。
-        // 走文本才能与未加密路径逐字节同行为。
-        plain = serde_yaml::to_string(&value)
-            .map_err(|e| format!("{}: re-serialize after decrypt: {e}", path.display()))?;
-        &plain
-    } else {
-        &text
-    };
-    // 旧站点键检测（v0.1.58 规则 3）：解密后 Value 树、typed 反序列化之前——
-    // `ServerCfg` 无 deny_unknown_fields，typed 层拦不住已删除的旧键（静默忽略）。
-    detect_legacy_server_keys(&value).map_err(|e| format!("{}: {e}", path.display()))?;
-    let config: Config =
-        serde_yaml::from_str(final_text).map_err(|e| format!("parse {}: {e}", path.display()))?;
-    // mounts 结构校验（v0.1.58 规则 1/2）：空串 / api+web 双写 / 同类重复 / spa 约束。
-    validate_mounts(&config.mounts).map_err(|e| format!("{}: {e}", path.display()))?;
-    // 两-pass 的 second pass：同一（解密后）Value 树得**全量**顶层 mapping 的 JSON 形
-    //（已知 + 未知段；段值保持 YAML 类型化形态，数字仍是数字——与 typed Config 的裸标量
-    // 读串行为分层，互不影响）。全量语义是 spec 裁定：插件自报 config key 可撞宿主已知
-    // 段名（config: "redis"），查找面必须含已知段（评审 H2）。
-    let top = serde_json::to_value(&value)
-        .map_err(|e| format!("{}: top sections: {e}", path.display()))?;
-    Ok(LoadedConfig { config, top })
+    load_cfg_from_doc(&value, dir, &path.display().to_string())
 }
+
+mod source;
+pub use source::{ConfigSource, load_cfg_from_doc, resolve_config_source};
 
 /// 配置搜索（v0.1.57）：显式 `-c` > CWD 逐级向上找 config.yaml > `$HOME/.oj/config.yaml`。
 /// explicit Some 且文件缺失 → Err；自动搜索未命中 → Ok(None)（调用方回落内置默认 Config）。
@@ -1898,6 +1884,18 @@ fn default_js_heap_limit_bytes() -> u64 {
 /// 注：不可复用 `oj::schema::default_true` —— 那会出现 `only-js` 反向依赖 `oj`。
 fn default_true() -> bool {
     true
+}
+
+fn default_worker_processes() -> usize {
+    1
+}
+
+fn default_drain_timeout() -> u64 {
+    30
+}
+
+fn default_rollout_timeout() -> u64 {
+    60
 }
 
 #[cfg(test)]

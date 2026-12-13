@@ -400,17 +400,32 @@ pub fn parse_public_key(pem: &str) -> Result<PubKey, String> {
 /// 非 URL 形态（裸密码、token）整串替换；不带 `@` 的 URL 说明里面没有凭据，原样返回
 /// （`sqlite://path` 这类路径不是秘密）。
 pub fn redact(s: &str) -> String {
-    let Some(after_scheme) = s.split_once("://").map(|(_, r)| r) else {
-        return "***".into();
+    let masked = match s.split_once("://") {
+        Some((scheme, after_scheme)) => match after_scheme.find('@') {
+            Some(at) => format!("{scheme}://***@{}", &after_scheme[at + 1..]),
+            None => s.to_string(),
+        },
+        None => return "***".into(),
     };
-    match after_scheme.find('@') {
-        Some(at) => format!(
-            "{}://***@{}",
-            &s[..s.len() - after_scheme.len() - 3],
-            &after_scheme[at + 1..]
-        ),
-        None => s.to_string(),
-    }
+    // URL query 中仍可能携带 password/token 等参数（日志二次脱敏兜底）。
+    let Some((base, query)) = masked.split_once('?') else {
+        return masked;
+    };
+    let redacted_q: Vec<String> = query
+        .split('&')
+        .map(|kv| match kv.split_once('=') {
+            Some((k, _)) if is_sensitive_query_key(k) => format!("{k}=***"),
+            _ => kv.to_string(),
+        })
+        .collect();
+    format!("{base}?{}", redacted_q.join("&"))
+}
+
+fn is_sensitive_query_key(k: &str) -> bool {
+    matches!(
+        k.to_ascii_lowercase().as_str(),
+        "password" | "passwd" | "pwd" | "secret" | "token" | "access_token" | "api_key" | "apikey"
+    )
 }
 
 /// 系统随机数：`getrandom`（已在依赖里）填充缓冲区。用于 X25519 密钥种子与 GCM nonce。
@@ -722,6 +737,20 @@ mod tests {
         assert_eq!(redact("sqlite://db.sqlite"), "sqlite://db.sqlite");
         // 非 URL 形态（裸密码/token）整串打码。
         assert_eq!(redact("hunter2"), "***");
+    }
+
+    #[test]
+    fn given_url_with_query_password_when_redact_then_query_secret_masked() {
+        // Given: DSN userinfo 已脱敏但 query 仍带 password / token
+        let dsn = "mysql://***@127.0.0.1:3306/app?password=hunter2&charset=utf8&token=t1";
+        // When: 二次脱敏（防 query 凭据泄漏）
+        let out = redact(dsn);
+        // Then: query 中的敏感值打码，非敏感参数保留
+        assert!(!out.contains("hunter2"), "{out}");
+        assert!(!out.contains("t1"), "{out}");
+        assert!(out.contains("password=***"), "{out}");
+        assert!(out.contains("token=***"), "{out}");
+        assert!(out.contains("charset=utf8"), "{out}");
     }
 
     /// 私钥三通道：`OJ_SECRET_KEY`（内联 PEM）> `OJ_SECRET_KEY_FILE`（文件）>

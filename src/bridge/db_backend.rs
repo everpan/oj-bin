@@ -83,6 +83,10 @@ impl DbBackendRegistry {
     pub fn backend_names(&self) -> Vec<&str> {
         self.backends.iter().map(|b| b.name()).collect()
     }
+    /// 自省：已注册的全部 DSN scheme 前缀（`--config` DSN 判定用）。
+    pub fn schemes(&self) -> Vec<String> {
+        self.backends.iter().flat_map(|b| b.schemes()).collect()
+    }
 }
 
 pub struct SqliteBackend;
