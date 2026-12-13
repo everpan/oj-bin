@@ -1,3 +1,781 @@
 //! 父子进程监督者（v0.2.0）：插件无关的 listener 持有者、全局写锁与多槽位滚动换代。
 
 pub mod ipc;
+#[cfg(unix)]
+pub mod unix;
+
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
+#[cfg(unix)]
+use std::os::unix::io::FromRawFd;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use only_js::bridge::DbBackendRegistry;
+use only_js::config::{
+    Config, ConfigSource, LoadedConfig, load_cfg_from_doc, load_with_extra, resolve_config_source,
+};
+use serde_json::Value;
+use tokio::io::WriteHalf;
+use tokio::sync::{Mutex, mpsc};
+
+use crate::args::ServeArgs;
+use crate::config_store::ConfigStore;
+use crate::serve_cmd;
+use ipc::{SupToWorker, WorkerToSup, read_frame, write_frame};
+
+pub fn should_supervise(config: Option<&str>, config_dir: Option<&Path>) -> Result<bool, String> {
+    let src = resolve_config_source_for_boot(config, config_dir)?;
+    if std::env::var("OJ_SUPERVISOR").as_deref() == Ok("off") {
+        if matches!(src, Some(ConfigSource::Dsn { .. })) {
+            return Err(
+                "OJ_SUPERVISOR=off is only supported in YAML mode (DSN requires supervisor)".into(),
+            );
+        }
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+fn resolve_config_source_for_boot(
+    config: Option<&str>,
+    config_dir: Option<&Path>,
+) -> Result<Option<ConfigSource>, String> {
+    match config {
+        Some(raw) => resolve_config_source(raw, config_dir).map(Some),
+        None => Ok(None),
+    }
+}
+
+#[cfg(unix)]
+struct WorkerSlot {
+    pid: u32,
+    generation: u64,
+    writer: Arc<Mutex<WriteHalf<tokio::net::UnixStream>>>,
+}
+
+#[cfg(unix)]
+enum SupEvent {
+    WorkerReady {
+        slot: usize,
+        generation: u64,
+    },
+    WorkerTasksStopped {
+        slot: usize,
+    },
+    WorkerExited {
+        slot: usize,
+        pid: u32,
+    },
+    Apply {
+        slot: usize,
+        pid: u32,
+        req_id: u64,
+        patch: Vec<(String, Option<Value>)>,
+        actor: String,
+        writer: Arc<Mutex<WriteHalf<tokio::net::UnixStream>>>,
+    },
+}
+
+#[cfg(unix)]
+pub struct Supervisor {
+    args: ServeArgs,
+    config_dir: PathBuf,
+    store: Option<ConfigStore>,
+    dsn_mode: bool,
+    doc: Value,
+    cfg: Config,
+    listener: tokio::net::TcpListener,
+    target_workers: usize,
+    slots: Vec<Option<WorkerSlot>>,
+    generation: u64,
+    pub global_lock: Arc<Mutex<()>>,
+    pub previous_doc: Option<Value>,
+    pending_doc: Option<Value>,
+    pending_exits: Vec<(usize, u32)>,
+    pending_applies: std::collections::VecDeque<SupEvent>,
+}
+
+#[cfg(unix)]
+impl Supervisor {
+    async fn boot(args: ServeArgs) -> Result<Self, String> {
+        let source = match args.config.as_deref() {
+            Some(raw) => resolve_config_source(raw, args.config_dir.as_deref())?,
+            None => {
+                let path = only_js::config::find_path(None)?
+                    .ok_or_else(|| "no config.yaml found for supervisor boot".to_string())?;
+                ConfigSource::File(path)
+            }
+        };
+        let dsn_mode = matches!(source, ConfigSource::Dsn { .. });
+        let (store, doc, config_dir) = match source {
+            ConfigSource::File(path) => {
+                let dir = serve_cmd::config_dir_of(&path);
+                let LoadedConfig { top, .. } =
+                    load_with_extra(&path, &dir).map_err(|e| format!("load yaml: {e}"))?;
+                (None, top, dir)
+            }
+            ConfigSource::Dsn { url, config_dir } => {
+                let registry = DbBackendRegistry::builtin();
+                let store = ConfigStore::connect(&registry, &url, &config_dir).await?;
+                if let Err(e) = store.load_active_doc().await {
+                    if e.contains("no such table") {
+                        store.ensure_schema().await?;
+                    } else {
+                        return Err(e);
+                    }
+                }
+                let active = store.load_active_doc().await?;
+                let doc = match active {
+                    Some(d) => d,
+                    None => {
+                        let default_yaml = config_dir.join("config.yaml");
+                        let imported = if default_yaml.is_file() {
+                            load_with_extra(&default_yaml, &config_dir)
+                                .map_err(|e| format!("load {}: {e}", default_yaml.display()))?
+                        } else {
+                            let (_, top, _) = serve_cmd::load_cfg(None, false)
+                                .map_err(|e| format!("locate default config.yaml: {e}"))?;
+                            LoadedConfig {
+                                config: Config::default(),
+                                top,
+                            }
+                        };
+                        store.import_if_empty(&imported.top, None, "init").await?;
+                        imported.top
+                    }
+                };
+                (Some(store), doc, config_dir)
+            }
+        };
+        let yaml: serde_yaml::Value =
+            serde_json::from_value(doc.clone()).map_err(|e| format!("doc to yaml: {e}"))?;
+        let mut cfg = load_cfg_from_doc(&yaml, &config_dir, "supervisor")?.config;
+        serve_cmd::fold_cli_mounts(&mut cfg, &args)?;
+        if let Some(p) = args.cert_path.clone() {
+            cfg.server.certificate_path = p;
+        }
+        if let Some(p) = args.key_path.clone() {
+            cfg.server.public_key_path = p;
+        }
+        if dsn_mode {
+            cfg.server.reload_api = true;
+        }
+        serve_cmd::admission_gate(&cfg)?;
+        let addr = format!("{}:{}", cfg.server.host, cfg.server.port)
+            .parse::<std::net::SocketAddr>()
+            .map_err(|e| format!("invalid listen addr: {e}"))?;
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .map_err(|e| format!("bind {addr}: {e}"))?;
+        let target_workers = cfg.server.effective_worker_processes();
+        unix::init_subreaper();
+        Ok(Self {
+            args,
+            config_dir,
+            store,
+            dsn_mode,
+            doc,
+            cfg,
+            listener,
+            target_workers,
+            slots: Vec::new(),
+            generation: 0,
+            global_lock: Arc::new(Mutex::new(())),
+            previous_doc: None,
+            pending_doc: None,
+            pending_exits: Vec::new(),
+            pending_applies: std::collections::VecDeque::new(),
+        })
+    }
+
+    async fn spawn_slot(
+        &mut self,
+        slot: usize,
+        events: &mpsc::UnboundedSender<SupEvent>,
+    ) -> Result<(), String> {
+        let mut pair = [0i32; 2];
+        if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, pair.as_mut_ptr()) } == -1
+        {
+            return Err(format!("socketpair: {}", std::io::Error::last_os_error()));
+        }
+        let (parent_fd, child_fd) = (pair[0], pair[1]);
+        for fd in pair {
+            unix::set_cloexec(fd, true).map_err(|e| format!("cloexec: {e}"))?;
+        }
+        let child = unix::spawn_worker(&self.args, self.listener.as_raw_fd(), child_fd)
+            .map_err(|e| format!("spawn worker {slot}: {e}"))?;
+        unsafe { libc::close(child_fd) };
+        let pid = child.id().expect("spawned child pid");
+        let std_stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(parent_fd) };
+        let stream = unix::to_std_stream(std_stream).map_err(|e| format!("ctrl stream: {e}"))?;
+        let mut stream = stream;
+        self.generation += 1;
+        let generation = self.generation;
+        let init_doc = self.pending_doc.as_ref().unwrap_or(&self.doc);
+        unix::send_init(
+            &mut stream,
+            self.listener.as_raw_fd(),
+            slot,
+            generation,
+            self.dsn_mode,
+            &self.config_dir,
+            init_doc,
+        )
+        .await
+        .map_err(|e| format!("send init to slot {slot}: {e}"))?;
+        let (mut rd, wr) = tokio::io::split(stream);
+        let writer = Arc::new(Mutex::new(wr));
+
+        let mut child = child;
+        let tx_exit = events.clone();
+        tokio::spawn(async move {
+            let status = child.wait().await;
+            let _ = status;
+            let _ = tx_exit.send(SupEvent::WorkerExited { slot, pid });
+        });
+        let tx_rd = events.clone();
+        let rd_writer = writer.clone();
+        tokio::spawn(async move {
+            loop {
+                let frame = read_frame::<_, WorkerToSup>(&mut rd).await;
+                match frame {
+                    Ok(WorkerToSup::Ready { generation }) => {
+                        let _ = tx_rd.send(SupEvent::WorkerReady { slot, generation });
+                    }
+                    Ok(WorkerToSup::TasksStopped) => {
+                        let _ = tx_rd.send(SupEvent::WorkerTasksStopped { slot });
+                    }
+                    Ok(WorkerToSup::Apply {
+                        req_id,
+                        patch,
+                        actor,
+                    }) => {
+                        let _ = tx_rd.send(SupEvent::Apply {
+                            slot,
+                            pid,
+                            req_id,
+                            patch,
+                            actor,
+                            writer: rd_writer.clone(),
+                        });
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        });
+        while self.slots.len() <= slot {
+            self.slots.push(None);
+        }
+        self.slots[slot] = Some(WorkerSlot {
+            pid,
+            generation,
+            writer,
+        });
+        Ok(())
+    }
+
+    async fn wait_ready(
+        &mut self,
+        slot: usize,
+        events: &mut mpsc::UnboundedReceiver<SupEvent>,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let expected_gen = self.slots[slot].as_ref().map(|s| s.generation).unwrap_or(0);
+        let deadline = tokio::time::sleep(timeout);
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                _ = &mut deadline => return Err(format!("slot {slot} not Ready within {timeout:?}")),
+                ev = events.recv() => match ev {
+                    Some(SupEvent::WorkerReady { slot: s, generation }) if s == slot && generation == expected_gen => return Ok(()),
+                    Some(SupEvent::WorkerExited { slot: s, .. }) if s == slot => return Err(format!("slot {slot} exited before Ready")),
+                    Some(ev @ SupEvent::Apply { .. }) => self.pending_applies.push_back(ev),
+                    Some(_) => {}
+                    None => return Err("event channel closed".into()),
+                }
+            }
+        }
+    }
+
+    async fn stop_tasks(&mut self, slot: usize, events: &mut mpsc::UnboundedReceiver<SupEvent>) {
+        let Some(old) = self.slots.get(slot).and_then(|s| s.as_ref()) else {
+            return;
+        };
+        let pid = old.pid;
+        let _ = write_frame(&mut *old.writer.lock().await, &SupToWorker::StopTasks).await;
+        let deadline = tokio::time::sleep(Duration::from_secs(10));
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                _ = &mut deadline => break,
+                ev = events.recv() => match ev {
+                    Some(SupEvent::WorkerTasksStopped { slot: s }) if s == slot => break,
+                    Some(SupEvent::WorkerExited { slot: s, pid: p }) if s == slot && p == pid => break,
+                    Some(ev @ SupEvent::Apply { .. }) => self.pending_applies.push_back(ev),
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+        }
+        if let Some(cur) = self.slots.get(slot).and_then(|s| s.as_ref())
+            && cur.pid == pid
+        {
+            let _ = write_frame(&mut *cur.writer.lock().await, &SupToWorker::OpenTasks).await;
+        }
+    }
+
+    async fn wait_drain(
+        &mut self,
+        old: WorkerSlot,
+        timeout: Duration,
+        events: &mut mpsc::UnboundedReceiver<SupEvent>,
+    ) {
+        let pid = old.pid;
+        let _ = write_frame(&mut *old.writer.lock().await, &SupToWorker::Drain).await;
+        let deadline = tokio::time::sleep(timeout);
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                _ = &mut deadline => {
+                    unix::kill_group(pid);
+                    break;
+                }
+                ev = events.recv() => match ev {
+                    Some(SupEvent::WorkerExited { pid: p, .. }) if p == pid => break,
+                    Some(ev @ SupEvent::Apply { .. }) => self.pending_applies.push_back(ev),
+                    Some(SupEvent::WorkerExited { slot: s, pid: p }) => {
+                        if self.slots.get(s).and_then(|x| x.as_ref()).is_some_and(|x| x.pid == p) {
+                            self.pending_exits.push((s, p));
+                        }
+                    }
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+        }
+    }
+
+    async fn open_tasks(&self, slot: usize) {
+        if let Some(s0) = self.slots.get(slot).and_then(|s| s.as_ref()) {
+            let _ = write_frame(&mut *s0.writer.lock().await, &SupToWorker::OpenTasks).await;
+        }
+    }
+
+    /// N+1 滚动换代：先替换 0 号槽（停任务闸 → 新槽 Ready 放闸 → 排空旧槽），再逐槽替换 HTTP 槽位，
+    /// 最后扩缩容。任意时刻至多 1 个旧槽排空，存活 worker ≤ N+1。
+    async fn roll_slots(
+        &mut self,
+        candidate: &Value,
+        next_cfg: &Config,
+        new_target: usize,
+        caller: Option<(usize, u32)>,
+        events_tx: &mpsc::UnboundedSender<SupEvent>,
+        events: &mut mpsc::UnboundedReceiver<SupEvent>,
+    ) -> Result<Option<WorkerSlot>, String> {
+        self.pending_doc = Some(candidate.clone());
+        let result = self
+            .roll_slots_inner(next_cfg, new_target, caller, events_tx, events)
+            .await;
+        self.pending_doc = None;
+        result
+    }
+
+    async fn roll_slots_inner(
+        &mut self,
+        next_cfg: &Config,
+        new_target: usize,
+        caller: Option<(usize, u32)>,
+        events_tx: &mpsc::UnboundedSender<SupEvent>,
+        events: &mut mpsc::UnboundedReceiver<SupEvent>,
+    ) -> Result<Option<WorkerSlot>, String> {
+        let old_target = self.target_workers;
+        let mut held_caller: Option<WorkerSlot> = None;
+        let drain_timeout = Duration::from_secs(next_cfg.server.drain_timeout);
+        let ready_timeout = Duration::from_secs(next_cfg.server.rollout_timeout);
+
+        // 1. 0 号 Leader 槽：先关任务闸，再拉新槽，新槽放闸后排空旧槽（若为调用方槽则延后）
+        if let Some(old0) = self.slots.first_mut().and_then(|s| s.take()) {
+            let mut slot0 = Some(old0);
+            self.stop_tasks(0, events).await;
+            let mut spawned = false;
+            for attempt in 1..=3 {
+                match self.spawn_slot(0, events_tx).await {
+                    Ok(()) => match self.wait_ready(0, events, ready_timeout).await {
+                        Ok(()) => {
+                            spawned = true;
+                            break;
+                        }
+                        Err(e) => tracing::warn!(attempt, "slot 0 ready failed: {e}"),
+                    },
+                    Err(e) => tracing::warn!(attempt, "slot 0 spawn failed: {e}"),
+                }
+            }
+            if !spawned {
+                if let Some(new) = self.slots[0].take() {
+                    self.wait_drain(new, Duration::from_secs(5), events).await;
+                }
+                self.slots[0] = slot0.take();
+                self.open_tasks(0).await;
+                return Err("slot 0 failed to restart after 3 attempts".into());
+            }
+            self.open_tasks(0).await;
+            if let Some(old) = slot0.take() {
+                if caller == Some((0, old.pid)) {
+                    held_caller = Some(old);
+                } else {
+                    self.wait_drain(old, drain_timeout, events).await;
+                }
+            }
+        } else {
+            self.spawn_slot(0, events_tx).await?;
+            self.wait_ready(0, events, ready_timeout).await?;
+            self.open_tasks(0).await;
+        }
+
+        // 2. 扩容：先补齐新增槽位
+        for slot in old_target..new_target {
+            self.spawn_slot(slot, events_tx).await?;
+            self.wait_ready(slot, events, ready_timeout).await?;
+        }
+
+        // 3. 逐槽替换剩余 HTTP 槽（调用方槽排最后，先拉新槽 Ready，再排空旧槽，存活 ≤ N+1）
+        let common = old_target.min(new_target);
+        let mut order: Vec<usize> = (1..common).collect();
+        if let Some((cs, _)) = caller
+            && cs > 0
+            && cs < common
+        {
+            order.retain(|s| *s != cs);
+            order.push(cs);
+        }
+        for slot in order {
+            let old = self.slots[slot].take();
+            let mut replaced = false;
+            for attempt in 1..=3 {
+                match self.spawn_slot(slot, events_tx).await {
+                    Ok(()) => match self.wait_ready(slot, events, ready_timeout).await {
+                        Ok(()) => {
+                            replaced = true;
+                            break;
+                        }
+                        Err(e) => tracing::warn!(slot, attempt, "slot ready failed: {e}"),
+                    },
+                    Err(e) => tracing::warn!(slot, attempt, "slot spawn failed: {e}"),
+                }
+            }
+            if !replaced {
+                if let Some(new) = self.slots[slot].take() {
+                    self.wait_drain(new, Duration::from_secs(5), events).await;
+                }
+                self.slots[slot] = old;
+                return Err(format!("slot {slot} failed to restart after 3 attempts"));
+            }
+            if let Some(prev) = old {
+                if caller == Some((slot, prev.pid)) {
+                    held_caller = Some(prev);
+                } else {
+                    self.wait_drain(prev, drain_timeout, events).await;
+                }
+            }
+        }
+
+        // 4. 缩容：排空多余槽位
+        for slot in (new_target..old_target).rev() {
+            if let Some(prev) = self.slots[slot].take() {
+                if caller == Some((slot, prev.pid)) {
+                    held_caller = Some(prev);
+                } else {
+                    self.wait_drain(prev, drain_timeout, events).await;
+                }
+            }
+        }
+        self.slots.truncate(new_target);
+        Ok(held_caller)
+    }
+
+    /// 全局写锁 + 段白名单 + CAS 暂存 → 滚动换代 → 提交；失败回滚已替换槽位。
+    async fn apply_patch(
+        &mut self,
+        patch: Vec<(String, Option<Value>)>,
+        actor: &str,
+        caller: Option<(usize, u32)>,
+        events_tx: &mpsc::UnboundedSender<SupEvent>,
+        events: &mut mpsc::UnboundedReceiver<SupEvent>,
+    ) -> Result<(Value, Option<WorkerSlot>), (u16, String)> {
+        let lock = self.global_lock.clone();
+        let _guard = lock
+            .try_lock()
+            .map_err(|_| (409, "config rollout in progress".into()))?;
+        let (candidate, next_cfg) = if self.dsn_mode {
+            let dsn_section = self.args.config.as_deref();
+            build_candidate_doc(&self.doc, &patch, &self.config_dir, dsn_section)
+                .map_err(|e| (400, e))?
+        } else {
+            let yaml_path = self.config_dir.join("config.yaml");
+            let LoadedConfig { top, .. } = load_with_extra(&yaml_path, &self.config_dir)
+                .map_err(|e| (400, format!("reload yaml: {e}")))?;
+            let y: serde_yaml::Value =
+                serde_json::from_value(top.clone()).map_err(|e| (500, e.to_string()))?;
+            let mut c = load_cfg_from_doc(&y, &self.config_dir, "reload")
+                .map_err(|e| (400, e))?
+                .config;
+            serve_cmd::fold_cli_mounts(&mut c, &self.args).map_err(|e| (400, e))?;
+            (top, c)
+        };
+        if !self.dsn_mode {
+            serve_cmd::admission_gate(&next_cfg).map_err(|e| (400, e))?;
+        }
+        let new_target = next_cfg.server.effective_worker_processes();
+        let rollout_id = if let Some(store) = &self.store {
+            Some(
+                store
+                    .stage_sections(None, &patch, actor)
+                    .await
+                    .map_err(|e| (409, e))?,
+            )
+        } else {
+            None
+        };
+        let prev_doc = self.doc.clone();
+        let prev_cfg = cfg_from_doc(&prev_doc, &self.config_dir, &self.args, self.dsn_mode)?;
+        let prev_target = self.target_workers;
+        match self
+            .roll_slots(&candidate, &next_cfg, new_target, caller, events_tx, events)
+            .await
+        {
+            Ok(held_caller) => {
+                if let (Some(store), Some(ro)) = (&self.store, &rollout_id) {
+                    store.commit_rollout(ro).await.map_err(|e| (500, e))?;
+                }
+                for slot in self.slots.iter().flatten() {
+                    let _ = write_frame(
+                        &mut *slot.writer.lock().await,
+                        &SupToWorker::Commit {
+                            value_doc: candidate.clone(),
+                            pending_cleared: true,
+                        },
+                    )
+                    .await;
+                }
+                self.previous_doc = Some(prev_doc);
+                self.doc = candidate;
+                self.cfg = next_cfg;
+                self.target_workers = new_target;
+                Ok((
+                    serde_json::json!({
+                        "applied": true,
+                        "rollout_complete": true,
+                        "rollout_id": rollout_id,
+                        "workers": new_target,
+                    }),
+                    held_caller,
+                ))
+            }
+            Err(e) => {
+                if let Some(store) = &self.store {
+                    let _ = store.revert_pending().await;
+                }
+                self.pending_doc = Some(prev_doc.clone());
+                if let Ok(Some(c)) = self
+                    .roll_slots(&prev_doc, &prev_cfg, prev_target, None, events_tx, events)
+                    .await
+                {
+                    self.wait_drain(c, Duration::from_secs(5), events).await;
+                }
+                self.pending_doc = None;
+                Err((500, e))
+            }
+        }
+    }
+
+    async fn shutdown_all(&mut self) {
+        let drain = Duration::from_secs(self.cfg.server.drain_timeout);
+        let deadline = tokio::time::Instant::now() + drain;
+        let mut writers = Vec::new();
+        for slot in self.slots.iter().flatten() {
+            let w = slot.writer.clone();
+            let pid = slot.pid;
+            writers.push((w, pid));
+        }
+        for (w, _) in &writers {
+            let _ = write_frame(&mut *w.lock().await, &SupToWorker::Drain).await;
+        }
+        tokio::time::sleep_until(deadline).await;
+        for (_, pid) in writers {
+            unix::kill_group(pid);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn cfg_from_doc(
+    doc: &Value,
+    config_dir: &Path,
+    args: &ServeArgs,
+    dsn_mode: bool,
+) -> Result<Config, (u16, String)> {
+    let y: serde_yaml::Value =
+        serde_json::from_value(doc.clone()).map_err(|e| (500, e.to_string()))?;
+    let mut c = load_cfg_from_doc(&y, config_dir, "rollback")
+        .map_err(|e| (400, e))?
+        .config;
+    serve_cmd::fold_cli_mounts(&mut c, args).map_err(|e| (400, e))?;
+    if dsn_mode {
+        c.server.reload_api = true;
+    }
+    Ok(c)
+}
+
+#[cfg(unix)]
+pub async fn run(args: ServeArgs) -> Result<(), String> {
+    let mut sup = Supervisor::boot(args).await?;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    for i in 0..sup.target_workers {
+        sup.spawn_slot(i, &tx).await?;
+        sup.wait_ready(i, &mut rx, Duration::from_secs(60)).await?;
+        if i == 0 {
+            sup.open_tasks(0).await;
+            serve_cmd::daemon_ready::ok();
+        }
+    }
+    let bound = sup.listener.local_addr().map_err(|e| e.to_string())?;
+    println!(
+        "oj serve listening on http://{bound} (workers={}, supervisor pid={})",
+        sup.target_workers,
+        std::process::id()
+    );
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                continue;
+            }
+            sig = tokio::signal::ctrl_c() => {
+                let _ = sig;
+                break;
+            }
+            ev = async {
+                if let Some(queued) = sup.pending_applies.pop_front() { Some(queued) } else { rx.recv().await }
+            } => match ev {
+                Some(SupEvent::WorkerExited { slot, pid }) => {
+                    let alive = sup.slots.get(slot).and_then(|s| s.as_ref()).is_some_and(|s| s.pid == pid);
+                    if alive {
+                        if let Some(s) = sup.slots.get_mut(slot) { *s = None; }
+                        sup.spawn_slot(slot, &tx).await?;
+                        sup.wait_ready(slot, &mut rx, Duration::from_secs(60)).await?;
+                        if slot == 0 {
+                            sup.open_tasks(0).await;
+                        }
+                    }
+                }
+                Some(SupEvent::Apply {
+                    slot,
+                    pid,
+                    req_id,
+                    patch,
+                    actor,
+                    writer,
+                }) => {
+                    let (status, body, held) =
+                        match sup.apply_patch(patch, &actor, Some((slot, pid)), &tx, &mut rx).await {
+                            Ok((v, held)) => (200, v, held),
+                            Err((code, msg)) => (code, serde_json::Value::String(msg), None),
+                        };
+                    // 先回写 ApplyResp 并 flush，再排空调用方旧槽，避免 HTTP 响应被 Drain 截断。
+                    let _ = write_frame(
+                        &mut *writer.lock().await,
+                        &SupToWorker::ApplyResp { req_id, status, body },
+                    )
+                    .await;
+                    if let Some(c) = held {
+                        let timeout = Duration::from_secs(sup.cfg.server.drain_timeout);
+                        sup.wait_drain(c, timeout, &mut rx).await;
+                    }
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+        let exits = std::mem::take(&mut sup.pending_exits);
+        for (slot, pid) in exits {
+            if sup
+                .slots
+                .get(slot)
+                .and_then(|s| s.as_ref())
+                .is_some_and(|s| s.pid == pid)
+            {
+                if let Some(s) = sup.slots.get_mut(slot) {
+                    *s = None;
+                }
+                sup.spawn_slot(slot, &tx).await?;
+                sup.wait_ready(slot, &mut rx, Duration::from_secs(60))
+                    .await?;
+                if slot == 0 {
+                    sup.open_tasks(0).await;
+                }
+            }
+        }
+    }
+    sup.shutdown_all().await;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub async fn run(_args: ServeArgs) -> Result<(), String> {
+    Err("supervisor is not yet implemented on this platform".into())
+}
+
+/// 合并段补丁并做静态全量校验（锁外预检；禁改段与非法类型在此拦截，零 DB 写入）。
+pub fn build_candidate_doc(
+    base: &Value,
+    patch: &[(String, Option<Value>)],
+    config_dir: &Path,
+    config_dsn_section: Option<&str>,
+) -> Result<(Value, Config), String> {
+    let mut candidate = base.clone();
+    let obj = candidate
+        .as_object_mut()
+        .ok_or_else(|| "base config doc must be an object".to_string())?;
+    for (sec, val) in patch {
+        crate::config_policy::validate_writable_section(sec, config_dsn_section)?;
+        match val {
+            Some(v) => {
+                obj.insert(sec.clone(), v.clone());
+            }
+            None => {
+                obj.remove(sec);
+            }
+        }
+    }
+    let yaml: serde_yaml::Value =
+        serde_json::from_value(candidate.clone()).map_err(|e| format!("candidate to yaml: {e}"))?;
+    let cfg = load_cfg_from_doc(&yaml, config_dir, "candidate")?.config;
+    Ok((candidate, cfg))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn given_forbidden_or_invalid_patch_when_build_candidate_then_rejected_without_mutating_base() {
+        // Given: 已生效文档与禁改段 / 非法类型补丁
+        let base = serde_json::json!({"vars": {"A": "1"}});
+        let bad_sec = vec![("mounts".into(), Some(serde_json::json!([])))];
+        let bad_val = vec![(
+            "server".into(),
+            Some(serde_json::json!({"port": "not-a-port"})),
+        )];
+        let reset_vars = vec![("vars".into(), None)];
+
+        // When / Then: 禁改段与非法类型拒绝，base 不变；墓碑移除该段
+        assert!(build_candidate_doc(&base, &bad_sec, Path::new("."), None).is_err());
+        assert!(build_candidate_doc(&base, &bad_val, Path::new("."), None).is_err());
+        let (next, cfg) = build_candidate_doc(&base, &reset_vars, Path::new("."), None).unwrap();
+        assert_eq!(base, serde_json::json!({"vars": {"A": "1"}}));
+        assert_eq!(next, serde_json::json!({}));
+        assert!(cfg.vars.is_empty());
+    }
+}

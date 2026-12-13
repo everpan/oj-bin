@@ -37,3 +37,4 @@ pub mod supervisor;
 pub mod tasks;
 pub mod test_cmd;
 pub mod test_ext;
+pub mod worker;

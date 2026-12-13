@@ -1,0 +1,308 @@
+//! v0.2.0 Unix supervisor 多 worker 与稳态崩溃自愈 BDD 子进程测试。
+
+#![cfg(unix)]
+
+use std::path::Path;
+use std::process::{Child, Command};
+use std::time::{Duration, Instant};
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn write_yaml_config(
+    dir: &Path,
+    port: u16,
+    workers: usize,
+    mark: &str,
+    api_dir: &Path,
+    db_path: &Path,
+) -> std::io::Result<()> {
+    let now = serve::test_support::now_secs();
+    let mut server = only_js::config::ServerCfg {
+        host: "127.0.0.1".into(),
+        port,
+        reload_api: true,
+        worker_processes: workers,
+        pool_size: 2,
+        ..Default::default()
+    };
+    serve::test_support::write_cert_into(&mut server, dir, now.saturating_sub(3600), now + 86_400);
+    let yaml = format!(
+        "server:\n  host: 127.0.0.1\n  port: {port}\n  reload_api: true\n  worker_processes: {workers}\n  pool_size: 2\n  timeout: 30s\n  max_upload_bytes: 1048576\n  logs_max_m: 10\n  logs_keep_files: 2\n  public_key_path: {}\n  certificate_path: {}\ndb:\n  default: {}\nvars:\n  MARK: {mark}\nmounts:\n  - prefix: /v1/api\n    api: {}\n",
+        server.public_key_path,
+        server.certificate_path,
+        oj_plugin_ffi::path_util::sqlite_file_dsn(db_path),
+        api_dir.display()
+    );
+    std::fs::write(dir.join("config.yaml"), yaml)
+}
+
+fn write_ping_module(api_root: &Path) {
+    let api = api_root.join("ping");
+    std::fs::create_dir_all(&api).unwrap();
+    std::fs::write(
+        api.join("manifest.yaml"),
+        "name: ping\ndesc: test module\nversion: 0.1.0\n",
+    )
+    .unwrap();
+    std::fs::write(
+        api.join("api.ts"),
+        "function get() { json.ok({ mark: vars.get('MARK') ?? 'none' }); }\nexport default { get };\n",
+    )
+    .unwrap();
+}
+
+struct TmpDir(std::path::PathBuf);
+impl TmpDir {
+    fn new(tag: &str) -> Self {
+        let p = std::env::temp_dir().join(format!("oj-sup-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+}
+impl Drop for TmpDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Guard(Child);
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn child_pids(parent: u32) -> Vec<u32> {
+    let out = Command::new("pgrep")
+        .arg("-P")
+        .arg(parent.to_string())
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.trim().parse().ok())
+        .collect()
+}
+
+async fn wait_http(port: u16, deadline: Duration) -> serde_json::Value {
+    let url = format!("http://127.0.0.1:{port}/v1/api/ping/");
+    let client = reqwest::Client::new();
+    let start = Instant::now();
+    loop {
+        if let Ok(resp) = client.get(&url).send().await
+            && resp.status().is_success()
+        {
+            return resp.json().await.unwrap();
+        }
+        assert!(
+            start.elapsed() < deadline,
+            "HTTP {url} not ready before deadline"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn given_worker_processes_3_when_sigkill_one_slot_then_only_that_slot_respawns() {
+    // Given: SQLite DSN 配置源，空表首启从 config_dir/config.yaml 导入，worker_processes=3
+    let tmp = TmpDir::new("respawn");
+    let api = tmp.0.join("api/ping");
+    std::fs::create_dir_all(&api).unwrap();
+    std::fs::write(
+        api.join("manifest.yaml"),
+        "name: ping\ndesc: test module\nversion: 0.1.0\n",
+    )
+    .unwrap();
+    std::fs::write(
+        api.join("api.ts"),
+        "function get() { json.ok({ mark: vars.get('MARK') ?? 'none' }); }\nexport default { get };\n",
+    )
+    .unwrap();
+    let mut server = only_js::config::ServerCfg {
+        host: "127.0.0.1".into(),
+        port: free_port(),
+        reload_api: true,
+        worker_processes: 3,
+        pool_size: 2,
+        ..Default::default()
+    };
+    let now = serve::test_support::now_secs();
+    serve::test_support::write_cert_into(
+        &mut server,
+        &tmp.0,
+        now.saturating_sub(3600),
+        now + 86_400,
+    );
+    // ServerCfg 无 Serialize，用 YAML 模板拼装
+    let yaml = format!(
+        "server:\n  host: 127.0.0.1\n  port: {}\n  reload_api: true\n  worker_processes: 3\n  pool_size: 2\n  timeout: 30s\n  max_upload_bytes: 1048576\n  logs_max_m: 10\n  logs_keep_files: 2\n  public_key_path: {}\n  certificate_path: {}\ndb:\n  default: {}\nvars:\n  MARK: v1\nmounts:\n  - prefix: /v1/api\n    api: {}\n",
+        server.port,
+        server.public_key_path,
+        server.certificate_path,
+        oj_plugin_ffi::path_util::sqlite_file_dsn(&tmp.0.join("app.db")),
+        tmp.0.join("api").display()
+    );
+    std::fs::write(tmp.0.join("config.yaml"), yaml).unwrap();
+
+    // When: 以 DSN 启动 `oj serve` 并等待 3 个 worker 全部就位
+    let mut child = Guard(
+        Command::new(env!("CARGO_BIN_EXE_oj"))
+            .arg("serve")
+            .arg("-c")
+            .arg(format!("sqlite://{}", tmp.0.join("cfg.db").display()))
+            .arg("--api-path")
+            .arg(tmp.0.join("api"))
+            .env("OJ_CONFIG_DIR", &tmp.0)
+            .spawn()
+            .unwrap(),
+    );
+    let sup_pid = child.0.id();
+    let body = wait_http(server.port, Duration::from_secs(30)).await;
+    assert_eq!(body["data"]["mark"], "v1");
+
+    let start = Instant::now();
+    let initial = loop {
+        let pids = child_pids(sup_pid);
+        if pids.len() == 3 {
+            break pids;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "expected 3 workers, got {pids:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+
+    // And: 强杀其中一个非 0 号槽位
+    let victim = *initial.last().unwrap();
+    unsafe { libc::kill(victim as i32, libc::SIGKILL) };
+
+    // Then: 仅补员一个新 PID，HTTP 全程可服务，且 _oj_config 已建表
+    let start = Instant::now();
+    loop {
+        let pids = child_pids(sup_pid);
+        if pids.len() == 3 && !pids.contains(&victim) {
+            assert!(pids.iter().any(|p| initial.contains(p)));
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "worker not respawned: {pids:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let after = wait_http(server.port, Duration::from_secs(5)).await;
+    assert_eq!(after["data"]["mark"], "v1");
+    assert!(Path::new(&tmp.0.join("cfg.db")).exists());
+
+    // When: 停机 supervisor
+    let _ = child.0.kill();
+    let _ = child.0.wait();
+    let start = Instant::now();
+    while !child_pids(sup_pid).is_empty() {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "orphan workers left"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn given_yaml_mode_with_supervisor_when_apply_zero_config_then_slots_roll_with_zero_dropped_requests()
+ {
+    // Given: YAML 文件 + 默认 supervisor 模式，2 个 worker 运行 MARK=v1
+    let tmp = TmpDir::new("roll");
+    let api_root = tmp.0.join("api");
+    write_ping_module(&api_root);
+    let port = free_port();
+    write_yaml_config(&tmp.0, port, 2, "v1", &api_root, &tmp.0.join("app.db")).unwrap();
+    let child = Guard(
+        Command::new(env!("CARGO_BIN_EXE_oj"))
+            .arg("serve")
+            .arg("-c")
+            .arg(tmp.0.join("config.yaml"))
+            .arg("--api-path")
+            .arg(&api_root)
+            .spawn()
+            .unwrap(),
+    );
+    let sup_pid = child.0.id();
+    let client = reqwest::Client::new();
+    let url = format!("http://127.0.0.1:{port}/v1/api/ping/");
+    assert_eq!(
+        wait_http(port, Duration::from_secs(30)).await["data"]["mark"],
+        "v1"
+    );
+    let start = Instant::now();
+    let old_pids = loop {
+        let p = child_pids(sup_pid);
+        if p.len() == 2 {
+            break p;
+        }
+        assert!(start.elapsed() < Duration::from_secs(15));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+
+    // And: 后台连续请求探针
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let probe_client = client.clone();
+    let probe = tokio::spawn(async move {
+        let mut dropped = 0usize;
+        while !*stop_rx.borrow() {
+            match probe_client.get(&url).send().await {
+                Ok(r) if r.status().is_success() => {}
+                _ => dropped += 1,
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        dropped
+    });
+
+    // When: 修改 config.yaml 后触发 _system/config?force=1 滚动换代
+    write_yaml_config(&tmp.0, port, 2, "v2", &api_root, &tmp.0.join("app.db")).unwrap();
+    let resp = client
+        .post(format!(
+            "http://127.0.0.1:{port}/v1/api/_system/config?force=1"
+        ))
+        .body("")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        200,
+        "rollout failed: {:?}",
+        resp.text().await
+    );
+
+    // Then: 滚动期间零丢请求，新 worker 全部生效 v2
+    let start = Instant::now();
+    loop {
+        let now_pids = child_pids(sup_pid);
+        if now_pids.len() == 2 && now_pids.iter().all(|p| !old_pids.contains(p)) {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "slots did not roll"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let body = wait_http(port, Duration::from_secs(5)).await;
+    assert_eq!(body["data"]["mark"], "v2");
+    stop_tx.send(true).unwrap();
+    assert_eq!(
+        probe.await.unwrap(),
+        0,
+        "requests dropped during rolling handoff"
+    );
+}

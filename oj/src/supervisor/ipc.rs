@@ -28,10 +28,24 @@ pub enum WorkerToSup {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SupToWorker {
+    Init {
+        listen_fd: i32,
+        worker_index: usize,
+        generation: u64,
+        dsn_mode: bool,
+        config_dir: String,
+        top: Value,
+    },
     OpenTasks,
+    StopTasks,
     Commit {
         value_doc: Value,
         pending_cleared: bool,
+    },
+    ApplyResp {
+        req_id: u64,
+        status: u16,
+        body: Value,
     },
     Drain,
     QueryMetaResp(Value),

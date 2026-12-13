@@ -35,8 +35,8 @@
 
 | Phase | Scope | Status | Deliverable |
 |---|---|---|---|
-| **Phase 1** | v0.2.0 bump + `--config` DSN + `_oj_config` store + redaction | In Progress | Tasks 1–4 merged; `oj serve -c sqlite://...` boots from table |
-| **Phase 2** | Supervisor/worker split + N+1 rolling handoff + Windows + `oj config init/export` | Pending | Tasks 5–8 merged; zero-downtime reload & multi-worker |
+| **Phase 1** | v0.2.0 bump + `--config` DSN + `_oj_config` store + redaction | Complete | Tasks 1–4 merged; `ConfigStore` + `config_policy` + `config/source.rs` green |
+| **Phase 2** | Supervisor/worker split + N+1 rolling handoff + Windows + `oj config init/export` | In Progress | Tasks 5–8 merged; zero-downtime reload & multi-worker |
 | **Phase 3** | `_system/config` CRUD + superadmin + BDD e2e + release docs | Pending | Tasks 9–11 merged; v0.2.0 release gates green |
 
 *Each phase ends with a written phase summary in the session (completed tasks, test evidence, known gaps) before starting the next phase.*
@@ -308,27 +308,27 @@ unix@vip.qq.com ai"
     - Rolling update: replace slot 0 (close task gate → wait `TasksStopped` [10s bound, skip wait if slot 0 crashed] → `OpenTasks` on new slot → drain old slot up to `drain_timeout`), then remaining HTTP slots. Spawn new slots first on scale-up; drain excess on scale-down. At most 1 old slot draining at a time; total live workers ≤ N+1.
     - Commit `value_json` via `rollout_id` CAS only after all target slots `Ready`; then `Commit` to caller slot → `200 OK`. On slot failure (3 retries) roll replaced slots back to `value_json` and return `500`; on `rollout_timeout` or `?wait=0` return `202 + rollout_id`.
 
-- [ ] **Step 1: Write failing BDD subprocess tests**
+- [x] **Step 1: Write failing BDD subprocess tests**
 
 Create `oj/tests/supervisor_unix.rs` (using `std::process::Command` with `env!("CARGO_BIN_EXE_oj")` and temp SQLite DSN):
 - `given_worker_processes_3_when_sigkill_one_slot_then_only_that_slot_respawns`
 - `given_yaml_mode_with_supervisor_when_apply_zero_config_then_slots_roll_with_zero_dropped_requests`
 
-- [ ] **Step 2: Run tests to verify they fail**
+- [x] **Step 2: Run tests to verify they fail**
 
 Run: `set -o pipefail && cargo test --release -p oj --test supervisor_unix 2>&1 | tail -30`
 Expected: FAIL (supervisor entry not wired).
 
-- [ ] **Step 3: Implement Unix supervisor and wire `serve_cmd`**
+- [x] **Step 3: Implement Unix supervisor and wire `serve_cmd`**
 
 Keep supervisor plugin-free: on startup it connects `ConfigStore` directly (loading only the single DB plugin needed for the DSN if not builtin), imports from default `config.yaml` if empty, binds listener(s), spawns workers, waits for first generation `Ready` before signaling `daemon_ready::ok()`. Implement global write lock + CAS staging + rollback.
 
-- [ ] **Step 4: Run tests to verify they pass**
+- [x] **Step 4: Run tests to verify they pass**
 
 Run: `set -o pipefail && cargo test --release -p oj --test supervisor_unix 2>&1 | tail -20`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add oj/src/supervisor/ oj/src/serve_cmd.rs oj/tests/supervisor_unix.rs

@@ -30,7 +30,7 @@ pub const DEFAULT_API_PREFIX: &str = "/v1/api";
 /// `--app-path` 裸 `d` → upsert `{prefix: "/", web: d}`（按 CWD 预绝对化）、
 /// `prefix=dir` → 同 prefix 条目替换否则追加。`-b` 无 `--api-path` → Err
 /// （裸 -b 在挂载模型下无处附着，静默忽略等于部署假配置）。
-fn fold_cli_mounts(cfg: &mut Config, a: &ServeArgs) -> Result<(), String> {
+pub(crate) fn fold_cli_mounts(cfg: &mut Config, a: &ServeArgs) -> Result<(), String> {
     if a.api_path.is_some() && a.module_root.is_some() {
         return Err(
             "--module-root and --api-path are mutually exclusive (both mean the source tree root)"
@@ -96,29 +96,44 @@ pub async fn run(a: ServeArgs) -> Result<(), String> {
 }
 
 async fn run_inner(a: ServeArgs) -> Result<(), String> {
-    let t_run = std::time::Instant::now();
-    let (mut cfg, top, config_dir) = load_cfg(a.config.as_deref(), true)?;
-    // CLI 挂载折叠：--api-path / --module-root / --app-path 全部 upsert 进 cfg.mounts
-    // （CLI 优先）。
-    fold_cli_mounts(&mut cfg, &a)?;
-    // 模块索引（`--module-root`）：装配期一次发现，贯穿 StableState / 路由 / 迁移 / 种子。
-    let module_index: Option<Arc<ModuleIndex>> = match a.module_root.as_deref() {
-        None => None,
+    if crate::worker::is_supervised_worker() {
+        return crate::worker::run_worker(a).await;
+    }
+    if crate::supervisor::should_supervise(a.config.as_deref(), a.config_dir.as_deref())? {
+        return crate::supervisor::run(a).await;
+    }
+    run_legacy(a).await
+}
+
+/// v0.2.0 统一父子进程监督者入口（DSN 强制；YAML 默认开启，`OJ_SUPERVISOR=off` 回退单进程）。
+pub(crate) fn resolve_module_index(a: &ServeArgs) -> Result<Option<Arc<ModuleIndex>>, String> {
+    match a.module_root.as_deref() {
+        None => Ok(None),
         Some(mr) => {
             let root = PathBuf::from(absolutize_cwd(
                 &std::env::current_dir().map_err(|e| format!("resolve --module-root: {e}"))?,
                 mr,
             ));
-            // 产物树（release）没有「模块根」概念——静默忽略会让下游以为生效了。
             if is_release(&root) {
                 return Err(format!(
                     "--module-root is a source-tree option: {} is a release tree (contains manifests.yaml) — point it at the src tree, or drop --module-root",
                     root.display()
                 ));
             }
-            Some(Arc::new(only_js::bridge::resolve_roots(&root, true, None)?))
+            Ok(Some(Arc::new(only_js::bridge::resolve_roots(
+                &root, true, None,
+            )?)))
         }
-    };
+    }
+}
+
+async fn run_legacy(a: ServeArgs) -> Result<(), String> {
+    let t_run = std::time::Instant::now();
+    let (mut cfg, top, config_dir) = load_cfg(a.config.as_deref(), true)?;
+    // CLI 挂载折叠：--api-path / --module-root / --app-path 全部 upsert 进 cfg.mounts
+    // （CLI 优先）。
+    fold_cli_mounts(&mut cfg, &a)?;
+    let module_index = resolve_module_index(&a)?;
     if let Some(p) = a.cert_path.clone() {
         cfg.server.certificate_path = p;
     }
@@ -1020,7 +1035,7 @@ fn wait_daemon_ready_inner(rx: libc::c_int, timeout: std::time::Duration) -> Dae
 /// 写——服务器运行期错误不得再回传，那时父进程早退出了）；env 缺省（非 daemon 子进程）
 /// 时全部 no-op。
 #[cfg(unix)]
-mod daemon_ready {
+pub(crate) mod daemon_ready {
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1062,7 +1077,7 @@ mod daemon_ready {
 
 /// 非 unix：无就绪管道（windows daemon 化未接回传），全部 no-op。
 #[cfg(not(unix))]
-mod daemon_ready {
+pub(crate) mod daemon_ready {
     pub fn init_from_env() {}
     pub fn ok() {}
     pub fn fail(_msg: &str) {}
@@ -1393,7 +1408,7 @@ fn search_api_dir(config_dir: &Path) -> Option<PathBuf> {
 
 /// server 准入门（v0.1.58 规则 5）：mounts（config + CLI 折叠后）为空 → Err 提示。
 /// 目录存在性不在此判——装配期 resolve_mounts 统一 fail-fast（含 prefix/条目序号）。
-fn admission_gate(cfg: &Config) -> Result<(), String> {
+pub(crate) fn admission_gate(cfg: &Config) -> Result<(), String> {
     if cfg.mounts.is_empty() {
         return Err(
             "no mounts configured — add a top-level `mounts:` entry (one line = one URL \
@@ -1405,7 +1420,7 @@ fn admission_gate(cfg: &Config) -> Result<(), String> {
 }
 
 /// 相对路径按 `base`（CWD）绝对化；绝对路径原样。供 CLI `--app-path` 使用。
-fn absolutize_cwd(base: &Path, p: &str) -> String {
+pub(crate) fn absolutize_cwd(base: &Path, p: &str) -> String {
     let path = Path::new(p);
     if path.is_absolute() {
         p.to_owned()
@@ -1523,7 +1538,7 @@ pub async fn start(
 
 /// config 文件的父目录（即 project_root）。bare 文件名（`parent()==""`）回落当前目录，
 /// 避免 config_dir 为空 → `canonicalize("")` 失败 → project_root 钳制静默失效。
-fn config_dir_of(config_path: &Path) -> PathBuf {
+pub(crate) fn config_dir_of(config_path: &Path) -> PathBuf {
     config_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
