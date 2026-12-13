@@ -6,7 +6,33 @@
 
 ## 提供的后端轴
 
-`auth`
+`auth`（`oj_plugin_entry!(init, auth => &VTABLE)`）。
+
+## 设计与架构
+
+- **前置守卫管线**：`serve/` 在路由命中后、进入 JS handler 前调用 `AuthGuardVtable::check`；通过则把 `{id, roles, claims}` 写入请求上下文（JS 侧 `http.user`），失败直接回 401。
+- **无状态验签**：进程级 `OnceLock<GuardCfg>` 单例（只认首次 init），零 db/kv 依赖；自定义 JWT claim 经 `#[serde(flatten)]` 平铺进顶层，透传到 `http.user.claims`（svc / scopes / act 等）。
+- **双提交 CSRF**：`cookie.enabled = true` 时按「匿名 → Bearer → cookie 会话」判定；非安全方法（非 GET/HEAD/OPTIONS）且命中 cookie 会话时，强制比对 `csrf_cookie` 与 `csrf_header`（小写比较），Bearer 命中的请求不查 CSRF。
+- **通配符双层语义**：`*` 恰好一段、`**` 跨任意深度；尾 `/*` 只命中一层，插件与 server 侧两份匹配实现逐字同义。
+
+```mermaid
+flowchart TD
+    REQ["HTTP 请求命中业务路由"] --> ANON{"命中 anonymous_paths？"}
+    ANON -- 是 --> PASS["放行（http.user 为空）"]
+    ANON -- 否 --> BEARER{"Authorization: Bearer ?"}
+    BEARER -- 有 --> V1["jsonwebtoken 验签 + exp 校验"]
+    BEARER -- 无 --> COOKIE{"auth.cookie.enabled<br/>且带会话 cookie？"}
+    V1 -- 失败 --> E401["401 missing or invalid bearer token"]
+    COOKIE -- 否 --> E401B["401 missing or invalid bearer token"]
+    COOKIE -- 是 --> V2["验签会话 JWT"]
+    V2 -- 失败 --> E401
+    V2 -- 成功 --> CSRF{"非安全方法？"}
+    CSRF -- 是 --> CMP["比对 csrf_cookie == csrf_header"]
+    CMP -- 不等 --> E401C["401 missing or invalid csrf token"]
+    CMP -- 相等 --> USER["注入 http.user"]
+    CSRF -- 否 --> USER
+    V1 -- 成功 --> USER
+```
 
 ## 配置
 
@@ -21,7 +47,7 @@
 
 JWT 声明：插件验签后回传 JS 的结构为 `{ id: claims.sub, roles: claims.roles, claims }`，即 `sub` 映射为 `id`，并带上 `roles` 与原始 `iat`/`exp`。
 
-字段权威定义见 [`../modules/02-config.md`](../modules/02-config.md) 的 `auth` 段。
+字段权威定义见 [`../../modules/02-config.md`](../../modules/02-config.md) 的 `auth` 段。
 
 ## 依赖与构建注意
 

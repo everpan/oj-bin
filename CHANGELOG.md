@@ -41,6 +41,21 @@
 - **FIX-8（sheet `engine_deferred` 暂存回收）**：inline `open` 遇引擎 off-loop 提前返回时
   立即删除暂存工作簿与目录，不再滞留 TMPDIR 等 1 小时孤儿清扫。
 
+**文档治理（插件文档归集）**：
+
+- **DOCS-1（目录迁移）**：`docs/plugins/` 整体迁入 `docs/devkit/plugins/`（随发行包
+  `devkit/` 一同交付），全仓活跃文档、CLI 帮助、代码注释与运行时报错文案中的旧路径同步更新。
+- **DOCS-2（补齐第一方插件文档）**：新增 `oj-db-mysql` / `oj-db-postgres` / `oj-kv-redis` /
+  `oj-blob-s3` / `oj-bus-kafka` / `oj-bus-rabbitmq` / `oj-es` / `oj-mail` / `oj-ldap` /
+  `oj-sheet-framework` 十篇插件文档，并给 `oj-auth` / `predict` / `jdbc` 补充 Mermaid
+  架构/时序图；每篇含设计/架构、配置、能力边界、可照抄应用示例与构建/测试要点。
+  `plugins/README.md` 重写为 13 个第一方 crate 的唯一总索引（含发现与装配规则速查）。
+- **DOCS-3（去重单一来源）**：`docs/api/06-db.md`..`13-ldap.md` 的「插件实现」节收敛为指向
+  `docs/devkit/plugins/` 的短指针；`api-manual.md` 的 `predict.run` 引擎契约/合规运维细节
+  指向 `plugins/predict.md`；`plugin-development.md` §5.1 骨架细节指向
+  `plugins/oj-sheet-framework.md`；精简 `docs/devkit/README.md` 手册索引单元格并新增
+  `plugins/` 入口行。
+
 **升级链路缺口修复（阶段 1 / P0，按四路评审修订的分阶段计划推进）**：
 
 - **UPG-04**：api.ts 跨路由 import 守卫前移至 `checks::run` 作为 S009，`oj build --check` 与

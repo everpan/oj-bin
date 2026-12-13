@@ -669,7 +669,7 @@ pub async fn op_predict_run(
         );
         return Err(super::db_error::structured_js_error(
             CODE_ENGINE,
-            "predict.run: engine did not echo the gateway ticket (contract violation; see docs/plugins/predict.md engine contract)".to_string(),
+            "predict.run: engine did not echo the gateway ticket (contract violation; see docs/devkit/plugins/predict.md engine contract)".to_string(),
             serde_json::json!({}),
         ));
     }

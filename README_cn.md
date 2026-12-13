@@ -296,7 +296,7 @@ cargo xtask smoke --bin bin/oj                  # 发布门禁（隐藏构建机
 | `docs/dev-guide.md` | 开发手册（含加新 op 的步骤） |
 | `docs/devkit/api-manual.md` | 业务开发手册（全局对象 API、场景、发布随包 devkit/） |
 | `docs/bridge.md` | JS 全局对象与模块对照 |
-| `docs/plugins/plugin-development.md` | 插件架构与开发 |
+| `docs/devkit/plugins/plugin-development.md` | 插件架构与开发 |
 | `docs/testing.md` | 测试约定 |
 | `docs/ops-manual.md` | 运维 |
 | `docs/benchmarks.md` | 性能数据 |

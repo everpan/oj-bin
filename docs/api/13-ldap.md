@@ -122,38 +122,7 @@ type Entry = {
 
 ## 插件实现
 
-oj-ldap 是提供 `ldap` 泛型轴的 cdylib 插件（`kind=GENERIC`；v0.1.54 之前为类型化
-轴），底层 `ldap3`（纯 Rust tokio LDAP 客户端）。泛型轴声明
-`oj_plugin_entry!(init, config: "ldap", generic(ldap) => &LDAP_VT)`——不占 9 个
-类型化轴槽、零 ABI 变更；协议面与 vtable 形状见 `oj-plugin-ffi` 的
-`GenericVtable` / `AxisDecl`。
-
-泛型轴 JSON 协议（vtable: `call(op, args)`）：`args` 恒为位置参数 JSON 数组，末位
-可选 opts 对象；实例选单经 `opts.key`（缺省 `"default"`），未知 opts 键忽略。
-连接/协议/校验错误经 future Err 透传（JS 侧 reject）；`bind` 凭据被 LDAP 拒绝 =
-`false`，非错误。
-
-| op | args | opts | 结果 JSON |
-|----|------|------|-----------|
-| `bind` | `[dn, pw]` | `{key?}` | `true \| false` |
-| `search` | `[base]` | `{key?, scope?, filter?, attrs?, bindDn?, bindPw?}` | `[{dn, attrs:{k:[v]}, bin:{k:[base64]}}]` |
-| `search_paged` | `[base]` | 同上 + `{pageSize?}`（缺省 500，范围 1..=10000） | 同 `search` |
-| `whoami` | `[]` | `{key?}` | authzid 字符串 |
-| `compare` | `[dn, attr, val]` | `{key?}` | `true \| false` |
-
-依赖与构建注意：
-
-- `ldap3` 0.12.1，TLS 走 `tls-rustls-aws-lc-rs`（rustls 0.23 + aws-lc-rs，与框架同
-  provider，不引 ring / native-tls）。
-- init 时显式 `install_default` 装 aws-lc-rs CryptoProvider：本插件是独立 cdylib、
-  自带一份 rustls，宿主侧的 provider 不覆盖此 copy，不装则在 `ldaps://` /
-  `start_tls` 路径 panic。
-- 鉴权 `bind(dn, pw)` 的凭据绝不落到共享连接上（连接模型决定）。
-- 泛型轴名 `ldap` 撞类型化保留名——本插件只能配 v0.1.54+ 宿主（pre-kind 宿主按名
-  cast 会误解释 vtable；desc 已注明最低版本）。
-
-状态：v0.1.28 首版（类型化轴，`docs/ldap-integration.md` 记录）；v0.1.54 迁移泛型
-轴。随发行包发布。
+`ldap` 泛型轴由 [oj-ldap](../devkit/plugins/oj-ldap.md) cdylib 插件承载（底层 `ldap3`，v0.1.54 迁入泛型轴）。部署、配置与 TLS provider 注意见插件文档。
 
 ## 案例
 

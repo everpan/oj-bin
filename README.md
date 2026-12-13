@@ -326,7 +326,7 @@ Do not use `deno test`: the globals handlers rely on exist only in this bridge.
 | `docs/dev-guide.md` | Development manual (incl. how to add a new op) |
 | `docs/devkit/api-manual.md` | Business development manual (global-object API, scenarios; ships as `devkit/`) |
 | `docs/bridge.md` | JS globals ↔ modules map |
-| `docs/plugins/plugin-development.md` | Plugin architecture and development |
+| `docs/devkit/plugins/plugin-development.md` | Plugin architecture and development |
 | `docs/testing.md` | Testing conventions |
 | `docs/ops-manual.md` | Operations |
 | `docs/benchmarks.md` | Performance data |

@@ -591,7 +591,7 @@ fn usage() -> ! {
 
 /// REQ-A4 随包三件套（pinned；Apache-2.0 均允许再分发）。自备四件
 /// （Snowflake/Databricks/DuckDB/HeavyDB）不在此表——体积或上游废弃，指引见
-/// docs/plugins/jdbc.md 分发矩阵。升级行须同步改该矩阵并重跑 e2e_driver_smoke 腿。
+/// docs/devkit/plugins/jdbc.md 分发矩阵。升级行须同步改该矩阵并重跑 e2e_driver_smoke 腿。
 const JDBC_BUNDLED: &[(&str, &str)] = &[
     (
         "trino-jdbc-484.jar",
@@ -612,7 +612,7 @@ const JDBC_BUNDLED: &[(&str, &str)] = &[
 /// drivers 目录解析：显式 `--dir` 原样；缺省按发行布局
 /// `<bin>/plugins/<host-triple>/jdbc/drivers/`。注意：该目录只是**下载落位缺省**，
 /// 运行期 PluginLoader 只发现 `.so` 插件、不会自动扫它——sidecar 的 drivers_dir
-/// 仍须经 db 配置（`drivers_dir:`）显式指向（docs/plugins/jdbc.md 自备四步）。
+/// 仍须经 db 配置（`drivers_dir:`）显式指向（docs/devkit/plugins/jdbc.md 自备四步）。
 fn jdbc_drivers_dir(explicit: Option<&Path>) -> PathBuf {
     match explicit {
         Some(d) => d.to_path_buf(),
@@ -719,7 +719,7 @@ fn jdbc_drivers(explicit: Option<&Path>) -> Result<(), String> {
         println!("→ {} (sha1 ok)", dest.display());
     }
     println!(
-        "\n自备四件（不随包；坐标与指引见 docs/plugins/jdbc.md 分发矩阵）：\n  \
+        "\n自备四件（不随包；坐标与指引见 docs/devkit/plugins/jdbc.md 分发矩阵）：\n  \
          Snowflake  net.snowflake:snowflake-jdbc:4.4.1（99MB）\n  \
          Databricks com.databricks:databricks-jdbc:3.4.5（43MB，Java 11+）\n  \
          DuckDB     org.duckdb:duckdb_jdbc:2.0.1.0（81MB，离线可用）\n  \
@@ -803,7 +803,7 @@ mod tests {
     #[test]
     fn given_jdbc_bundled_table_when_iterated_then_three_pinned_jars() {
         // REQ-A4 随包三件套：pinned 字面量（Maven Central 检索实证 2026-11-24）。
-        // 升级任何一行必须同时改 docs/plugins/jdbc.md 矩阵表并重跑 smoke 腿。
+        // 升级任何一行必须同时改 docs/devkit/plugins/jdbc.md 矩阵表并重跑 smoke 腿。
         assert_eq!(
             JDBC_BUNDLED.len(),
             3,

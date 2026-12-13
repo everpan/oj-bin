@@ -38,6 +38,33 @@ const out = await predict.run({
 
 ## 网关三闸（全部宿主侧，插件不可绕过）
 
+```mermaid
+sequenceDiagram
+    participant JS as JS handler
+    participant GW as 宿主 bridge::predict（收编网关）
+    participant POL as config predict.policy
+    participant ENG as 泛型轴引擎（oj-predict / 自备）
+    JS->>GW: predict.run({ pql, dataScope, consent })
+    alt 引擎缺席
+        GW-->>JS: OJ_PREDICT_ENGINE（审计 denied reason=no_engine）
+    else 闸 1 dataScope 越界
+        GW->>POL: 校验 sources ⊆ allowed_sources
+        GW-->>JS: OJ_PREDICT_SCOPE + violations（审计 PREDICT_DENY）
+    else 闸 2 consent 无效/过期/scope 不足
+        GW->>POL: 校验 grant + not_after_ms + scopes
+        GW-->>JS: OJ_PREDICT_CONSENT（审计 PREDICT_DENY）
+    else 三闸通过
+        GW->>ENG: run({ pql, dataScope, ticket, deadlineMs })
+        alt 超时
+            GW->>ENG: cancel({ ticket })（≤1s 有界通知）
+            GW-->>JS: OJ_PREDICT_ENGINE（丢弃迟到结果，审计 cancelled_late）
+        else 正常回包
+            GW->>GW: 校验 ticket 原样回显 + 脱敏引擎错误
+            GW-->>JS: { result, trace }（审计 PREDICT_AUDIT ok）
+        end
+    end
+```
+
 | 闸 | 校验 | 失败形态 |
 |---|---|---|
 | dataScope | 声明源逐条对 `allowed_sources`（精确串，**区分大小写** / `db:<库名>.*` 尾通配）；**任一条越界 → 整体拒绝**（绝不裁剪放行），violations 点名全部越界项。`dataScope` 缺省或 `sources` 空数组 = 声明零触达、恒过（闸 2 照常） | `OJ_PREDICT_SCOPE`（`e.data.violations`）+ 审计 `PREDICT_DENY` reason=scope |

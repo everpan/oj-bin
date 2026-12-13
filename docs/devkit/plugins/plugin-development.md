@@ -6,7 +6,7 @@ v0.1.54 起任意自命名泛型轴）抽成**动态链接库**，宿主按平�
 **给谁读**：第三方插件作者。本手册覆盖从环境准备、生命周期、入口宏范式、轴选择、
 配置、错误约定、调试到发布与迁移的全流程，并附系统架构总览（§13，含架构图/启动
 时序图）与设计决策记录（§14：为什么是 cdylib + C-ABI FFI）。**新轴起手请直接拷贝
-[`tools/plugin-template`](../../tools/plugin-template/README.md)**（泛型轴骨架，命名/
+[`tools/plugin-template`](../../../tools/plugin-template/README.md)**（泛型轴骨架，命名/
 宏/配置/构建四契约齐全）。宿主侧装配语义见 `dev-guide.md` §13；配置写法见
 `user-manual.md` §3 与 devkit api-manual §10。
 
@@ -223,25 +223,11 @@ typed 通道多出的宿主校验层是安全纵深，迁泛型意味着校验�
 v0.1.157 起绑定层还强制 args 必须是单普通对象（否则 `invalid_request`）。
 
 为免每个 sheet 引擎重复实现门禁/信封/暂存，框架侧提供 rlib crate
-`plugins/oj-sheet-framework`（已入 workspace members）：
+`plugins/oj-sheet-framework`（不声明 `oj_plugin_entry!`）：框架持有 `SheetEngine` 注入 trait、
+`OPS` 词表门禁、内联限额（256 KiB / open 64 MiB）、§3.4 信封与 inline 字节暂存回收；
+下游插件实现引擎并 `register_engine(...)`。
 
-- **框架持有**（引擎无关）：`SheetEngine` 注入 trait、`OPS` 词表门禁、
-  `MAX_INLINE_ARGS`（256 KiB）/ `MAX_INLINE_OPEN_ARGS`（64 MiB）分档、§3.4 信封与
-  `requestId` 生成/注入、inline base64 → 临时文件 → session 簿记 → close 回收、
-  `sheet_vtable()` / `descriptor()`。
-- **具体插件持有**：实现 `SheetEngine`（通常是新类型包裹外部引擎，规避孤儿规则）、
-  `register_engine(...)`、`oj_plugin_entry!(init, generic(sheet) => &SHEET_VT)`。
-  **框架不声明插件入口、不依赖任何引擎源码**；引擎依赖只在下游插件里。
-- **开发/验证**：框架 `cargo test -p oj-sheet-framework`（3 个内联单测：词表/信封门禁、
-  暂存与 close 回收、坏 base64）；下游插件另做 19 op 与 sidecar 的逐字节对拍
-  （oj-office `apps/sheets/native/oj-xlsx-sheet/tests/diff_sidecar.rs`）。改框架门禁/信封/
-  限额必须重跑下游对拍，这是跨仓契约门禁。
-- **演进边界**：当前只限入站 args，出站结果仍内联 JSON；bit1（blob-key 大字节通道）
-  未声明，宿主感知暂存到位后再切；JS 定点取消与进度事件属后续阶段。新增引擎可实现
-  自己的 `SheetEngine` 复用同一骨架，无需复制门禁/信封/暂存代码。
-- **装配/发布**：`descriptor()` 取 `ABI_VERSION`/`HOST_FINGERPRINT`，插件与宿主须同版本
-  同指纹；升级时先升插件双验再升宿主。完整工作模式（开发/运维/演进）见 oj-office
-  `docs/19-sheet-axis-dispatch-requirements.md` §7。
+> 框架职责、下游最小骨架、演进边界与跨仓对拍门禁见 [oj-sheet-framework.md](oj-sheet-framework.md)。
 
 ## 6. FfiFuture 异步桥（唯一异步路径）
 
@@ -419,6 +405,9 @@ cargo xtask plugin <name> --check
 
 ## 12. 第一方插件清单（参照模板）
 
+全部第一方插件的版本、配置段、部署与能力文档见 [README.md](README.md)（单一索引）。
+可作为各类轴参照的模板：
+
 | 插件 | 轴 | 驱动 | 迁移来源 |
 |------|-----|------|---------|
 | `oj-es` | es | reqwest | core `bridge/es.rs` |
@@ -429,11 +418,12 @@ cargo xtask plugin <name> --check
 | `oj-auth` | auth | jsonwebtoken | core `bridge/auth.rs`（守卫；auth 端点已 JS 化） |
 | `oj-mail` | mail | lettre | core `bridge/mail.rs`（v0.1.19 起插件化） |
 | `oj-ldap` | ldap（**泛型轴**，v0.1.54 迁移） | ldap3 | 目录查询 + bind 鉴证；参考 §11 |
+| `oj-predict` | predict（**收编泛型轴**，v0.1.145） | 内置 mock | 网关三闸 + 引擎契约模板；见 [predict.md](predict.md) |
 | `oj-xlsx-sheet`（oj-office 仓） | sheet（**泛型轴**，v0.1.156 起） | xlsx-engine | 框架骨架复用本仓 `oj-sheet-framework`（rlib，非插件），引擎适配留在 oj-office；见 §5.1 |
 
 > 所有第一方插件源码统一位于 `plugins/`；构建产物（cdylib）归置
 > `bin/plugins/<triple>/`，由 `.gitignore` 忽略。范式骨架见
-> [`tools/plugin-template`](../../tools/plugin-template/README.md)。
+> [`tools/plugin-template`](../../../tools/plugin-template/README.md)。
 > `oj-sheet-framework` 是 rlib 骨架而非独立插件，不进此表的插件产物路径。
 
 ## 13. 系统架构与注册机制（总览）
@@ -540,7 +530,7 @@ sequenceDiagram
   isolate 的本质约束，两条路线下相同）。
 
 > 原方案全文（进程内 trait 路线的完整设计与分阶段计划，未执行）留存于 git 历史
-> （`docs/plugins/plugin-architecture.md`，已删除）。
+> （`docs/devkit/plugins/plugin-architecture.md`，已删除）。
 
 
 ## 15. 新增数据库方言：从零接入的 conformance 清单
@@ -556,7 +546,7 @@ sequenceDiagram
 4. **驱动生命周期**——进程内驱动（cdylib 直接连）或子进程 sidecar（本节 15.4）。
 5. **发布形态**——`bin/plugins/<triple>/` 整体拷贝 + 清单锁 + 能力位在启动横幅可见（15.5）。
 
-> **起手用骨架**：[`tools/plugin-template-db`](../../tools/plugin-template-db/README.md) 是可拷贝的
+> **起手用骨架**：[`tools/plugin-template-db`](../../../tools/plugin-template-db/README.md) 是可拷贝的
 > db 轴 cdylib 模板——上列五步的代码面已经摆好（`describe()` 能力位自报、信封构造函数、
 > 流式三态信封、句柄/事务/游标生命周期），并带 11 个自检用例（对应 15.6）。真实驱动只需替换
 > 12 个 `do_*`；能力位与行为由同一组常量驱动，翻一个布尔值两侧同时翻转，不会漂移。

@@ -2,7 +2,7 @@
 
 可拷贝起手的 **db 轴 cdylib 插件骨架**：一个 `demo` 方言（进程内范式载体，不连真库）。
 
-它不是「能用的数据库驱动」，而是把 [db 轴四契约](../../docs/plugins/plugin-development.md#15-新增数据库方言从零接入的-conformance-清单)
+它不是「能用的数据库驱动」，而是把 [db 轴四契约](../../docs/devkit/plugins/plugin-development.md#15-新增数据库方言从零接入的-conformance-清单)
 摆全，让新方言插件照着填：能力位自报（`describe`）、结构化错误信封、流式三态信封、
 句柄 / 事务 / 游标生命周期，以及「声明与行为不许漂移」的结构化写法。
 
@@ -13,9 +13,9 @@
 
 | 文档 | 用途 |
 |---|---|
-| `docs/plugins/plugin-development.md` §15 | 接入全流程；§15.2 能力位注册表（每能力位一正一反），§15.6 可直接拷进 PR 的自查表 |
+| `docs/devkit/plugins/plugin-development.md` §15 | 接入全流程；§15.2 能力位注册表（每能力位一正一反），§15.6 可直接拷进 PR 的自查表 |
 | `docs/devkit/db-guide.md` §10.6 | 六类 schema 类型的 DDL 映射 + 读侧 JS 值契约 |
-| `docs/plugins/plugin-development.md` §6 | FfiFuture 异步桥（唯一异步路径） |
+| `docs/devkit/plugins/plugin-development.md` §6 | FfiFuture 异步桥（唯一异步路径） |
 
 模板 crate **不进 workspace members**（它不是构建目标，是被拷贝的骨架）。骨架自带的空
 `[workspace]` 段只为了让模板在 oj 仓库内能被独立 `cargo build` / `cargo test` 验收。

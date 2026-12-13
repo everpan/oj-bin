@@ -105,16 +105,7 @@ s3 后端（`oj-blob-s3` 插件）每后端连接收的字段：
 
 ## 插件实现
 
-`s3` 驱动由 cdylib 插件 `oj-blob-s3` 承载（提供 `blob` 轴；已随发行包发布）：
-
-- 底层走 `object_store` 的 `AmazonS3` + `reqwest`，纯 Rust 无原生库。实现 `put` /
-  `get` / `del` / `url`（预签名 15min）/ `upload_url` / 流式上传（8 MiB 定长 part）/
-  服务端 copy·move / 区间读，行为与下线前的 `S3Blob` 对齐。
-- 与 `oj-kv-redis` 等服务不同：`init` 无装配期配置，后端配置在 `connect` 时按值传入。
-- `content_type` 恒为 `null`：MIME 由 S3 对象自身元数据负责。
-- 多 part 上传当前仅支持单发 `put` 预签名；`multipart` 预签名
-  （Create/UploadPart/Complete）未实现，预留 op 返回 Err（>100MB 超大文件待真实
-  需求再加 SigV4 三段预签名）。
+`s3` 驱动由 cdylib 插件 [oj-blob-s3](../devkit/plugins/oj-blob-s3.md) 承载（提供 `blob` 轴）。完整能力矩阵、MinIO 部署、分片与预签名见 [blob-guide.md](../devkit/blob-guide.md) 与插件文档。
 
 ## 案例
 

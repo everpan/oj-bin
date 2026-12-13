@@ -46,7 +46,7 @@
 | [73](#场景-73装完部署后让-seed-随迁移即时灌oj-migrate---with-seedv01125) | 带 `seed.sql` 的模块装完数据面空：`oj migrate --with-seed` 把迁移+seed 一起做完（严格 migrate→seed、幂等、fail-closed 门禁、`--format json` 顶层 `seed`、exit code 成败真源） | §3 数据层 / §10 `oj migrate --with-seed` |
 | [74](#场景-74普通请求里对别的租户做窄范围写语句级-fortenantidv01129) | 服务端派生别的租户 id（企微 `corp_id`），普通请求里只删**那一个租户**的 refresh token，又不想关掉整个请求的租户防护 | §8 鉴权与多租户 / §6 db |
 | [83](#场景-83sql-审计入湖前先解析出表列血缘sqlparsev01143) | SQL 审计入湖前先解析：`sql.parse` 抽 tables/columns/lineage 存审计行（v0.1.143；单层血缘口径，勿当全量递归血缘用） | §6 sql.parse |
-| [84](#场景-84七方言-jdbc-离线摄取元数据duckdb-零服务端照抄例v01144) | 七方言 JDBC 元数据摄取（REQ-A4）：随包三件套 `cargo xtask jdbc-drivers` + DuckDB 内存库零服务端照抄例——连接→information_schema 摄取→参数查询（v0.1.144） | §6 plugins / `docs/plugins/jdbc.md` 分发矩阵 |
+| [84](#场景-84七方言-jdbc-离线摄取元数据duckdb-零服务端照抄例v01144) | 七方言 JDBC 元数据摄取（REQ-A4）：随包三件套 `cargo xtask jdbc-drivers` + DuckDB 内存库零服务端照抄例——连接→information_schema 摄取→参数查询（v0.1.144） | §6 plugins / `docs/devkit/plugins/jdbc.md` 分发矩阵 |
 
 ---
 
@@ -5232,7 +5232,7 @@ export default {
 > 何时抄我：业务库是达梦/金仓/Oracle 等只有 JDBC 驱动的企业库。`jdbc:` DSN 由
 > `oj-db-jdbc` 插件认领（sidecar 架构：插件 spawn Java 桥进程，目标机需 Java 11+，
 > 厂商驱动 jar 放进插件 `jdbc/drivers/`）。H2 开箱验证全程见仓库
-> `docs/plugins/jdbc.md`。
+> `docs/devkit/plugins/jdbc.md`。
 
 ### ① 配置
 
@@ -5349,7 +5349,7 @@ curl -X POST http://localhost:9778/v1/api/audit/sql-ingest/ \
 > 何时抄我：业务库是 Snowflake / Databricks / ClickHouse / Trino / Kyuubi / HeavyDB /
 > DuckDB 之一（上游 REQ-A4 的七种非原生源）。`jdbc:` DSN 由 `oj-db-jdbc` 泛型桥认领
 > （同场景 82 达梦口径：方言恒 `"jdbc"`、构造器门控、裸 `?` SQL）。jar 分发见
-> `docs/plugins/jdbc.md` 七方言分发矩阵——随包三件套一键落位，DuckDB 内存库
+> `docs/devkit/plugins/jdbc.md` 七方言分发矩阵——随包三件套一键落位，DuckDB 内存库
 > **零服务端**，本场景可离线完整走通（连接→元数据摄取→参数查询）。
 
 ### ① 配置
@@ -5358,7 +5358,7 @@ curl -X POST http://localhost:9778/v1/api/audit/sql-ingest/ \
 # 1. 随包三件套一键落位（Trino/ClickHouse/Kyuubi，Apache-2.0，~45MB，幂等）：
 cargo xtask jdbc-drivers
 # 2. 自备件（Snowflake 99MB / Databricks 43MB / DuckDB 81MB / HeavyDB 上游废弃）：
-#    jar 丢同一目录，改 config 的 drivers_dir 指路；矩阵表见 docs/plugins/jdbc.md
+#    jar 丢同一目录，改 config 的 drivers_dir 指路；矩阵表见 docs/devkit/plugins/jdbc.md
 ```
 
 ```yaml
@@ -5422,7 +5422,7 @@ e2e_driver_smoke 腿真 JVM 实证（三驱动同目录共处注册）。
 + 超时 + ticket 契约）+ PREDICT_AUDIT/PREDICT_DENY 全程审计；阶段 3 追加
 `predict.cancel(ticket)` 取消在途预测 + 引擎迟到结果丢弃（`cancelled_late`）。内置 oj-predict mock
 引擎确定性、无外呼、不触租户数据——本场景零外部依赖可照抄；真实引擎（KumoRFM 等）
-由部署侧按同一契约自备插件（见 `docs/plugins/predict.md` 引擎契约节）。
+由部署侧按同一契约自备插件（见 `docs/devkit/plugins/predict.md` 引擎契约节）。
 
 ### ① 配置
 

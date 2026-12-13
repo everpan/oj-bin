@@ -6,7 +6,7 @@
 //! exec / begin / tx_* / stream_*）即可，vtable / init / describe / 信封都不必动。
 //!
 //! 配套文档（先读）：
-//! - `docs/plugins/plugin-development.md` §15「新增数据库方言 conformance 清单」
+//! - `docs/devkit/plugins/plugin-development.md` §15「新增数据库方言 conformance 清单」
 //!   ——§15.2 是能力位注册表（每能力位一正一反），§15.6 是可直接拷进 PR 的自查表；
 //! - `docs/devkit/db-guide.md` §10.6「类型映射表与值契约」——六类 schema 类型的 DDL 映射与
 //!   读侧 JS 值契约（超精度、布尔、blob、未识别列类型必须报错）。

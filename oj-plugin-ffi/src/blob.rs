@@ -56,7 +56,7 @@ pub struct BlobBackendVtable {
     pub read_range: extern "C" fn(handle: u64, key: RString, offset: u64, len: u64) -> FfiFuture,
     // ---- ABI 14（v0.1.147）起：对象存储能力面（REQ-B/C/E，op JSON 模式——字段演进
     // 走 JSON 不再 bump ABI）。全部槽位对不支持的形态返回 Err（宿主透传结构化
-    // not_supported；「Err = 未实现」是 blob 轴显式契约，见 docs/plugins/plugin-development.md）。
+    // not_supported；「Err = 未实现」是 blob 轴显式契约，见 docs/devkit/plugins/plugin-development.md）。
     // 错误类别前缀契约：blob:notfound:/blob:nobucket:/blob:auth:/blob:throttled:/blob:net:/
     // blob:not_supported:/blob:param:（宿主不猜字符串，分类在插件侧）。----
     /// 对象枚举（REQ-B）。op = `{prefix?,delimiter?,maxKeys?,token?,includeVersions?}`。

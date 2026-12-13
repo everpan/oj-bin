@@ -13,6 +13,25 @@ HotSpot 信号处理器冲突 + libjvm 版本耦合，sidecar 全维度胜出，
 设计细节见 `docs/superpowers/specs/2026-11-20-jdbc-generic-plugin-design.md`；
 Java 桥源码与协议见 `java/jdbc-bridge/README.md`。
 
+## 架构：sidecar 生命周期与世代闸
+
+```mermaid
+flowchart LR
+    subgraph Host["oj 进程"]
+        OP["宿主 db.rs"] --> VT["oj-db-jdbc<br/>DataAccessorVtable"]
+        VT --> MGR["SidecarMgr（自有 tokio runtime）<br/>stdin writer / stdout reader / stderr drain"]
+        MGR -->|req_id 单调递增 + oneshot 分派| PIPE1["stdin/stdout NDJSON"]
+        PIPE1 --> MGR
+        MGR --> GEN["handle 世代表<br/>check_generation 失配 → reconnect"]
+    end
+    subgraph JVM["Java sidecar（惰性 spawn，UTC + UTF-8）"]
+        BR["Bridge.java<br/>hello 协议版本握手"] --> CL["URLClassLoader<br/>drivers/*.jar + DriverShim"]
+        CL --> DS[("厂商数据库")]
+    end
+    MGR -- "stdio 三路管道" --> BR
+    MGR -- "崩溃/EOF/坏帧 → 世代 +1<br/>下一次请求自动重启" --> MGR
+```
+
 ## 提供的后端轴
 
 `db`（DSN 以 `jdbc:` 开头即由本插件认领）。
@@ -81,8 +100,8 @@ curl -L -o bin/plugins/<host-triple>/jdbc/drivers/h2-2.3.232.jar \
 ```
 
 达梦真实库的最小配置见 [ENC 密封范式](#enc-密封范式)与
-[`sample/config.yaml`](../../sample/config.yaml) 的 `db.dm` 注释 + 可运行样例
-[`sample/src/dm/query/api.ts`](../../sample/src/dm/query/api.ts)。
+[`sample/config.yaml`](../../../sample/config.yaml) 的 `db.dm` 注释 + 可运行样例
+[`sample/src/dm/query/api.ts`](../../../sample/src/dm/query/api.ts)。
 
 ## 配置
 

@@ -2218,63 +2218,26 @@ const { cancelled } = await predict.cancel({ ticket: out.trace.ticket });
    `dataScope` 整体缺省或 `sources` 为空数组 = **声明零触达**，闸 1 恒过（闸 2 照常）——
    引擎拿不到任何声明源，读什么由引擎契约自律（见下「合规边界」）。
 
-通过后 dispatch 引擎（`predict.timeout_ms` 毫秒有界，缺省 15000）：
-`run` 入参额外带 `deadlineMs`（= `predict.serverTimeoutMs`，缺省回落 `timeout_ms`）——引擎据此
-**自中断**释放资源（B 兜底，宿主 cancel 无法单方面保证外部进程回收）。
+通过后 dispatch 引擎（`predict.timeout_ms` 毫秒有界，缺省 15000，入参透传
+`deadlineMs` = `predict.serverTimeoutMs` 供引擎自中断）：
 
-- 超时：抛 `OJ_PREDICT_ENGINE`；宿主先置位注册表（迟到结果丢弃）再**有界 await 引擎 cancel
-  （≤1s）**——`e.data` 回传 `ticket` / `cancelAcknowledged` / `capabilityMissing`。引擎未实现
-  cancel 记 `capabilityMissing=true`，不回归、依赖 `deadlineMs` 兜底；落 PREDICT_AUDIT
-  status=timeout（detail 含 cancelled 实况）。
+- 超时：抛 `OJ_PREDICT_ENGINE`；宿主先置位注册表（迟到结果丢弃）再有界通知引擎
+  `cancel`（≤1s），`e.data` 回传 `ticket` / `cancelAcknowledged` / `capabilityMissing`。
 - 引擎 Err / 回包 ticket 缺失或不符：抛 `OJ_PREDICT_ENGINE`；ticket 不符 message
-  `"predict.run: engine did not echo the gateway ticket (contract violation; see docs/plugins/predict.md engine contract)"`。
-  引擎错误消息经**脱敏**（剥 PQL 原文精确子串 + 300 字符截断）后才回 JS（审计不落
-  消息文本，只落指纹与状态）；注意脱敏只剥**精确整条**回显——引擎把 PQL 拆散/变形
-  拼进错误文案时仍可能残留 ≤300 字符，故引擎契约同时规定**错误消息不得嵌入
-  PQL/请求数据**（见下）。落 PREDICT_AUDIT status=error。
+  `"predict.run: engine did not echo the gateway ticket (contract violation; see docs/devkit/plugins/predict.md engine contract)"`。
+  引擎错误消息经**脱敏**（剥 PQL 原文精确子串 + 300 字符截断）后才回 JS——只剥精确整条
+  回显，故引擎契约同时规定**错误消息不得嵌入 PQL/请求数据**。
 
-**审计**（U-9 同一出口，`audit.query({kind:"PREDICT_AUDIT"|"PREDICT_DENY"})` 可查）：成功
-/ 失败 / 超时 / **拒绝** / 甚至 payload 不可解析（AUDIT denied reason=bad_payload，指纹
-取原始 payload）全部留痕。detail **按 status 分形**：公共键 = `status`（ok/timeout/error/
-denied）+ `pqlSha256`（sha256 前 12 hex）+ `sources` + `grantId` + `ms`；`denied` 另带
-`reason`（scope / consent.* / no_engine / bad_payload）与 `violations`（仅 scope 腿）；
-`error` 中**契约违例**另带 `reason`（ticket_mismatch / missing_result），通用引擎错误
-无 reason 键；`timeout` 另带 `timeoutMs` + `cancelled` / `capabilityMissing` / `cancelTimedOut` /
-`ticket`。阶段 3 新增 status：`cancelled`（显式 cancel，带 ticket + cancelled 实况）、
-`cancelled_late`（取消后引擎迟到结果被丢弃）、`cancel_unknown`（未知票幂等 false）。
-detail **不含引擎消息文本**（msg 只回 JS，审计只落指纹与状态）。**零凭据、无 PQL 原文**
-（PQL 不出审计）。
+**审计**（`audit.query({kind:"PREDICT_AUDIT"|"PREDICT_DENY"})`）：成功 / 失败 / 超时 /
+拒绝 / 坏 payload 全部留痕。公共键 = `status` + `pqlSha256`（前 12 hex）+ `sources` +
+`grantId` + `ms`；`denied` 另带 `reason`（scope / consent.* / no_engine / bad_payload）与
+`violations`；`timeout` 另带 `timeoutMs` / `ticket` / 取消实况；取消相关状态另有
+`cancelled` / `cancelled_late` / `cancel_unknown`。detail **零凭据、无 PQL 原文、无引擎消息文本**。
 
-配置（config `predict:` 段；整段缺省 = 白名单与授权表全空、引擎缺席即拒）：
-
-```yaml
-predict:
-  axis: predict          # 引擎轴名（收编目标；跨插件同名轴装配冲突 fail-fast）
-  timeout_ms: 15000      # 宿主等待引擎上界（装配期 0 拒启）
-  serverTimeoutMs: 15000 # 透传 run.deadlineMs 的引擎自中断预算（缺省回落 timeout_ms）
-  policy:
-    allowed_sources: ["db:crm.*"]
-    grants:
-      - id: "g-forecast-2026"
-        scopes: ["forecast.monthly"]
-        not_after_ms: 1798761600000   # unix 毫秒；缺省永不过期
-```
-
-**引擎契约**（部署侧自备引擎替换内置 mock，完整契约与合规边界声明见仓库
-`docs/plugins/predict.md`）：泛型轴插件（`generic(<axis>)`）、op `run` 收**裸对象**
-`{pql, dataScope:{sources,maxRows}, ticket, deadlineMs}`（pql 须**非空**字符串）、回
-`{result, ticket: 原样回显}`（不回显 = 契约违例拒收）；耗时工作在插件自有 runtime
-异步做（`call` 快速返回）；**op `cancel` 收 `{ticket}` 回 `{cancelled:boolean}`（幂等、
-未知票 false），不实现按 capabilityMissing 兜底不回归**；引擎须遵守 `deadlineMs`
-自中断（资源回收责任方）、**只读**预测、遵守 maxRows、**错误消息不得嵌入
-PQL/请求数据**。内置 mock（`plugins/oj-predict`）：确定性（sha256(pql) 播种）、
-cancel 幂等登记、无外呼、不触租户数据——离线联调与部署冒烟用（照抄场景 85）。
-
-**合规边界（红线）**：handler 自建 `fetch` 外呼预测服务 = **绕过合规治理**——租户数据
-出境必须走 `predict.run` 三闸，平台审计才有痕迹；v1 grants 是**部署期静态治理**（config
-改授权须重启），非交互式 consent 流；dataScope 是**声明式**——网关校验「声明 ⊆ 白名单」，
-不解析 PQL 验证取数与声明一致（严格对账留待上游裁定）；平台 `fetch` 无出站白名单
-（既有事实，出境管控完整闭环需独立需求）。
+**配置、引擎契约与合规边界（单一来源）**：`predict:` 配置参考、引擎侧 `run`/`cancel` op
+契约（ticket 回显、`deadlineMs` 资源回收责任）、内置 mock（`plugins/oj-predict`）行为与
+合规边界声明（handler 自建 `fetch` 外呼预测服务 = 绕过合规治理；grants 为部署期静态治理；
+`dataScope` 为声明式校验不解析 PQL）见 [plugins/predict.md](plugins/predict.md)。
 
 ### vector.* —— 向量检索合规网关（v0.1.159，REQ-HNSW；`vector:` 段 + 泛型轴后端插件启用）
 
@@ -2564,7 +2527,7 @@ json.ok(plugins());
 | `id_two_step` | 取自增需二次查询（`LAST_INSERT_ID()` / `last_insert_rowid()`） | ✅ | ✅ | — | ✅ |
 | `id_none` | 不提供自增 id（主键由客户端 / `db.nextSeq` 生成） | — | — | — | — |
 | `stream` | 真逐行流式（`db.stream` 的内存优势来自它） | ✅ | ✅ | ✅ | ✅ |
-| `cancel` | 语句级真取消（`signal` 中止能打到服务端） | — | ✅ | ✅ | ✅（达梦 8.1.1.49 mid-fetch 结构性不可达，见 `docs/plugins/jdbc.md` 限制节） |
+| `cancel` | 语句级真取消（`signal` 中止能打到服务端） | — | ✅ | ✅ | ✅（达梦 8.1.1.49 mid-fetch 结构性不可达，见 `docs/devkit/plugins/jdbc.md` 限制节） |
 
 - 组约束：`placeholder_*` 三选一**必选**、`id_*` 三选一**必选**；`stream` / `cancel` 可选。
   写错/漏项插件**装配期即被拒载**并点名（`unknown capability "…"` / `missing capability group "…"`）。
@@ -2587,7 +2550,7 @@ json.ok(plugins());
   duckdb；多 vendor 共处排障定位锚点），`db.dialect()` 恒 `"jdbc"` 不变。
   注意 Trino connect 是懒连接（只建对象不开 TCP）——连通性探针至少补一刀
   `select 1`，勿以 connect 成功为判据。元数据摄取（catalog 形态）用 `db.query` 跑
-  `information_schema` 查询，见场景 84。完整手册见仓库 `docs/plugins/jdbc.md`
+  `information_schema` 查询，见场景 84。完整手册见仓库 `docs/devkit/plugins/jdbc.md`
   七方言分发矩阵。
 
   **`db.describe()`（v0.1.159，REQ-A4）**：返回装配期冻结的方言描述符
@@ -4770,7 +4733,7 @@ await db.query("select id from account where id = " + id, []);   // 禁止
 | 流式取消（`signal`）= 干净提前结束（v0.1.39；v0.1.42 起 pg/mysql 真取消） | abort 后**停止后端拉取**（有界行缓冲背压），缓冲行交付完即 done。**第一方插件 `oj-db-postgres`/`oj-db-mysql` 在 `postgres://`/`mysql://` DSN 下走专用连接，取消 = `pg_cancel_backend`/`KILL QUERY` + 断连 → 服务端查询立即终止（真取消）**；core（sqlite）与 Any 回退路径为协作式（批间生效）。已回调的行不回滚 |
 | `db.export` 任务式导出（U-18，v0.1.104）：发起即返 taskId，自驱消费任务落 blob | `await db.export({sql, params?, format:"csv"\|"jsonl", fileName?, maxBytes?})` → `{taskId}`（开游标轻、查询下推异步，大结果集 200ms 内回执）；`db.exportStatus(taskId)` 轮询 `{taskId, state:"running"\|"done"\|"failed"\|"cancelled", alias, rows, bytes, truncated, truncatedReason, startedAtMs, finishedAtMs, error, blobKey}`；`db.exportCancel(taskId)` 幂等（半成品经 put_stream_abort 清，防 s3 orphan parts）。配额：全局 4 / 每主体 2（`db_export:` 段，错误文案区分「全局满/本人满」）；**maxBytes 超限 → failed（不静默截断）**；`max_rows` 策略截断 → done + `truncated:true` + `truncatedReason:"max_rows"`（错误 ≠ 策略双轨）。产物 key = `export/<taskId>.<ext>`（随机不可预测），TTL 24h 宿主清扫（live 任务豁免，`db_export.ttl_secs/sweep_interval_secs` 可调）；local 首方下载带 Content-Disposition 原名（`fileName` 存 sidecar），s3 腿尽力（无此元数据）。重启后旧 taskId 一律 not found（不是 failed）；他人 id 不可见（bearer 语义，日志只出前 8 字符）；发起/终态落审计事件（SQL 全文不入审计） |
 | `db.export` 与 REQ-05 护栏的分工（v0.1.104） | 导出是**长任务**：不吃 `statement_timeout_ms`（合法导出天然超语句窗口——超时竞速只罩「发起→开游标」的同步段）；`max_result_bytes` 是查询响应闸、导出自己的闸是 `maxBytes`（产物字节）。导出与 db.query 同门过 db_access 判权 + `max_rows` 策略截断可见化。`format` 只注册 csv/jsonl，未知格式报 `OJ_DB_UNSUPPORTED`（`e.data.capability="format"`，含 format 值）；xlsx/parquet = 格式注册表扩展位，本期不做 |
-| `oj-db-jdbc` 泛型 JDBC 后端（v0.1.141） | `jdbc:` DSN 接达梦/金仓/Oracle/H2（sidecar：cdylib spawn Java 桥进程，NDJSON over stdio，目标机需 Java 11+）。方言恒 `"jdbc"`：**生成 SQL 全门控**——构造器/`listTables`/`nextSeq`/`oj migrate`/seed/`db.import` 报 `OJ_DB_UNSUPPORTED`，正面路径 = 裸 `db.query`/`db.exec`（`?`）+ `db.stream` + `db.export`（导出走流式泵照常可用）。DECIMAL/NUMERIC scale>0 回 string、scale==0 走整数族；`''` 读回驱动特定（达梦实测原样保留）；信封内嵌 `ENC[...]` 不解密——config 静态 DSN 整串 `oj secret seal`。慢查询钉死（非 stream 无取消，给 `socketTimeout`）；LOB 单列 16MB；随包三件套（自包含 shaded）可同目录共处、非自包含驱动建议单厂商（v0.1.144 实测口径）；DuckDB 全量内存无流式 + 约束冲突无 SQLState 落 internal 兜底 + DDL 计数 -1（均为 v0.1.144 实测钉死）。完整手册见仓库 `docs/plugins/jdbc.md` |
+| `oj-db-jdbc` 泛型 JDBC 后端（v0.1.141） | `jdbc:` DSN 接达梦/金仓/Oracle/H2（sidecar：cdylib spawn Java 桥进程，NDJSON over stdio，目标机需 Java 11+）。方言恒 `"jdbc"`：**生成 SQL 全门控**——构造器/`listTables`/`nextSeq`/`oj migrate`/seed/`db.import` 报 `OJ_DB_UNSUPPORTED`，正面路径 = 裸 `db.query`/`db.exec`（`?`）+ `db.stream` + `db.export`（导出走流式泵照常可用）。DECIMAL/NUMERIC scale>0 回 string、scale==0 走整数族；`''` 读回驱动特定（达梦实测原样保留）；信封内嵌 `ENC[...]` 不解密——config 静态 DSN 整串 `oj secret seal`。慢查询钉死（非 stream 无取消，给 `socketTimeout`）；LOB 单列 16MB；随包三件套（自包含 shaded）可同目录共处、非自包含驱动建议单厂商（v0.1.144 实测口径）；DuckDB 全量内存无流式 + 约束冲突无 SQLState 落 internal 兜底 + DDL 计数 -1（均为 v0.1.144 实测钉死）。完整手册见仓库 `docs/devkit/plugins/jdbc.md` |
 | `db.cancel` 跨请求取消（v0.1.96；v0.1.114 起受理池执行） | `executionId` 来自 `db.stream` 的 `onOpen`/`executionId()`，或带 `onOpen` 回调的 `db.query`/`db.exec`；同一主体任意请求可消，重复取消幂等。流：取消后发起方**下一次拉取抛错** `db stream exec_… was cancelled via db.cancel`（不是静默 done）；池执行：reject `OJ_DB_CANCELLED`。未知/已结束/他人 id 一律 `execution exec_… not found`（不泄露存在性，日志/错误只出前 8 字符）。见 `db-guide.md` §3.1 |
 | REQ-11 执行回调面（v0.1.114）：`db.query`/`db.exec` 的 `opts.onOpen`/`onProgress` + `db.stream` 的 `opts.onProgress` | 进度相位 `sent`→`fetching`→`done`（done **恒发一次**、必含行数/受影响数；同相位 100ms 节流）。带 `onOpen`/`onProgress` 即走 begin/poll/take 登记模型（= 跨请求取消入口，`onOpen` 拿 executionId）；不带回调维持原直路返回形态（挂断联动登记面同样覆盖，见 G2 行）。`onOpen` 抛异常只记 warn、**不杀执行** |
 | REQ-11 G2 挂断即取消（v0.1.114，**尽力而为**） | HTTP 客户端断开（真 FIN）→ 按请求的执行登记尽力取消在飞执行。**已提交的结果不写回**（客户端已走）；pg/mysql in-flight 语句经 `pg_cancel_backend`/`KILL QUERY` 尽量真杀（被取消的连接报废、绝不回池）。v0.1.114 起**直连池 `db.query`/`db.exec` 全量登记**（含无回调直路）——挂断取消覆盖全部池执行；不覆盖 `db.tx`/`db.session` 会话内执行（无请求 token）与 WS/内部派发（不挂 guard）；sqlite 无服务端语句 = 客户端早停 |
@@ -4784,7 +4747,7 @@ await db.query("select id from account where id = " + id, []);   // 禁止
 | `db.explain` 归一计划（G3，v0.1.108） | 跨方言执行计划归一：`{plan: PlanNode}`（`category` 枚举 + 原文 `operation` + 字段级 null 的 cost/rows/width）。授权面与 db.query 同门（守卫/REQ-05 配额/trace 复用同一通路），「能 explain」不蕴含「能真跑」（EXPLAIN 归只读，无 ANALYZE 不执行内层语句）；Deny 租户站点内层语句剥前缀过守卫；Tx 臂（attached session）无语句超时，opts.timeout_ms 不生效。sqlite/未知方言 → `OJ_DB_UNSUPPORTED`（`e.data.capability="explain"`）；版本错位用 `typeof db.explain === "function"` 探测。见 `db-guide.md` §3.2 |
 | `db.ddlDiff` 反向 DDL（U-14，v0.1.109；v0.1.112 加 rename/schema 定向；v0.1.113 REQ-09 剩余收口） | `{objectType:"table", name, from, to}` → `{diff, statements, warnings}`：结构化四维 diff（columns/constraints/indexes/foreignKeys × added/removed/changed）+ 有序可重放 statements（DROP：FK→约束→索引→列 → 列变更 → ADD → 约束/索引 → FK 最后；`from=null` → CREATE TABLE 主键内联）。**纯渲染零 DB I/O**，执行走 `db.exec` + `allow_ddl`。**缺省维度 = 不参与 diff；空数组 = DROP 全量**（省略 `indexes` 绝不生成 DROP INDEX 全家桶）。注入防线：标识符方言引号+翻倍（NUL/控制字符拒，不复用 charset 白名单）；verbatim 片段（nativeType/default/definition）拒含 `;`。方言差：pg 改类型 `USING col::type`；mysql 位置差 `AFTER`/`FIRST`（pg 无列位置 DDL → 忽略）；identity 翻转出 changed（field=`identity`）+ PG ADD/DROP IDENTITY（identity 为 pg-only，mysql 参数错误）；同名 changed 约束/索引/FK 先 DROP 再 ADD；mysql 约束 DROP 按类型（pk→DROP PRIMARY KEY / uq→DROP INDEX / ck→DROP CHECK）；建表路径 diff 同 alter 形状（四维 added/removed/changed）；列维度任一端缺省 = 不参与（不产全量 ADD/DROP COLUMN）；不生成序列对象。**列改名（REQ-13，v0.1.112）**：`to.columns[].previousName` 产单条 `RENAME COLUMN`（PG/MySQL 8.0+，改名不动数据，索引/约束成员自动跟随）——六类边界报错（from 找不到/一对多/目标冲突/占用旧名/两列互换/同名列跳过），`diff.columns.renamed` 恒在（含 `from`/`to`）；**不填 `previousName` 的同型一删一增 = 疑似改名 → `warnings`**（数据会按删+增丢失，告警不静默；多列场景按 removed 列聚类——一列一条，列名给出全部同型新增候选）；列定义比较时 definition 里的旧列名做词边界替换（窄窗：字符串字面量撞列名可能漏发 DDL）。**schema 定向（REQ-09-2）**：可选 `schema` 段 → 表引用渲染 `"schema"."name"` / `` `schema`.`name` ``（NUL/控制字符拒，报错点名 schema；diff 输出键仍裸名）。**建表保真（REQ-09 §4.2，v0.1.113）**：`to` 顶层 `partitionBy`（文本原样拼 `)` 后，两方言）+ `options`（仅 MySQL，`engine`/`charset`/`collate`/`comment` 固定序，comment 单引号翻倍；PG 出现 → 参数错误；非对象/非字符串值/NUL 同参数错误，不静默忽略）；与 `catalog("ddl")` 互为逆运算。**分区/表选项变更（§4.3）**：`from != null` 有差异 → `OJ_DB_UNSUPPORTED`（`capability="ddl_diff_partition"`/`"ddl_diff_table_options"`）。**非表对象（§4.4）**：`objectType` 扩 `"view"\|"index"\|"sequence"\|"routine"\|"trigger"`——view 支持 create/definition 文本 diff（PG `CREATE OR REPLACE VIEW`、MySQL `ALTER VIEW`，挂 `diff.definition`）/drop；其余四型 create（`definition` 原样）+ drop（MySQL index drop 需 `from.table`；routine drop 需 `from.type`+`from.args` 签名——MySQL 分支裸 `DROP FUNCTION/PROCEDURE name`（签名是 PG 专属语法）；MySQL 无序列，sequence 在任何路径都参数错误）；`definition`/`partitionBy` 是**语句体**——含 `;`/换行合法（拒 NUL/限 64 KiB），与列 default 等**嵌入片段**的 `;` 拒绝不同档。**表改名（§4.1）**：spec 顶层 `previousName` → `ALTER TABLE old RENAME TO new` 恒首条（RENAME TO 目标恒裸名，schema 段只限定旧引用；`diff.renamed` 恒在与 diff.columns 平级）。**table 的 `to:null` 参数错误**（不产 DROP TABLE）。**限制**：MySQL 分区 DDL 不受 prepared 协议支持——`db.exec` 重放含分区的建表语句会 1064，走迁移/raw 通道。create 路径不渲染 `FIRST`/`AFTER`（位置由声明序决定）。sqlite/未知方言 → `OJ_DB_UNSUPPORTED`（`capability="ddl_diff"`）；版本错位探 `typeof db.ddlDiff === "function"`。MySQL DDL 隐式提交（Tx 臂断事务，同 explain 表口径）。见 `db-guide.md` §3.3 |
 | `mgmt` 管理面（v0.1.100，M1 宿主面） | 缺省 disabled（`mgmt.*` 报 `mgmt is disabled…`）；`mgmt.axes` 收编的轴从 `axis()` 公开面消失（旁路封堵）；未声明 op → 结构化 `OJ_DB_UNSUPPORTED`（`e.data.capability` = op 名）；register 探活失败即拒；双档 allow（read/write，缺省 fail-closed，enabled 时 allow 全缺拒启）。**readOnly 是插件自报、宿主不可验证**（connector 须第一方）。mongo 真 connector（M2）未交付。见 `db-guide.md` §11.8 |
-| `predict` 预测网关边界（v0.1.145，REQ-PREDICT） | 引擎缺席报 `OJ_PREDICT_ENGINE`（能力缺席不静默降级）；`predict.axis` 收编出 `axis()`（`axis("predict")` 报 `unknown generic axis 'predict'`，`ojInfo().generic_axes` 不含）——引擎只可经 `predict.run` 三闸触达；**grants 是部署期静态治理**（config + `not_after_ms` unix 毫秒，过期 fail-closed；改授权须重启），非交互式 consent；**dataScope 是声明式**——校验「声明 ⊆ 白名单」不解析 PQL 验证取数一致（引擎契约自律）；阶段 3 起超时有界下发引擎 cancel（≤1s）+ `deadlineMs` 透传自中断，迟到结果丢弃（`cancelled_late`）；审计 detail 零凭据、PQL 只出 sha256 前 12 hex。引擎契约与合规边界见 `docs/plugins/predict.md` |
+| `predict` 预测网关边界（v0.1.145，REQ-PREDICT） | 引擎缺席报 `OJ_PREDICT_ENGINE`（能力缺席不静默降级）；`predict.axis` 收编出 `axis()`（`axis("predict")` 报 `unknown generic axis 'predict'`，`ojInfo().generic_axes` 不含）——引擎只可经 `predict.run` 三闸触达；**grants 是部署期静态治理**（config + `not_after_ms` unix 毫秒，过期 fail-closed；改授权须重启），非交互式 consent；**dataScope 是声明式**——校验「声明 ⊆ 白名单」不解析 PQL 验证取数一致（引擎契约自律）；阶段 3 起超时有界下发引擎 cancel（≤1s）+ `deadlineMs` 透传自中断，迟到结果丢弃（`cancelled_late`）；审计 detail 零凭据、PQL 只出 sha256 前 12 hex。引擎契约与合规边界见 `docs/devkit/plugins/predict.md` |
 | `vector` 向量网关边界（v0.1.159，REQ-HNSW） | 核心不内嵌 HNSW，后端泛型轴经 `vector.axis` 收编出 `axis()`（`axis("vector")` 报 `unknown generic axis 'vector'`，`ojInfo().generic_axes` 不含）——只可经 `vector.*` 网关触达；后端缺席报 `OJ_VECTOR`（能力缺席不静默降级）；collection 白名单 fail-closed（`OJ_VECTOR_SCOPE`，空名单 = 一切被拒，名只匹配不拼 SQL）；维度/数量/metric 上限 fail-loud（`OJ_VECTOR_DIM`，缺省 maxDimension=4096 / maxVectors=1,000,000）；`migrate` 返 ticket 立返（免宿主超时窗口），进度由插件持有、网关 `progress(ticket)` 按需轮询（进程级注册表跨 bridge 共享）；reembed 在 JS 侧编排（GenericVtable 单向 call，无 handler 回调），原生 reembed 需 ABI spike |
 | `jobs.*` 模块级调度边界（v0.1.159，REQ-CQ-01） | DB 是信任根（租约/队列/审计/fencing 计数器全在 DB），需 `config.db.default`——无库或 DB 故障 fail-fast（`OJ_JOB_DB`），绝不静默退化为单机假单飞（KV CAS 仅单机/无 DB 降级快路径，不作主路径）。每实例投递 + DB 租约去重，fencing token 持久单调、副作用前 `check` 比对拒迟到重放；`overlap=skip\|queue`（queue 入 `oj_job_queue`，上限 10000 满报 `OJ_JOB_CAPACITY`）；审计落 `oj_job_audit` 可按 job/tenant 检索。「至多一次 + 可恢复」——租约过期即可能重放，业务仍须幂等；`release.released:true` 仅表示本次释放成功，不代表全局只执行一次 |
 | `sheet.*` 泛型轴分发（v0.1.156，docs/19 S1/S2） | `sheet.<op>(args)` 经 `generic(sheet)` 插件分发并解包 docs/19 §3.4 信封：`ok` → resolve `result` 本体，`ok:false` → throw `Error`（`e.code` = `error.code`：`unknown_op` / `payload_too_large` / `invalid_request` / `invalid_json`…）；词表外 op fail-fast。args 顶层 `Uint8Array`/`ArrayBuffer` 字段自动 base64（浅层；响应侧 handler 自行 `atob` 还原），内联 JSON 上限 256 KiB。缺插件调用抛 `unknown generic axis 'sheet' (available: [...])`（fail loud）；属性访问不抛（懒派发）。见 §6「sheet 轴」 |

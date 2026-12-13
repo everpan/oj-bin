@@ -1276,7 +1276,7 @@ globalThis.axis = (name) => new Proxy({}, {
 // The ONLY sanctioned path to a prediction engine: consent + dataScope policy checks,
 // audit on allow AND deny, timeout bounded, engine axis is gateway-reserved (direct
 // axis() access is blocked at assembly). Returns { result, trace }. See
-// docs/plugins/predict.md. Engine absent -> OJ_PREDICT_ENGINE (capability absent,
+// docs/devkit/plugins/predict.md. Engine absent -> OJ_PREDICT_ENGINE (capability absent,
 // no silent fallback).
 globalThis.predict = {
   run: (opts) => op_predict_run(ojStringify(opts ?? {})),

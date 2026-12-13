@@ -50,7 +50,7 @@
 
 1. **波次 1**（零 ABI）：REQ-A → REQ-D → REQ-F，各一个 commit。
 2. **波次 2**（ABI 13→14，一次 bump 六槽）：REQ-B → REQ-C → REQ-E。
-3. 全程：CHANGELOG + docs/devkit 四件随版本收口（api-manual 新增 `[blob.*]` 码表；docs/plugins/plugin-development.md 记 blob 轴 per-kind 支持矩阵与「Err = 未实现」契约）；`cargo xtask build` 归置。
+3. 全程：CHANGELOG + docs/devkit 四件随版本收口（api-manual 新增 `[blob.*]` 码表；docs/devkit/plugins/plugin-development.md 记 blob 轴 per-kind 支持矩阵与「Err = 未实现」契约）；`cargo xtask build` 归置。
 4. **门禁序列**：ABI 14 合入后先 `cargo xtask build`（本地 bin/plugins 旧 ABI 产物会使装配 fail-fast，症状误导）再跑 workspace 测试。
 
 ## 3. 逐项设计

@@ -61,11 +61,11 @@ pub(crate) const TYPED_AXES: &[&str] =
 vtable 类型 + `Registrations` 加字段，`fill_typed_slot` 的 `match` 有 `unreachable!`
 兜底防两表失步；泛型轴则完全不动宿主。同名泛型轴多插件提供 → 装配期 fail-fast。
 
-### 插件目录四级解析（`resolve_plugins_dir`，:233）
+### 插件目录五级解析（`resolve_plugins_dir`）
 
-`OJ_PLUGINS_DIR` 环境变量 > config 的 `plugins_dir` > `<exe>/plugins` >
-`<workspace_root>/bin/plugins`，各自再拼 `<host-triple>/`。
-显式配置（1/2）目录不存在 → Err；默认（3/4）不存在 → `Ok(None)`（零插件）。
+`OJ_PLUGINS_DIR` 环境变量 > config 的 `plugins_dir` > 打包布局（`OJ_BUNDLED_LD` 上溯两级得
+`<bin>/plugins`，仅打包形态）> `<exe>/plugins` > `<workspace_root>/bin/plugins`，各自再拼
+`<host-triple>/`。显式配置（1/2）目录不存在 → Err；默认（3/4/5）不存在 → `Ok(None)`（零插件）。
 
 ### 装配模式
 
@@ -83,18 +83,24 @@ vtable 类型 + `Registrations` 加字段，`fill_typed_slot` 的 `match` 有 `u
 
 ## 3. 第一方插件（`plugins/`）
 
+各插件的部署、配置、能力边界与构建注意统一见 [`../devkit/plugins/README.md`](../devkit/plugins/README.md)；
+下表仅保留宿主源码走读相关的实现要点：
+
 | crate | 轴 | 依赖/要点 |
 |---|---|---|
 | `oj-es` | es | Elasticsearch HTTP 客户端（迁自 core `EsClient`） |
 | `oj-db-mysql` | db | sqlx mysql；scheme 认领 |
 | `oj-db-postgres` | db | sqlx pg；scheme 认领（迁移并发锁 `pg_advisory_xact_lock` 在 `oj/src/migrate.rs`，不在插件里） |
-| `oj-blob-s3` | blob | `object_store` aws；presign 302 |
-| `oj-bus-kafka` | bus | rdkafka；Windows 需 cmake 编 librdkafka（CI 有专门处理） |
-| `oj-bus-rabbitmq` | bus | lapin |
+| `oj-db-jdbc` | db | Java sidecar（NDJSON over stdio），崩溃域隔离 |
+| `oj-blob-s3` | blob | `object_store` aws + 手写 SigV4 REST（分片/桶/批量） |
+| `oj-bus-kafka` | bus + mq | rdkafka；Windows 需 cmake 编 librdkafka（CI 有专门处理） |
+| `oj-bus-rabbitmq` | bus + mq | lapin |
 | `oj-kv-redis` | kv | RedisKV（迁自 core `kv.rs`） |
 | `oj-auth` | auth | Bearer 守卫；**进程级 GUARD 只认首次 init**（故 OIDC e2e 独立成测试目标） |
 | `oj-mail` | mail | lettre SMTP 投递；发送队列 + worker 池；发件人/收件人白名单 fail-closed（v0.1.19 起） |
 | `oj-ldap` | ldap（**泛型轴**，v0.1.54 迁移） | ldap3 目录连接；bind 鉴权 + 目录检索；JS 调用面 `axis("ldap").<op>` |
+| `oj-predict` | predict（**收编泛型轴**，v0.1.145） | 内置 mock 引擎；宿主三闸见 `src/bridge/predict.rs` |
+| `oj-sheet-framework` | —（**rlib 骨架**） | 非 cdylib，供下游 sheet 插件 `register_engine` 复用 |
 
 插件自描述 `descriptor.desc` 必填，经 `GET {base}/plugins` 公开。
 

@@ -72,7 +72,7 @@ public final class Bridge {
         // v0.1.147（评审收口）：JDBC 登录超时——缺省时对网络黑洞（防火墙丢包无
         // RST）的 getConnection 会挂到 OS TCP 超时（分钟级）。默认 30s，
         // OJ_JDBC_LOGIN_TIMEOUT_SECS 可覆盖；socket 级超时属驱动 URL 参数，见
-        // docs/plugins/jdbc.md 限制节。
+        // docs/devkit/plugins/jdbc.md 限制节。
         DriverManager.setLoginTimeout(loginTimeoutSecs());
         DriverLoader.load(Paths.get(args.length > 0 ? args[0] : "drivers"));
         BufferedReader in = new BufferedReader(
