@@ -171,7 +171,9 @@ impl Supervisor {
                 let registry = DbBackendRegistry::builtin();
                 let store = ConfigStore::connect(&registry, &url, &config_dir).await?;
                 if let Err(e) = store.load_active_doc().await {
-                    if e.contains("no such table") {
+                    // "missing-table:" 由 config_store 按多方言 vendor_code 归类
+                    // （MySQL 1146 / PG 42P01 / ODBC 42S02 / DM -2106 / SQLite 串）。
+                    if e.starts_with("missing-table:") || e.contains("no such table") {
                         store.ensure_schema().await?;
                     } else {
                         return Err(e);
@@ -477,6 +479,12 @@ impl Supervisor {
             if let Err(e) = self.wait_ready(slot, events, Duration::from_secs(60)).await {
                 last_err = format!("ready: {e}");
                 tracing::warn!(attempt, "slot {slot} respawn not ready: {e}");
+                // 上一 attempt 的子进程已通过 spawn_slot 入槽但未 Ready：先排空，
+                // 否则孤儿永久持有共享监听口、以旧 doc 服务、破坏 ≤N+1。
+                if let Some(failed) = self.slots.get_mut(slot).and_then(|x| x.take()) {
+                    self.wait_drain(failed, Duration::from_secs(5), events)
+                        .await;
+                }
                 continue;
             }
             if slot == 0 {
@@ -590,7 +598,13 @@ impl Supervisor {
                             replaced = true;
                             break;
                         }
-                        Err(e) => tracing::warn!(slot, attempt, "slot ready failed: {e}"),
+                        Err(e) => {
+                            tracing::warn!(slot, attempt, "slot ready failed: {e}");
+                            if let Some(failed) = self.slots.get_mut(slot).and_then(|x| x.take()) {
+                                self.wait_drain(failed, Duration::from_secs(5), events)
+                                    .await;
+                            }
+                        }
                     },
                     Err(e) => tracing::warn!(slot, attempt, "slot spawn failed: {e}"),
                 }
@@ -873,12 +887,20 @@ impl Supervisor {
                 } else {
                     Value::Null
                 };
+                // pending 与 active 同一脱敏口径（评审 Critical：未脱敏 pending 会把
+                // 暂存中的明文密钥泄漏给任意认证用户）；墓碑（null）原样保留。
+                let staged = pending.as_object().is_some_and(|o| !o.is_empty());
+                let redacted_pending = if pending.is_object() {
+                    crate::config_policy::redact_config(&pending).doc
+                } else {
+                    pending
+                };
+                // sha 对脱敏后 doc 计算（评审：未脱敏 sha = 离线猜密钥 oracle）。
                 let sha = {
                     use sha2::{Digest, Sha256};
-                    let text = serde_json::to_string(&self.doc).unwrap_or_default();
+                    let text = serde_json::to_string(&red).unwrap_or_default();
                     format!("{:x}", Sha256::digest(text.as_bytes()))
                 };
-                let staged = !pending.as_object().map(|o| o.is_empty()).unwrap_or(true);
                 let workers: Vec<Value> = self
                     .slots
                     .iter()
@@ -897,7 +919,7 @@ impl Supervisor {
                     200,
                     serde_json::json!({
                         "doc": red,
-                        "pending": pending,
+                        "pending": redacted_pending,
                         "sha256": sha,
                         "apply_status": if staged { "staged" } else { "idle" },
                         "generation": self.reload_generation,
@@ -947,6 +969,16 @@ impl Supervisor {
                 if !wait {
                     // `?wait=0`：仅 CAS 暂存（HTTP 层返 202），换代由后续 reload 触发
                     // （patch 为空的 POST 会合并 staged 段）或下一次 PUT 同步生效。
+                    // 段白名单在暂存口同样生效（评审 #4：禁改段 202 入账后每次
+                    // stage 409、reload 400 且不清账 → CAS 卡死到显式 revert）。
+                    let dsn_section = self.args.config.as_deref();
+                    for (sec, _) in &restored {
+                        if let Err(e) =
+                            crate::config_policy::validate_writable_section(sec, dsn_section)
+                        {
+                            return (400, Value::String(e), None);
+                        }
+                    }
                     let Some(store) = self.store.as_ref() else {
                         return (409, Value::String("staging requires DSN mode".into()), None);
                     };
@@ -986,14 +1018,37 @@ impl Supervisor {
                     };
                 let target = self.target_workers;
                 let held = match self
-                    .roll_slots(&prev, &prev_cfg, target, None, events_tx, events)
+                    .roll_slots(&prev, &prev_cfg, target, caller, events_tx, events)
                     .await
                 {
                     Ok(v) => v,
                     Err(e) => return (500, Value::String(e), None),
                 };
                 self.doc = prev;
+                self.cfg = prev_cfg;
                 self.reload_generation += 1;
+                // 回写 DSN 表（评审 #5：仅内存回滚会使 value_json 仍是旧值，
+                // supervisor 重启"复活"已回滚的配置，GET 与表分叉）。
+                if let Some(store) = &self.store {
+                    let mut patch: Vec<(String, Option<Value>)> = Vec::new();
+                    let cur_obj = self.previous_doc.as_ref().and_then(Value::as_object);
+                    if let (Some(cur), Some(prev_obj)) = (cur_obj, self.doc.as_object()) {
+                        for (sec, v) in prev_obj {
+                            patch.push((sec.clone(), Some(v.clone())));
+                        }
+                        for (sec, _) in cur {
+                            if !prev_obj.contains_key(sec) {
+                                patch.push((sec.clone(), None));
+                            }
+                        }
+                    }
+                    if !patch.is_empty()
+                        && let Ok(ro) = store.stage_sections(None, &patch, "rollback").await
+                        && let Err(e) = store.commit_rollout(&ro).await
+                    {
+                        return (500, Value::String(e), held);
+                    }
+                }
                 (
                     200,
                     serde_json::json!({
@@ -1125,15 +1180,7 @@ pub async fn run(args: ServeArgs) -> Result<(), String> {
                         .and_then(|s| s.as_ref())
                         .is_some_and(|s| s.pid == pid);
                     if alive {
-                        if let Some(s) = sup.slots.get_mut(slot) {
-                            *s = None;
-                        }
-                        sup.spawn_slot(slot, &tx).await?;
-                        sup.wait_ready(slot, &mut rx, Duration::from_secs(60))
-                            .await?;
-                        if slot == 0 {
-                            sup.open_tasks(0).await;
-                        }
+                        sup.respawn_slot(slot, &tx, &mut rx).await?;
                     }
                 }
                 Some(SupEvent::Apply {
@@ -1195,29 +1242,36 @@ pub async fn run(args: ServeArgs) -> Result<(), String> {
                     // 非 Leader 的 /tasks* 转发：登记原路信息 → 0 号槽本地执行。
                     let relay_id = sup.tasks_relay_next;
                     sup.tasks_relay_next += 1;
-                    sup.tasks_relay.insert(relay_id, (req_id, writer));
+                    let mut delivered: Option<std::io::Result<()>> = None;
                     if let Some(s0) = sup.slots.first().and_then(|s| s.as_ref()) {
                         let mut call = req;
                         if let Some(o) = call.as_object_mut() {
                             o.insert("req_id".into(), serde_json::json!(relay_id));
                         }
-                        let _ = write_frame(
-                            &mut *s0.writer.lock().await,
-                            &SupToWorker::TasksProxy(call),
-                        )
-                        .await;
-                    } else {
-                        // 0 号槽缺失：直接回 503（原路）。
-                        if let Some((orig_id, orig_writer)) = sup.tasks_relay.remove(&relay_id) {
+                        delivered = Some(
+                            write_frame(
+                                &mut *s0.writer.lock().await,
+                                &SupToWorker::TasksProxy(call),
+                            )
+                            .await,
+                        );
+                    }
+                    match delivered {
+                        // 写失败（leader 崩溃窗口）/0 号槽缺失 → 立即原路 503（评审：
+                        // 否则 tasks_relay 连同原 worker 的 writer 永久泄漏）。
+                        None | Some(Err(_)) => {
                             let _ = write_frame(
-                                &mut *orig_writer.lock().await,
+                                &mut *writer.lock().await,
                                 &SupToWorker::TasksResp {
-                                    req_id: orig_id,
+                                    req_id,
                                     status: 503,
                                     body: serde_json::json!({"code": 503, "msg": "leader unavailable", "data": null}),
                                 },
                             )
                             .await;
+                        }
+                        Some(Ok(())) => {
+                            sup.tasks_relay.insert(relay_id, (req_id, writer));
                         }
                     }
                 }

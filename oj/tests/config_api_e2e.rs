@@ -363,8 +363,25 @@ async fn given_dsn_mode_with_auth_when_normal_user_gets_config_then_200_masked_a
     .await;
     // Then: 403，未产生任何换代
     assert_eq!(st_put, 403, "{v_put}");
-    let (_st2, v2) = cfg_get(port, Some(&token("1", &["superadmin"]))).await;
-    assert_eq!(v2["data"]["doc"]["vars"]["MARK"], json!("v1"), "{v2}");
+
+    // 防护（评审 Critical）：superadmin ?wait=0 暂存含密钥段后，任意认证用户 GET
+    // 的 `pending` 必须与 doc 同一脱敏口径（明文不漏）。
+    let sa = token("1", &["superadmin"]);
+    let (st_stage, v_stage) = cfg_write(
+        port,
+        "PUT",
+        "?wait=0",
+        &sa,
+        r#"{"patch":{"smtp":{"host":"smtp.x","password":"plain-pw"}}}"#,
+    )
+    .await;
+    assert_eq!(st_stage, 202, "{v_stage}");
+    let (_st2, v2) = cfg_get(port, Some(&user)).await;
+    assert_eq!(
+        v2["data"]["pending"]["smtp"]["password"],
+        json!("******"),
+        "pending must be masked: {v2}"
+    );
     let _ = tmp;
 }
 
@@ -387,7 +404,7 @@ async fn given_dsn_mode_when_anonymous_requests_config_even_in_anonymous_paths_t
 async fn given_superadmin_when_put_masked_doc_back_then_secret_restored_and_all_workers_see_new_vars()
  {
     // Given: 2 worker，vars.MARK=v1
-    let (_tmp, dsn, api, port) = dsn_fixture("masked", 19953, 2, "v1", json!([])).await;
+    let (tmp, dsn, api, port) = dsn_fixture("masked", 19953, 2, "v1", json!([])).await;
     let _g = boot(&dsn, &api, port);
     wait_http(port, Duration::from_secs(30)).await;
     let superadmin = token("1", &["superadmin"]);
@@ -427,6 +444,33 @@ async fn given_superadmin_when_put_masked_doc_back_then_secret_restored_and_all_
         v3["data"]["doc"]["auth"]["jwt_secret"],
         json!("******"),
         "{v3}"
+    );
+
+    // 防护（评审 #4）：?wait=0 暂存禁改段（platform）→ 400 且不入账（CAS 不卡死）
+    let (st_pf, v_pf) = cfg_write(
+        port,
+        "PUT",
+        "?wait=0",
+        &superadmin,
+        r#"{"patch":{"platform":{"modules":["x"]}}}"#,
+    )
+    .await;
+    assert_eq!(st_pf, 400, "{v_pf}");
+    let (_, v_pf2) = cfg_get(port, Some(&superadmin)).await;
+    assert_eq!(v_pf2["data"]["apply_status"], json!("idle"), "{v_pf2}");
+
+    // 防护（评审 #5/#10）：rollback 回上一代 doc + 回写 DSN 表（重启不复活旧值）。
+    let (st_rb, v_rb) = cfg_write(port, "POST", "?rollback=1", &superadmin, "").await;
+    assert_eq!(st_rb, 200, "{v_rb}");
+    assert_eq!(v_rb["data"]["rolled_back"], json!(true), "{v_rb}");
+    let (_, v4) = cfg_get(port, Some(&superadmin)).await;
+    assert_eq!(v4["data"]["doc"]["vars"]["MARK"], json!("v1"), "{v4}");
+    let store = only_js_config_store_connect(&DbBackendRegistry::builtin(), &dsn, &tmp.0).await;
+    let table_doc = store.load_active_doc().await.unwrap().unwrap();
+    assert_eq!(
+        table_doc["vars"]["MARK"],
+        json!("v1"),
+        "table restored: {table_doc}"
     );
 }
 

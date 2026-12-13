@@ -429,12 +429,14 @@ impl ServerCfg {
     }
 
     /// `worker_processes: 0` 解析为可用并行度（至少 1）。
-    /// Windows 侧沿用 nginx 策略：单 worker（nginx 在 Windows 上 worker_processes
-    /// 恒为 1）；监听共享机制（WSADuplicateSocketW）保留，多 worker 仅 Unix 生效。
+    /// v0.2.0 后 Windows 同样支持 N+1 滚动换代与多 worker：监听共享经
+    /// `WSADuplicateSocketW` + `WSASocketW(FROM_PROTOCOL_INFO)`（各 worker 独立
+    /// 句柄指向同一底层 socket，accept 由 winsock 队列分发），换代机制平台无关
+    /// （spawn_slot/JobGuard/排空均按 `cfg(any(unix, windows))` 实现）。
+    /// 曾按 nginx Windows 策略钳制为 1；用户裁决解除。多进程 accept 公平性由
+    /// winsock 保证，分布不均只影响吞吐分配不影响正确性。**运行时验证需
+    /// Windows CI**（本机仅交叉类型检查）。
     pub fn effective_worker_processes(&self) -> usize {
-        if cfg!(windows) {
-            return 1;
-        }
         if self.worker_processes == 0 {
             std::thread::available_parallelism()
                 .map(|n| n.get())

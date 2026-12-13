@@ -18,6 +18,21 @@ pub const LOCAL_ONLY_SECTIONS: &[&str] = &["platform", "fs", "secrets", "plugins
 
 /// 严格缺表判定：vendor_code（MySQL 1146 / PG 42P01 / ODBC 42S02 / 达梦 -2106）
 /// 或 SQLite 明确消息；绝不按宽泛的 `category == Syntax` 猜测。
+/// snapshot 读错误归类：缺表 → `missing-table:` 前缀（多方言 vendor_code 精确 +
+/// SQLite 原串兜底），供 supervisor 首启 ensure_schema 判定（评审 #6：仅 SQLite
+/// 字符串匹配使非 SQLite 首启自动建表失效）。
+fn classify_read_err(e: &(dyn std::error::Error + Send + Sync + 'static)) -> String {
+    let missing = e
+        .downcast_ref::<BridgeError>()
+        .is_some_and(is_missing_table)
+        || e.to_string().contains("no such table");
+    if missing {
+        format!("missing-table: {e}")
+    } else {
+        format!("read {CONFIG_TABLE}: {e}")
+    }
+}
+
 pub fn is_missing_table(err: &BridgeError) -> bool {
     match err.data.get("vendor_code") {
         Some(Value::Number(n)) if n.as_i64() == Some(1146) || n.as_i64() == Some(-2106) => {
@@ -87,7 +102,7 @@ impl ConfigStore {
                 "SELECT section, value_json, pending_json, rollout_id FROM {CONFIG_TABLE} ORDER BY section"
             ))
             .await
-            .map_err(|e| format!("read {CONFIG_TABLE}: {e}"))?;
+            .map_err(|e| classify_read_err(e.as_ref()))?;
         let mut active = Map::new();
         let mut pending = Map::new();
         let mut rollout_id = None;
@@ -369,6 +384,23 @@ mod tests {
     use only_js::bridge::db_error::{BridgeError, DbErrorCategory, SessionDisposition};
 
     use super::*;
+
+    #[test]
+    fn given_boxed_bridge_error_with_pg_code_when_classified_then_missing_table_prefix() {
+        // Given: accessor 的 Box<dyn Error> 内含带 PG 42P01 的 BridgeError
+        let e: Box<dyn std::error::Error + Send + Sync> = Box::new(fake_err(
+            "relation does not exist",
+            Some(serde_json::json!("42P01")),
+        ));
+        // When / Then: 归类为 missing-table（首启 ensure_schema 触发）
+        assert!(classify_read_err(e.as_ref()).starts_with("missing-table:"));
+        let plain: Box<dyn std::error::Error + Send + Sync> =
+            Box::new(fake_err("connection refused", None));
+        assert!(!classify_read_err(plain.as_ref()).starts_with("missing-table:"));
+        let sqlite_like: Box<dyn std::error::Error + Send + Sync> =
+            Box::new(fake_err("no such table: _oj_config", None));
+        assert!(classify_read_err(sqlite_like.as_ref()).starts_with("missing-table:"));
+    }
 
     fn fake_err(msg: &str, vendor: Option<serde_json::Value>) -> BridgeError {
         let mut data = serde_json::Map::new();

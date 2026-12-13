@@ -231,10 +231,12 @@ pub async fn run_worker(a: ServeArgs) -> Result<(), String> {
                                 .and_then(|x| x.as_str())
                                 .unwrap_or("")
                                 .to_string();
-                            let req = axum::http::Request::builder()
+                            let builder = axum::http::Request::builder()
                                 .method(method)
                                 .uri(path)
-                                .header("content-type", "application/json")
+                                .header("content-type", "application/json");
+                            let builder = inject_forwarded_headers(builder, v.get("headers"));
+                            let req = builder
                                 .body(axum::body::Body::from(body_text))
                                 .expect("synthetic tasks request");
                             match router.clone().oneshot(req).await {
@@ -420,6 +422,22 @@ fn prepare_config(
     Ok((cfg, loaded.top))
 }
 
+/// 把转发帧里的 headers JSON（小写名 → 值）注入合成请求（评审 #3：丢
+/// Authorization/tenant 会使 leader 侧 admitted() 恒 401/400）。
+fn inject_forwarded_headers(
+    mut builder: axum::http::request::Builder,
+    headers: Option<&Value>,
+) -> axum::http::request::Builder {
+    if let Some(hs) = headers.and_then(|x| x.as_str())
+        && let Ok(map) = serde_json::from_str::<HashMap<String, String>>(hs)
+    {
+        for (k, val) in map {
+            builder = builder.header(k.as_str(), val.as_str());
+        }
+    }
+    builder
+}
+
 type CtrlWriteHalf =
     Arc<tokio::sync::Mutex<tokio::io::WriteHalf<Box<dyn crate::supervisor::ipc::ControlIo>>>>;
 type ConfigReplyMap =
@@ -515,5 +533,39 @@ impl serve::tasks::TasksForward for IpcTasksForward {
                 Err(_) => Err((504, "leader tasks call timed out".into())),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tasks_proxy_tests {
+    use super::*;
+
+    #[test]
+    fn given_forwarded_headers_json_when_injected_then_authorization_lands() {
+        // Given: 带小写头名的转发 JSON（ws.rs:119 同构）
+        let hs = serde_json::json!({
+            "headers": r#"{"authorization":"Bearer t1","x-tenant-id":"acme"}"#
+        });
+        // When: 注入合成请求（headers 字段值 = JSON 串）
+        let builder = axum::http::Request::builder().uri("/v1/api/tasks");
+        let req = inject_forwarded_headers(builder, hs.get("headers"))
+            .body(())
+            .unwrap();
+        // Then: 头逐字落入请求（leader 侧 admitted() 可验签）
+        assert_eq!(req.headers().get("authorization").unwrap(), "Bearer t1");
+        assert_eq!(req.headers().get("x-tenant-id").unwrap(), "acme");
+    }
+
+    #[test]
+    fn given_missing_or_malformed_headers_when_injected_then_no_headers_added() {
+        let builder = axum::http::Request::builder().uri("/v1/api/tasks");
+        let req = inject_forwarded_headers(builder, None).body(()).unwrap();
+        assert!(req.headers().get("authorization").is_none());
+        let bad = serde_json::json!({"headers": "not-json"});
+        let builder = axum::http::Request::builder().uri("/v1/api/tasks");
+        let req2 = inject_forwarded_headers(builder, Some(&bad))
+            .body(())
+            .unwrap();
+        assert!(req2.headers().get("authorization").is_none());
     }
 }

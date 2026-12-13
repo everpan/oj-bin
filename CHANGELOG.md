@@ -28,8 +28,9 @@
 
 - `oj serve` 默认以 supervisor/worker 形态启动：父进程持监听 socket，业务跑在
   worker 子进程里（监听 FD 继承）。`server.worker_processes`（`0` = CPU 核数）
-  多 worker；滚动换代任意时刻存活 ≤ N+1。**Windows 沿用 nginx 策略恒为单
-  worker**（监听共享机制 WSADuplicateSocketW 保留）。`OJ_SUPERVISOR=off` 回退
+  多 worker，**Unix 与 Windows 均支持 N+1 滚动换代**（Windows 监听共享经
+  `WSADuplicateSocketW`，多进程 accept 由 winsock 分发；公平性不保证，运行时
+  验证需 Windows CI）。滚动换代任意时刻存活 ≤ N+1。`OJ_SUPERVISOR=off` 回退
   v1 单进程形态（仅 YAML 模式；DSN 强制监督者）。
 - 零停机语义：`POST/PUT` 触发的换代先拉新槽 Ready 再排空旧槽；调用方槽排最后
   且 held 到响应写回后；`server.drain_timeout` 界定排空上限，超时强杀。

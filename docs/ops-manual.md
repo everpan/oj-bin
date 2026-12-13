@@ -205,7 +205,8 @@ v0.2.0 起 `oj serve` **默认以 supervisor/worker 形态运行**：systemd 单
   截断在途请求。K8s 同理：`terminationGracePeriodSeconds >= drain_timeout + 10s`。
 - **多 worker 与容量**：`server.worker_processes`（`0` = CPU 核数）提升并发；换代
   最坏耗时 ≈ `N × (worker boot + drain_timeout)`，滚动期间任意时刻存活 worker
-  ≤ N+1（内存按 N+1 峰值规划）。**Windows 恒单 worker**（nginx 策略）。
+  ≤ N+1（内存按 N+1 峰值规划）。Unix 与 Windows 均支持 N+1；Windows 运行时
+  验证需 Windows CI。
 - **崩溃自愈**：worker 被杀自动补员（3 次重试）；`Restart=on-failure` 只需兜底
   supervisor 自身崩溃，不必为 worker 退出重启整个单元。
 - **DSN 配置源**：`ExecStart` 的 `-c` 可指向 DB DSN（配置存 `_oj_config` 表）；
