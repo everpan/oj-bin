@@ -16,7 +16,7 @@
 
 详见 `docs/devkit/README.md`「版本同步要求」。
 
-## v0.1.159（未打标签）
+## v0.1.159
 
 **评审收口修复（v0.1.148..HEAD 高优评审 8 项）**：
 
@@ -39,7 +39,8 @@
 - **FIX-7（模块 `jobs.<name>.timeoutMs` 生效）**：写入 `TaskEntry.budget_ms` 并透传
   `OnceJob.budget` 至 `run_task` 看门狗，不再只校验不执行。
 - **FIX-8（sheet `engine_deferred` 暂存回收）**：inline `open` 遇引擎 off-loop 提前返回时
-  立即删除暂存工作簿与目录，不再滞留 TMPDIR 等 1 小时孤儿清扫。
+  立即删除暂存工作簿与目录，不再滞留 TMPDIR 等 1 小时孤儿清扫；补测试桩 `close` 回收
+  与轮询内重跑清扫，修掉并行用例顺序/mtime 粒度竞态。
 
 **文档治理（插件文档归集）**：
 

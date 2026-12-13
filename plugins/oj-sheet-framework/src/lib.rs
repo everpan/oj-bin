@@ -548,6 +548,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(value["result"]["name"], "预算表.xlsx");
+        let _ = dispatch_core_with_id(
+            &mut engine,
+            "rid-close",
+            "close",
+            r#"{"sessionId":"stub-session"}"#,
+        )
+        .unwrap();
     }
 
     /// 引擎 off-loop（多线程 recalc 腿）→ 结构化 engine_deferred 信封，响应不再
@@ -581,12 +588,17 @@ mod tests {
         }
         let mut engine = DeferringEngine;
         let before = staged_dir_count();
+        let before_tracked = staged().lock().unwrap().len();
         let args =
             json!({ "bytes": STANDARD.encode(b"deferred-bytes"), "name": "d.xlsx" }).to_string();
         let resp = dispatch_core_with_id(&mut engine, "rid-def", "open", &args).unwrap();
         assert_eq!(code(&resp), "engine_deferred");
         assert_eq!(staged_dir_count(), before, "deferred 分支须清掉暂存目录");
-        assert!(staged().lock().unwrap().is_empty());
+        assert_eq!(
+            staged().lock().unwrap().len(),
+            before_tracked,
+            "deferred 分支不得新增登记"
+        );
     }
 
     fn staged_dir_count() -> usize {
@@ -623,6 +635,7 @@ mod tests {
         assert!(live_file.exists(), "registered session survives sweep");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while orphan.exists() && std::time::Instant::now() < deadline {
+            sweep_orphan_stage(std::time::Duration::ZERO);
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(!orphan.exists(), "orphan swept at TTL 0");
