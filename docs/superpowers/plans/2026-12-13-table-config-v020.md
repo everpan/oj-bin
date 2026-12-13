@@ -36,7 +36,7 @@
 | Phase | Scope | Status | Deliverable |
 |---|---|---|---|
 | **Phase 1** | v0.2.0 bump + `--config` DSN + `_oj_config` store + redaction | Complete | Tasks 1–4 merged; `ConfigStore` + `config_policy` + `config/source.rs` green |
-| **Phase 2** | Supervisor/worker split + N+1 rolling handoff + Windows + `oj config init/export` | In Progress | Tasks 5–8 merged; zero-downtime reload & multi-worker |
+| **Phase 2** | Supervisor/worker split + N+1 rolling handoff + Windows + `oj config init/export` | Complete | Tasks 5–8 merged; zero-downtime reload & multi-worker |
 | **Phase 3** | `_system/config` CRUD + superadmin + BDD e2e + release docs | Pending | Tasks 9–11 merged; v0.2.0 release gates green |
 
 *Each phase ends with a written phase summary in the session (completed tasks, test evidence, known gaps) before starting the next phase.*
@@ -411,7 +411,7 @@ Expected: FAIL.
 Run: `set -o pipefail && cargo test --release -p oj config 2>&1 | tail -20`
 Expected: PASS.
 
-- [ ] **Step 5: Commit + Phase 2 summary**
+- [x] **Step 5: Commit + Phase 2 summary**
 
 ```bash
 git add oj/src/config_cmd.rs oj/src/args.rs oj/src/main.rs
@@ -420,6 +420,16 @@ git commit -m "feat(config): oj config init and export commands
 unix@vip.qq.com ai"
 ```
 Write **Phase 2 Summary** (tasks done, test results, deviations) and mark Phase 2 complete.
+
+### Phase 2 Summary（2026-12-13）
+
+**完成**：Task 5（framed IPC + 继承监听钩子，c36f852）、Task 6（Unix N+1 滚动换代 + Leader 任务闸，5fe0218）、Task 7（Windows GUID 管道 + WSADuplicateSocketW + Job Object，bd899c2）、Task 8（`oj config init/export` + supervisor YAML 热更语义修复，a548c49）。
+
+**测试证据**：lib 386/386（含 config_cmd 2 个 BDD）；`supervisor_unix` 2/2 × 3 连跑（零丢请求滚动 + SIGKILL 单槽补员，~1.2s）；`e2e reload_api` 4/4（YAML diff/force/pending 冻结/JS busy 语义）；`cargo fmt --check` 与 workspace clippy `-D warnings` 全绿。
+
+**关键修正（Rulings，详见 ledger）**：① YAML 热更重读 boot 时 `-c` 的真实路径（原硬编码 config.yaml）；② executor round-trip 移入阻塞池线程（async 线程裸等待曾饿死 ctrl 读任务 → 504 假超时）；③ JS `server.reloadConfig` 经 `trigger_sync` 共享 reload_lock（busy 语义，杜绝 held-caller 排空孤儿化后续 Apply）；④ platform/fs 段冻结在 effective doc 之外（自提权封堵），其余 restart_pending 段随换代生效，纯特权变更只推进代际；⑤ Windows 采用 nginx 单 worker 策略（WSADuplicateSocketW 共享机制保留）；⑥ 用户追加：`config init` 无文件形态（内置最小 server 段，无需额外文件）。
+
+**Deviations / 已知缺口**：Windows 仅交叉类型检查（aws-lc-sys C 工具链阻断本机完整检查），运行时验证需 Windows CI；`--config` DSN 的 `_system/config` CRUD 属 Task 9。**存量（BASE bd899c2 已复现，非 Phase 2 引入）**：supervisor 默认开启波及 5 个 legacy e2e（sigterm 无 SIGTERM 处理、hot_apply ×3、cron_survives_reload）——归 Task 10/11 收口。
 
 ---
 
