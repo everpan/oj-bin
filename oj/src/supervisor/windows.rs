@@ -11,8 +11,8 @@ use serde_json::Value;
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
 use windows_sys::Win32::Networking::WinSock::{
-    FROM_PROTOCOL_INFO, INVALID_SOCKET, SOCKET, WSA_FLAG_NO_HANDLE_INHERIT, WSADuplicateSocketW,
-    WSAPROTOCOL_INFOW, WSASocketW,
+    FROM_PROTOCOL_INFO, INVALID_SOCKET, SOCKET, WSA_FLAG_NO_HANDLE_INHERIT, WSADATA,
+    WSADuplicateSocketW, WSAGetLastError, WSAPROTOCOL_INFOW, WSASocketW, WSAStartup,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -251,7 +251,19 @@ pub fn make_init(
     })
 }
 
+fn ensure_winsock() -> io::Result<()> {
+    // worker 首个 Winsock 调用可能是 adopt_listener 的 WSASocketW（此前只开过命名管道，
+    // 未经 std::net 触发 WSAStartup 会报 WSANOTINITIALISED 10093）。引用计数，进程退出回收。
+    let mut data: WSADATA = unsafe { zeroed() };
+    let rc = unsafe { WSAStartup(0x0202, &mut data) };
+    if rc != 0 {
+        return Err(io::Error::from_raw_os_error(rc));
+    }
+    Ok(())
+}
+
 fn export_socket(sock: SOCKET, child_pid: u32) -> io::Result<Vec<u8>> {
+    ensure_winsock()?;
     let mut info: WSAPROTOCOL_INFOW = unsafe { zeroed() };
     let rc = unsafe { WSADuplicateSocketW(sock, child_pid, &mut info) };
     if rc != 0 {
@@ -332,6 +344,7 @@ pub fn adopt_listener(init: &SupToWorker) -> io::Result<tokio::net::TcpListener>
             listen_proto.len(),
         );
     }
+    ensure_winsock()?;
     let sock = unsafe {
         WSASocketW(
             FROM_PROTOCOL_INFO,
@@ -343,8 +356,7 @@ pub fn adopt_listener(init: &SupToWorker) -> io::Result<tokio::net::TcpListener>
         )
     };
     if sock == INVALID_SOCKET {
-        let err = io::Error::last_os_error();
-        return Err(err);
+        return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
     }
     let std_l = unsafe { std::net::TcpListener::from_raw_socket(sock as RawSocket) };
     std_l.set_nonblocking(true)?;
