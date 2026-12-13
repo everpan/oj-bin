@@ -24,6 +24,7 @@
   子进程探针由每 100ms 调用 PowerShell/WMI `Get-CimInstance`（查询失败被静默当成无子进程）
   改为直接读取 Win32 Toolhelp32 内核进程快照，失败时报告真实 OS 错误。
 - CI 构建加速：`plugin-matrix.yml` / `release.yml` 接入 `Swatinem/rust-cache` 缓存依赖编译产物，
+  以 OS 级 `shared-key` 打通 `matrix` / `sample-tests` / `package` 的缓存复用（`lint` 独立共享），
   并移除 `plugin-matrix.yml` 中 `cargo build --release -p oj` 的重复重编步骤。
 
 ## v0.2.0

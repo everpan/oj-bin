@@ -98,9 +98,11 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      # 见 matrix job 同名步骤的注释（依赖编译产物 + gn_out + cargo registry）。
+      # 与 release.yml 的 lint 共用同一份 clippy 缓存（与 cargo build/test 分开，
+      # 避免 clippy-driver 与 rustc 指纹互相顶掉）。
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: lint
           cache-directories: target/release/gn_out
           cache-on-failure: true
 
@@ -132,11 +134,13 @@ jobs:
 
       # Swatinem/rust-cache 只缓存「依赖」的编译产物（自动剔除本仓 crate、测试二进制与
       # 增量文件，单条压缩后约几百 MB，不再像整份 target/ 12G+ 那样撑爆 10G 配额），
-      # 按 job + OS + rustc 版本 + Cargo.lock 自动分 key，lockfile 变更亦可部分复用。
+      # 用 shared-key 按 OS 聚合 matrix / sample-tests / release package 的依赖缓存，
+      # 按 rustc 版本 + Cargo.lock 自动追加哈希，lockfile 变更亦可部分复用。
       # gn_out 存 rusty_v8 预编译静态库（非 cargo 依赖产物，需显式加入 cache-directories）；
       # cache-on-failure 保证单腿失败修错后重跑可直接命中已编好的依赖。
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: ${{ runner.os }}-build
           cache-directories: target/release/gn_out
           cache-on-failure: true
 
@@ -278,9 +282,11 @@ jobs:
           cache: npm
           cache-dependency-path: sample/unit/package-lock.json
 
-      # 见 matrix job 同名步骤的注释（依赖编译产物 + gn_out + cargo registry）。
+      # 与 matrix / release package 同跑 `cargo xtask build`，共用 OS 级构建缓存；
+      # 命中精确 key 时 post 阶段不再重复上传，省 1~2 分钟。
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: ${{ runner.os }}-build
           cache-directories: target/release/gn_out
           cache-on-failure: true
 

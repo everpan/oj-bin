@@ -85,9 +85,11 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      # 见 package job 同名步骤的注释（依赖编译产物 + gn_out + cargo registry）。
+      # 与 plugin-matrix.yml 的 lint 共用同一份 clippy 缓存（与 cargo build/test 分开，
+      # 避免 clippy-driver 与 rustc 指纹互相顶掉）。
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: lint
           cache-directories: target/release/gn_out
           cache-on-failure: true
 
@@ -155,11 +157,13 @@ jobs:
 
       # Swatinem/rust-cache 只缓存「依赖」的编译产物（自动剔除本仓 crate、测试二进制与
       # 增量文件，单条压缩后约几百 MB，不再像整份 target/ 12G+ 那样撑爆 10G 配额），
-      # 按 job + OS + rustc 版本 + Cargo.lock 自动分 key，lockfile 变更亦可部分复用。
+      # 与 plugin-matrix.yml 的 matrix / sample-tests 共用 OS 级 shared-key，发版可直接
+      # 复用 main 分支已编好的依赖；按 rustc 版本 + Cargo.lock 追加哈希，lockfile 变更可部分复用。
       # gn_out 存 rusty_v8 预编译静态库（非 cargo 依赖产物，需显式加入 cache-directories）；
       # cache-on-failure 保证单腿失败修错后重跑可直接命中已编好的依赖。
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: ${{ runner.os }}-build
           cache-directories: target/release/gn_out
           cache-on-failure: true
 
