@@ -1,7 +1,7 @@
 //! 父子进程监督者（v0.2.0）：插件无关的 listener 持有者、全局写锁与多槽位滚动换代。
 
 pub mod ipc;
-#[cfg(any(unix, windows))]
+#[cfg(unix)]
 pub mod unix;
 #[cfg(windows)]
 pub mod windows;
@@ -24,7 +24,7 @@ use ipc::{
     ControlIo, ControlWriter, SupToWorker, WorkerToSup, read_frame, write_frame, writer_arc,
 };
 
-#[cfg(any(unix, windows))]
+#[cfg(unix)]
 use unix as plat;
 #[cfg(windows)]
 use windows as plat;
@@ -1315,7 +1315,7 @@ pub async fn run(args: ServeArgs) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub async fn run(_args: ServeArgs) -> Result<(), String> {
     Err("supervisor is not yet implemented on this platform".into())
 }
@@ -1370,5 +1370,17 @@ mod tests {
         assert_eq!(base, serde_json::json!({"vars": {"A": "1"}}));
         assert_eq!(next, serde_json::json!({}));
         assert!(cfg.vars.is_empty());
+    }
+
+    #[test]
+    fn given_supervisor_module_when_check_platform_gates_then_unix_not_compiled_on_windows() {
+        // 防护用例：批量替换曾把 #[cfg(unix)] 改成 #[cfg(any(unix, windows))]，
+        // 使 Windows 同时编译 unix.rs 与 windows.rs（30 个重复/缺失符号错误）。
+        let src = include_str!("mod.rs");
+        assert!(src.contains("#[cfg(unix)]\npub mod unix;"));
+        assert!(src.contains("#[cfg(windows)]\npub mod windows;"));
+        assert!(src.contains("#[cfg(unix)]\nuse unix as plat;"));
+        assert!(src.contains("#[cfg(windows)]\nuse windows as plat;"));
+        assert!(src.contains("#[cfg(not(any(unix, windows)))]\npub async fn run"));
     }
 }
