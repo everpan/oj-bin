@@ -26,6 +26,9 @@
 - CI 构建加速：`plugin-matrix.yml` / `release.yml` 接入 `Swatinem/rust-cache` 缓存依赖编译产物，
   以 OS 级 `shared-key` 打通 `matrix` / `sample-tests` / `package` 的缓存复用（`lint` 独立共享），
   并移除 `plugin-matrix.yml` 中 `cargo build --release -p oj` 的重复重编步骤。
+- 清理 CI 告警：Windows 下 `WorkerSlot` 的 RAII 字段 `job` 更名为 `_job`（仅经 `Drop` 关闭
+  Job Object 句柄，消除 `dead_code` 刷屏告警）；`actions/setup-java` 升至 `@v5`（Node 24，
+  消除弃用告警）。
 
 ## v0.2.0
 

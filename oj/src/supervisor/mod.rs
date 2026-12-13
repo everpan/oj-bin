@@ -70,8 +70,9 @@ struct WorkerSlot {
     pid: u32,
     generation: u64,
     writer: ControlWriter,
+    // 仅经 Drop 关闭 Job Object 句柄以级联回收 worker，从不按名读取（对齐 unix 的 `_job`）。
     #[cfg(windows)]
-    job: windows::JobGuard,
+    _job: windows::JobGuard,
 }
 
 #[cfg(any(unix, windows))]
@@ -379,7 +380,7 @@ impl Supervisor {
             generation,
             writer,
             #[cfg(windows)]
-            job,
+            _job: job,
         });
         Ok(())
     }
