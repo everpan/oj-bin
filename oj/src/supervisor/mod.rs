@@ -1377,7 +1377,9 @@ mod tests {
     fn given_supervisor_module_when_check_platform_gates_then_unix_not_compiled_on_windows() {
         // 防护用例：批量替换曾把 #[cfg(unix)] 改成 #[cfg(any(unix, windows))]，
         // 使 Windows 同时编译 unix.rs 与 windows.rs（30 个重复/缺失符号错误）。
-        let src = include_str!("mod.rs");
+        // Windows checkout 默认 CRLF，先归一化换行再断言。
+        let src = include_str!("mod.rs").replace("\r\n", "\n");
+        let src = src.as_str();
         assert!(src.contains("#[cfg(unix)]\npub mod unix;"));
         assert!(src.contains("#[cfg(windows)]\npub mod windows;"));
         assert!(src.contains("#[cfg(unix)]\nuse unix as plat;"));

@@ -238,14 +238,13 @@ jobs:
       - name: cargo test --release (workspace)
         run: cargo test --workspace --release ${{ matrix.skip_infinite_loop && '-- --skip infinite_loop' || '' }}
 
-      # 宿主 release 可执行（oj），与插件同 triple 构建，随产物一并上传。
-      - name: build host release binary (oj)
-        run: cargo build --release -p oj
+      # 宿主 release 可执行（oj）：上方 `xtask build` 已按 --workspace 权威 feature 归一化
+      # 构建并拷贝到 bin/oj（再用 `-p oj` 单独 build 会因 feature 归一化不同重编 ~8 分钟）。
       - name: place host binary
         shell: bash
         run: |
           mkdir -p "bin/${{ matrix.triple }}"
-          cp "target/release/oj${{ (matrix.os == 'windows-latest' && '.exe') || '' }}" "bin/${{ matrix.triple }}/"
+          cp "bin/oj${{ (matrix.os == 'windows-latest' && '.exe') || '' }}" "bin/${{ matrix.triple }}/"
 
       # 产物归置（供发布/下载）：宿主二进制与插件各自按 triple 上传，布局与发行同形。
       - uses: actions/upload-artifact@v4
