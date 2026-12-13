@@ -7,8 +7,87 @@ use std::process::Stdio;
 
 use serde_json::Value;
 
-use super::ipc::{SupToWorker, write_frame};
+use super::ipc::{ControlIo, SupToWorker};
+use super::{SpawnedTransport, SupToWorker as InitFrame};
 use crate::args::ServeArgs;
+
+pub fn spawn_transport(
+    args: &ServeArgs,
+    listener: &tokio::net::TcpListener,
+) -> io::Result<SpawnedTransport> {
+    let mut pair = [0i32; 2];
+    if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, pair.as_mut_ptr()) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    let (parent_fd, child_fd) = (pair[0], pair[1]);
+    for fd in pair {
+        set_cloexec(fd, true)?;
+    }
+    let child = spawn_worker(args, std::os::fd::AsRawFd::as_raw_fd(listener), child_fd)?;
+    unsafe { libc::close(child_fd) };
+    let pid = child.id().expect("spawned child pid");
+    let std_stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(parent_fd) };
+    let stream = to_std_stream(std_stream)?;
+    Ok(SpawnedTransport {
+        child,
+        pid,
+        ctrl: Some(Box::new(stream)),
+        listen_fd: std::os::fd::AsRawFd::as_raw_fd(listener),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn make_init(
+    listener: &tokio::net::TcpListener,
+    worker_index: usize,
+    generation: u64,
+    dsn_mode: bool,
+    config_dir: &std::path::Path,
+    top: &Value,
+    _transport: &SpawnedTransport,
+    #[cfg(unix)] _job: &(),
+) -> io::Result<InitFrame> {
+    Ok(InitFrame::Init {
+        listen_fd: std::os::fd::AsRawFd::as_raw_fd(listener),
+        worker_index,
+        generation,
+        dsn_mode,
+        config_dir: config_dir.display().to_string(),
+        top: top.clone(),
+    })
+}
+
+pub fn is_worker_env() -> bool {
+    std::env::var_os("OJ_SUPERVISOR_FD").is_some()
+}
+
+pub fn adopt_control() -> io::Result<Box<dyn ControlIo>> {
+    let raw_fd: i32 = std::env::var("OJ_SUPERVISOR_FD")
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "missing OJ_SUPERVISOR_FD"))?
+        .parse()
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("bad OJ_SUPERVISOR_FD: {e}"),
+            )
+        })?;
+    let std_ctrl = adopt_control_fd(raw_fd)?;
+    Ok(Box::new(to_std_stream(std_ctrl)?))
+}
+
+pub fn adopt_listener(init: &SupToWorker) -> io::Result<tokio::net::TcpListener> {
+    let SupToWorker::Init { listen_fd, .. } = init else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected init frame",
+        ));
+    };
+    adopt_listen_fd(*listen_fd)
+}
+
+pub fn kill_pid(pid: u32) {
+    kill_group(pid);
+}
 
 pub fn set_cloexec(fd: RawFd, on: bool) -> io::Result<()> {
     unsafe {
@@ -128,28 +207,4 @@ pub fn kill_group(pid: u32) {
 pub fn to_std_stream(s: std::os::unix::net::UnixStream) -> io::Result<tokio::net::UnixStream> {
     s.set_nonblocking(true)?;
     tokio::net::UnixStream::from_std(s)
-}
-
-/// 发送初始化帧（携带监听 FD 号与生效文档）。
-pub async fn send_init(
-    w: &mut tokio::net::UnixStream,
-    listen_fd: RawFd,
-    worker_index: usize,
-    generation: u64,
-    dsn_mode: bool,
-    config_dir: &std::path::Path,
-    top: &Value,
-) -> io::Result<()> {
-    write_frame(
-        w,
-        &SupToWorker::Init {
-            listen_fd,
-            worker_index,
-            generation,
-            dsn_mode,
-            config_dir: config_dir.display().to_string(),
-            top: top.clone(),
-        },
-    )
-    .await
 }

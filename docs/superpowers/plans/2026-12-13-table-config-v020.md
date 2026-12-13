@@ -353,24 +353,24 @@ unix@vip.qq.com ai"
   - Named stop event per worker + Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
   - Global `drain_deadline` on shutdown so no orphaned workers hold the port.
 
-- [ ] **Step 1: Write Windows-gated BDD subprocess test**
+- [x] **Step 1: Write Windows-gated BDD subprocess test**
 
 Add `#[cfg(windows)]` test in `oj/tests/supervisor_windows.rs`:
 - `given_windows_supervisor_when_rollout_and_sigkill_then_handles_and_children_cleaned_up`
 
-- [ ] **Step 2: Run cross-check compilation**
+- [x] **Step 2: Run cross-check compilation**
 
 Run: `cargo check --release -p oj --target x86_64-pc-windows-msvc` (or `cargo check --release -p oj` on Windows CI runner)
 Expected: compiles cleanly (run on Windows runner if local MSVC target is unavailable; record honestly if only cross-checked).
 
-- [ ] **Step 3: Implement `windows.rs` behind the same internal spawn/IPC trait**
+- [x] **Step 3: Implement `windows.rs` behind the same internal spawn/IPC trait**
 
-- [ ] **Step 4: Verify Unix suite still passes**
+- [x] **Step 4: Verify Unix suite still passes**
 
 Run: `set -o pipefail && cargo test --release -p oj supervisor 2>&1 | tail -20 && cargo clippy --release --workspace --all-targets -- -D warnings`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add oj/src/supervisor/windows.rs oj/src/supervisor/mod.rs oj/Cargo.toml Cargo.lock oj/tests/supervisor_windows.rs

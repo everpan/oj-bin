@@ -1,13 +1,11 @@
 //! 父子进程监督者（v0.2.0）：插件无关的 listener 持有者、全局写锁与多槽位滚动换代。
 
 pub mod ipc;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod unix;
+#[cfg(windows)]
+pub mod windows;
 
-#[cfg(unix)]
-use std::os::fd::AsRawFd;
-#[cfg(unix)]
-use std::os::unix::io::FromRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,13 +15,19 @@ use only_js::config::{
     Config, ConfigSource, LoadedConfig, load_cfg_from_doc, load_with_extra, resolve_config_source,
 };
 use serde_json::Value;
-use tokio::io::WriteHalf;
 use tokio::sync::{Mutex, mpsc};
 
 use crate::args::ServeArgs;
 use crate::config_store::ConfigStore;
 use crate::serve_cmd;
-use ipc::{SupToWorker, WorkerToSup, read_frame, write_frame};
+use ipc::{
+    ControlIo, ControlWriter, SupToWorker, WorkerToSup, read_frame, write_frame, writer_arc,
+};
+
+#[cfg(any(unix, windows))]
+use unix as plat;
+#[cfg(windows)]
+use windows as plat;
 
 pub fn should_supervise(config: Option<&str>, config_dir: Option<&Path>) -> Result<bool, String> {
     let src = resolve_config_source_for_boot(config, config_dir)?;
@@ -48,14 +52,29 @@ fn resolve_config_source_for_boot(
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
+pub struct SpawnedTransport {
+    pub child: tokio::process::Child,
+    pub pid: u32,
+    pub ctrl: Option<Box<dyn ControlIo>>,
+    #[cfg(unix)]
+    pub listen_fd: std::os::fd::RawFd,
+    #[cfg(windows)]
+    pub pending_pipe: Option<tokio::net::windows::named_pipe::NamedPipeServer>,
+    #[cfg(windows)]
+    pub listen_socket: usize,
+}
+
+#[cfg(any(unix, windows))]
 struct WorkerSlot {
     pid: u32,
     generation: u64,
-    writer: Arc<Mutex<WriteHalf<tokio::net::UnixStream>>>,
+    writer: ControlWriter,
+    #[cfg(windows)]
+    job: windows::JobGuard,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 enum SupEvent {
     WorkerReady {
         slot: usize,
@@ -74,11 +93,13 @@ enum SupEvent {
         req_id: u64,
         patch: Vec<(String, Option<Value>)>,
         actor: String,
-        writer: Arc<Mutex<WriteHalf<tokio::net::UnixStream>>>,
+        writer: ControlWriter,
+        #[cfg(windows)]
+        job: windows::JobGuard,
     },
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub struct Supervisor {
     args: ServeArgs,
     config_dir: PathBuf,
@@ -97,7 +118,7 @@ pub struct Supervisor {
     pending_applies: std::collections::VecDeque<SupEvent>,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl Supervisor {
     async fn boot(args: ServeArgs) -> Result<Self, String> {
         let source = match args.config.as_deref() {
@@ -195,40 +216,56 @@ impl Supervisor {
         slot: usize,
         events: &mpsc::UnboundedSender<SupEvent>,
     ) -> Result<(), String> {
-        let mut pair = [0i32; 2];
-        if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, pair.as_mut_ptr()) } == -1
-        {
-            return Err(format!("socketpair: {}", std::io::Error::last_os_error()));
-        }
-        let (parent_fd, child_fd) = (pair[0], pair[1]);
-        for fd in pair {
-            unix::set_cloexec(fd, true).map_err(|e| format!("cloexec: {e}"))?;
-        }
-        let child = unix::spawn_worker(&self.args, self.listener.as_raw_fd(), child_fd)
+        let mut transport = plat::spawn_transport(&self.args, &self.listener)
             .map_err(|e| format!("spawn worker {slot}: {e}"))?;
-        unsafe { libc::close(child_fd) };
-        let pid = child.id().expect("spawned child pid");
-        let std_stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(parent_fd) };
-        let stream = unix::to_std_stream(std_stream).map_err(|e| format!("ctrl stream: {e}"))?;
-        let mut stream = stream;
+        let pid = transport.pid;
+        #[cfg(windows)]
+        if let Some(pipe) = transport.pending_pipe.take() {
+            if let Err(e) = pipe.connect().await {
+                let _ = transport.child.kill().await;
+                return Err(format!("connect worker pipe {slot}: {e}"));
+            }
+            transport.ctrl = Some(Box::new(pipe));
+        }
         self.generation += 1;
         let generation = self.generation;
         let init_doc = self.pending_doc.as_ref().unwrap_or(&self.doc);
-        unix::send_init(
-            &mut stream,
-            self.listener.as_raw_fd(),
+        #[cfg(windows)]
+        let job = match windows::assign_job(pid) {
+            Ok(j) => j,
+            Err(e) => {
+                let _ = transport.child.kill().await;
+                return Err(format!("assign job {pid}: {e}"));
+            }
+        };
+        let init = match plat::make_init(
+            &self.listener,
             slot,
             generation,
             self.dsn_mode,
             &self.config_dir,
             init_doc,
-        )
-        .await
-        .map_err(|e| format!("send init to slot {slot}: {e}"))?;
-        let (mut rd, wr) = tokio::io::split(stream);
-        let writer = Arc::new(Mutex::new(wr));
+            &transport,
+            #[cfg(windows)]
+            &job,
+            #[cfg(unix)]
+            &(),
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = transport.child.kill().await;
+                return Err(format!("export listener to slot {slot}: {e}"));
+            }
+        };
+        let mut child = transport.child;
+        let mut ctrl = transport.ctrl.take().expect("transport ctrl");
+        if let Err(e) = write_frame(&mut *ctrl, &init).await {
+            let _ = child.kill().await;
+            return Err(format!("send init to slot {slot}: {e}"));
+        }
+        let (mut rd, wr) = tokio::io::split(ctrl);
+        let writer = writer_arc(wr);
 
-        let mut child = child;
         let tx_exit = events.clone();
         tokio::spawn(async move {
             let status = child.wait().await;
@@ -273,6 +310,8 @@ impl Supervisor {
             pid,
             generation,
             writer,
+            #[cfg(windows)]
+            job,
         });
         Ok(())
     }
@@ -340,7 +379,7 @@ impl Supervisor {
         loop {
             tokio::select! {
                 _ = &mut deadline => {
-                    unix::kill_group(pid);
+                    plat::kill_pid(pid);
                     break;
                 }
                 ev = events.recv() => match ev {
@@ -605,12 +644,12 @@ impl Supervisor {
         }
         tokio::time::sleep_until(deadline).await;
         for (_, pid) in writers {
-            unix::kill_group(pid);
+            plat::kill_pid(pid);
         }
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn cfg_from_doc(
     doc: &Value,
     config_dir: &Path,
@@ -629,7 +668,7 @@ fn cfg_from_doc(
     Ok(c)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub async fn run(args: ServeArgs) -> Result<(), String> {
     let mut sup = Supervisor::boot(args).await?;
     let (tx, mut rx) = mpsc::unbounded_channel();

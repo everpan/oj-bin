@@ -52,6 +52,21 @@ rustyline = "14"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+    "Win32_Networking_WinSock",
+] }
+
 [dev-dependencies]
 # 正向用例签发测试 JWT，验证 oj-auth 守卫验签链路（oj 用 11.0.0；oj-auth 与根测试仍 9.3.1，树内双版本）。
 # v11 无后端 feature 无法自动选定 CryptoProvider（签名即 panic）→ 显式 aws_lc_rs（依赖树已有，零新增节点）。
