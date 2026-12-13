@@ -3733,6 +3733,29 @@ mounts:
 
 **并发**：同一时刻只允许一个热更（HTTP POST 与 JS `server.reloadConfig()` 共享同一把串行锁）；第二个并发触发在拿不到锁时返回 **409 `reload in progress`**（JS 侧抛 `server.reloadConfig: reload in progress (busy)`）。
 
+#### v0.2.0：DSN 表配置 + CRUD（`--config` 指向 DB DSN 时）
+
+`-c` 指向 DB DSN（`mysql://`/`postgres://`/`sqlite://…`）时配置存 `_oj_config` 表，
+`oj serve` 以 supervisor/worker 形态启动（默认；Windows 恒单 worker——nginx 策略），
+`_system/config` 升级为完整 CRUD：
+
+| 动词 | 语义 | 成功 | 失败 |
+|---|---|---|---|
+| `GET` | 脱敏 `doc` + 元数据（`sha256`/`apply_status`/`generation`/`workers[]`/`leader_status`） | 200 | 匿名 401（即使命中 `anonymous_paths`）；非回环且无 `auth:` 403 |
+| `PUT` | `{"patch": {段: 值\|null}}` 或整份**脱敏 doc 回写**（`******` 占位按 masked 路径自动还原为库存原值） | 200（同步换代完成）/ `202` + `rollout_id`（`?wait=0` 仅暂存） | 匿名 401；无 `superadmin` 角色 403；YAML 模式恒 409；body 非 doc/patch 400 |
+| `DELETE ?section=<名>` | 段置空墓碑（等同 patch 值 `null`） | 200 | `auth`/`db`/`server` 保护段缺 `&confirm=reset-<名>` → 400 |
+| `POST ?revert=1` | 清除未提交暂存 | 200 | — |
+| `POST ?rollback=1` | 回滚到上一代 doc（supervisor 内存） | 200（换代执行） | 无上一代 409 |
+| `POST`（空 body） | v1 触发语义；DSN 模式下合并已暂存段一并换代 | 200 `{unchanged/applied/restart_pending/kept_listener/generation}` | — |
+
+**写门禁**：`auth:` 已配 → 必须验签通过且 `roles` 含 `superadmin`（匿名 401、普通用户
+403，先于任何写副作用）；未配 `auth:` → 仅回环可写（运维自举）。**冻结契约**：
+`platform`/`fs` 段变更只报 `restart_pending` 且**不随换代生效**（自提权封堵）——
+supervisor 重启后才生效；其余 `restart_pending` 段（vars/db/…）随滚动换代生效。
+`oj config init --dsn <DSN> [--from config.yaml] [--dry-run]` 离线初始化配置表
+（无 `--from` 用内置最小配置，无需额外文件）；`oj config export --dsn <DSN>
+[--include-pending] [-o file]` 导出。
+
 **代际与可观测**：`GET {base}/_system/config` 返回 `{config_path, sha256, loaded_at, generation, modules}`（`modules` v0.1.122 起；`loaded_at` 为数值 epoch 秒，v0.1.127 起由字符串改为数值——按字符串解析该字段的消费方需适配）；`GET {base}/_system/health` 返回 `{status:"OK", generation, config_path, cfg_sha256, loaded_at, config_age_secs, uptime_secs, pid, cpus, modules}`（诊断字段：进程/运行时信息 + 热更代际指纹，均为低敏无凭据；首次启动 `cfg_sha256` 为空，首次热更后填入；旧路径 `{base}/health` 仍可用，但会告警建议改用 `_system/health`）。
 
 **限制（v1 边界）**：

@@ -1006,7 +1006,7 @@ impl Supervisor {
         }
     }
 
-    async fn shutdown_all(&mut self) {
+    async fn shutdown_all(&mut self, events: &mut mpsc::UnboundedReceiver<SupEvent>) {
         let drain = Duration::from_secs(self.cfg.server.drain_timeout);
         let deadline = tokio::time::Instant::now() + drain;
         let mut writers = Vec::new();
@@ -1015,12 +1015,26 @@ impl Supervisor {
             let pid = slot.pid;
             writers.push((w, pid));
         }
+        let pids: Vec<u32> = writers.iter().map(|(_, p)| *p).collect();
         for (w, _) in &writers {
             let _ = write_frame(&mut *w.lock().await, &SupToWorker::Drain).await;
         }
-        tokio::time::sleep_until(deadline).await;
+        // 有界等全部 worker 退出（提前退完即提前返回，TERM 停机不等满 drain）。
+        let mut exited: Vec<u32> = Vec::new();
+        while exited.len() < pids.len() && tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(500), events.recv()).await {
+                Ok(Some(SupEvent::WorkerExited { pid, .. })) if pids.contains(&pid) => {
+                    exited.push(pid);
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(_) => {}
+            }
+        }
         for (_, pid) in writers {
-            plat::kill_pid(pid);
+            if !exited.contains(&pid) {
+                plat::kill_pid(pid);
+            }
         }
     }
 }
@@ -1060,6 +1074,10 @@ pub async fn run(args: ServeArgs) -> Result<(), String> {
         sup.target_workers,
         std::process::id()
     );
+    // SIGTERM 监听器注册一次（systemd/K8s 停机发 TERM：与 SIGINT 同一优雅排空路径）。
+    #[cfg(unix)]
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .expect("register SIGTERM handler");
     loop {
         tracing::debug!(pending = sup.pending_events.len(), "sup loop");
         // 事件等待：pending 队列优先，否则阻塞 recv（与 ctrl_c 竞争）。tick 兜底
@@ -1069,14 +1087,32 @@ pub async fn run(args: ServeArgs) -> Result<(), String> {
         } else if tx.is_closed() {
             break;
         } else {
-            tokio::select! {
-                e = rx.recv() => e,
-                sig = tokio::signal::ctrl_c() => {
-                    let _ = sig;
-                    break;
+            #[cfg(unix)]
+            {
+                tokio::select! {
+                    e = rx.recv() => e,
+                    sig = tokio::signal::ctrl_c() => {
+                        let _ = sig;
+                        break;
+                    }
+                    // systemd/K8s 停机发 SIGTERM：与 SIGINT 同一优雅排空路径。
+                    _ = sigterm.recv() => {
+                        break;
+                    }
+                    // 2s tick 兜底：try_recv 的结果必须回到 ev（吞掉事件 = 事件黑洞）
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => rx.try_recv().ok(),
                 }
-                // 2s tick 兜底：try_recv 的结果必须回到 ev（吞掉事件 = 事件黑洞）
-                _ = tokio::time::sleep(Duration::from_secs(2)) => rx.try_recv().ok(),
+            }
+            #[cfg(not(unix))]
+            {
+                tokio::select! {
+                    e = rx.recv() => e,
+                    sig = tokio::signal::ctrl_c() => {
+                        let _ = sig;
+                        break;
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => rx.try_recv().ok(),
+                }
             }
         };
         {
@@ -1221,7 +1257,7 @@ pub async fn run(args: ServeArgs) -> Result<(), String> {
             }
         }
     }
-    sup.shutdown_all().await;
+    sup.shutdown_all(&mut rx).await;
     Ok(())
 }
 

@@ -6252,3 +6252,39 @@ const { events } = await jobs.auditQuery({ job: "nightly", tenant: ctx.tenant, l
 4. **同名冲突**：站点 `crontab.yaml` 与模块 `jobs:` 同名 → 启动拒启；模块 `jobs:` 由
    S010 静态校验（cron 5 段 / handler 模块内存在 / overlap·tenantScope 枚举 / timeoutMs>0），
    `timeoutMs` 作为 cron 一次性执行的看门狗预算在运行期生效。
+
+## 场景 95：DSN 表配置——`config init` → supervisor 启动 → CRUD 与热换代（v0.2.0）
+
+**照抄步骤**（SQLite 最小闭环；MySQL/Postgres 同一 DSN 形态）：
+
+```bash
+# 1) 离线初始化配置表（无 --from 即用内置最小配置：server host/port + 证书路径约定 + db.default）
+./bin/oj config init --dsn "mysql://user:pw@host:3306/oj"
+./bin/oj config init --dsn "mysql://user:pw@host:3306/oj" --from deploy/config.yaml --dry-run  # 只打印计划段
+
+# 2) 启动（supervisor/worker 形态默认开启；mounts 经 CLI 折叠，DSN 表存业务段）
+./bin/oj serve -c "mysql://user:pw@host:3306/oj" --api-path src
+
+# 3) 读（认证用户）：脱敏 doc + 元数据
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:9778/v1/api/_system/config
+
+# 4) 写（superadmin）：段补丁；?wait=0 仅暂存（202 + rollout_id）
+curl -X PUT -H "Authorization: Bearer $SA" -H 'content-type: application/json' \
+  -d '{"patch":{"vars":{"RELEASE":"r42"}}}' \
+  'http://127.0.0.1:9778/v1/api/_system/config?wait=0'
+
+# 5) 触发（空 body）：合并暂存段 → 滚动换代（零停机，调用方槽最后排空）
+curl -X POST -H "Authorization: Bearer $SA" http://127.0.0.1:9778/v1/api/_system/config
+
+# 6) 回写脱敏全文（****** 占位自动还原）与保护段删除
+curl -X PUT -H "Authorization: Bearer $SA" -d @masked.json http://127.0.0.1:9778/v1/api/_system/config
+curl -X DELETE -H "Authorization: Bearer $SA" 'http://127.0.0.1:9778/v1/api/_system/config?section=db&confirm=reset-db'
+curl -X POST -H "Authorization: Bearer $SA" 'http://127.0.0.1:9778/v1/api/_system/config?rollback=1'
+
+# 7) 备份导出
+./bin/oj config export --dsn "mysql://user:pw@host:3306/oj" --include-pending -o backup.json
+```
+
+**验收点**：PUT 回包 `restart_pending` 含 `platform`/`fs` 时这两段**不**随换代生效
+（supervisor 重启才生效）；换代期间连续请求零失败、进程数 ≤ `worker_processes+1`；
+`GET` 对密钥类字段恒 `******`。

@@ -100,6 +100,13 @@ oj（only-js）是一个低代码后端框架：你用 JS/TS 写 handler，框�
 - [ ] L2 + L1 测试跑过并全绿
 
 ## 常见陷阱速查
+- **v0.2.0 `_system/config` 写**：`PUT`/`DELETE` 仅 DSN 模式（`-c` 指向 DB DSN）——YAML
+  模式恒 409，热更走 `POST`（空 body）触发；`auth`/`db`/`server` 段删除必须带
+  `&confirm=reset-<名>`；`GET` 回文中的 `******` 占位 PUT 回写会**自动还原**为库存
+  原值——想真把某密钥改成字面 `******` 做不到（fail-closed）；匿名请求即使命中
+  `anonymous_paths` 也在该端点 401（端点自身门禁优先）；`?wait=0` 只暂存（202），
+  换代要再 POST 触发。
+
 
 | 症状 | 原因 |
 |---|---|

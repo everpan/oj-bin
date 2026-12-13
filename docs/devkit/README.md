@@ -750,3 +750,7 @@ v0.1.52 为评审修复版（无新 API）：`ws.broadcast` 收二进制（与 `
 可照抄的场景要进 `scenarios.md`。发布物 `bin/devkit/` 由 `cargo xtask build` 归置
 （含 `global.d.ts` 与 `oj-modules.d.ts` 两份类型声明），
 `cargo test --release -p xtask` 的 devkit 契约用例会校验产物与源文件一致。
+
+> v0.2.0 同步记录：`api-manual.md` 新增 `_system/config` CRUD（DSN 模式）语义与状态码表；
+> `scenarios.md` 新增场景 95（`config init` → supervisor 启动 → CRUD 与热换代）；
+> `SKILL.md` 陷阱速查新增 v0.2.0 `_system/config` 写路径条目。

@@ -192,6 +192,26 @@ WantedBy=multi-user.target
 - 滚动重启（消重启窗口）：新实例 `ExecStartPost` 探针通过后再切流（负载均衡侧），
   而不是先杀旧进程。
 
+### 2.0.1 v0.2.0 supervisor/worker 形态（默认）
+
+v0.2.0 起 `oj serve` **默认以 supervisor/worker 形态运行**：systemd 单元不变（kill/TERM
+打到 supervisor），但运维语义有三处变化——
+
+- **探针**：继续用 `{base}/_system/health`（或旧 `{base}/health`）。要求该端点可用
+  需 `server.reload_api: true`（DSN 模式 `--config <DSN>` 下自动开启）。滚动换代
+  期间探针**零失败**（新槽 Ready 先于旧槽排空），无需放宽探测间隔。
+- **停机超时**：`TimeoutStopSec` 必须 ≥ `server.drain_timeout + 10s`——supervisor
+  收到 TERM 后按 drain_timeout 等待在途请求排空再杀 worker；systemd 提前杀会
+  截断在途请求。K8s 同理：`terminationGracePeriodSeconds >= drain_timeout + 10s`。
+- **多 worker 与容量**：`server.worker_processes`（`0` = CPU 核数）提升并发；换代
+  最坏耗时 ≈ `N × (worker boot + drain_timeout)`，滚动期间任意时刻存活 worker
+  ≤ N+1（内存按 N+1 峰值规划）。**Windows 恒单 worker**（nginx 策略）。
+- **崩溃自愈**：worker 被杀自动补员（3 次重试）；`Restart=on-failure` 只需兜底
+  supervisor 自身崩溃，不必为 worker 退出重启整个单元。
+- **DSN 配置源**：`ExecStart` 的 `-c` 可指向 DB DSN（配置存 `_oj_config` 表）；
+  变更经 `_system/config` CRUD 热更（superadmin 门禁，详见 `docs/devkit/api-manual.md`
+  v0.2.0 节），无需重启 unit。回退单进程形态：`OJ_SUPERVISOR=off`（仅 YAML 模式）。
+
 日志级别另由 `RUST_LOG` 环境变量控制（如 `RUST_LOG=oj=debug`），配置里不能配。
 落盘基于 fd 重定向，**仅 unix**：Windows 上不写日志文件，终端输出强制保留并告警。
 **例外**：启动失败的最终退出原因总是直写终端（console 关闭也不例外），便于立即调整。

@@ -821,6 +821,9 @@ async fn given_running_server_when_sigterm_then_tasks_stop_and_process_exits() {
             "--api-path",
             &root.join("src").display().to_string(),
         ])
+        // 钉死 v1 单进程停机语义（断言 shutdown/task 停机日志行；supervisor 形态
+        // 由 config_api_e2e 覆盖）。
+        .env("OJ_SUPERVISOR", "off")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -2415,12 +2418,14 @@ fn reload_platform_fixture(name: &str, port: u16) -> (PathBuf, PathBuf, String) 
 }
 
 /// spawn `oj serve` 子进程并轮询 health 至就绪（≤120s）。返回 (child, 诊断缓冲)。
-/// `health_base`：health 端点所在挂载前缀（如 "/pf/api"）。
+/// `health_base`：health 端点所在挂载前缀（如 "/pf/api"）。`supervise`：true =
+/// v0.2.0 supervisor/worker 形态；false = 钉死 v1 单进程语义的用例。
 #[cfg(unix)]
 async fn boot_reload_serve(
     cfg_path: &Path,
     port: u16,
     health_base: &str,
+    supervise: bool,
 ) -> (ServeChild, std::sync::Arc<std::sync::Mutex<String>>) {
     // 端口预占检查：残留进程占口时立即归因失败，避免就绪探测打到旧服务上。
     let probe_addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
@@ -2435,6 +2440,9 @@ async fn boot_reload_serve(
     let mut child = ServeChild(
         std::process::Command::new(env!("CARGO_BIN_EXE_oj"))
             .args(["serve", "-c", &cfg_path.display().to_string()])
+            // supervise=false：钉死 v1 单进程形态的用例（热装配/cron 存活语义）；
+            // true：走 v0.2.0 supervisor/worker（reload_api 语义）。
+            .env("OJ_SUPERVISOR", if supervise { "on" } else { "off" })
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -2563,7 +2571,7 @@ async fn req_rel(addr: std::net::SocketAddr, method: &str, path: &str) -> (u16, 
 async fn given_reload_api_when_privileged_module_calls_reload_config_then_applies() {
     let _g = lock();
     let (root, cfg_path, cfg) = reload_platform_fixture("js", 19988);
-    let (mut child, out_buf) = boot_reload_serve(&cfg_path, 19988, "/pf/api").await;
+    let (mut child, out_buf) = boot_reload_serve(&cfg_path, 19988, "/pf/api", true).await;
     let addr: std::net::SocketAddr = "127.0.0.1:19988".parse().unwrap();
 
     // S5：非特权模块 → NotCapable: not platform-privileged。
@@ -2633,7 +2641,7 @@ async fn given_reload_api_when_privilege_segments_change_then_restart_pending_an
 {
     let _g = lock();
     let (root, cfg_path, cfg) = reload_platform_fixture("seg", 19989);
-    let (mut child, out_buf) = boot_reload_serve(&cfg_path, 19989, "/pf/api").await;
+    let (mut child, out_buf) = boot_reload_serve(&cfg_path, 19989, "/pf/api", true).await;
     let addr: std::net::SocketAddr = "127.0.0.1:19989".parse().unwrap();
 
     // S4：改 fs 段（readonly）→ restart_pending 含 fs，不进 applied。
@@ -2799,7 +2807,7 @@ async fn hot_apply_install_uninstall_cycle() {
     let lock_a: std::collections::BTreeMap<String, String> =
         std::iter::once(("a".to_string(), "0.1.0".to_string())).collect();
     oj::manifest::save_lock(&root.join("dist/manifests.yaml"), &lock_a).unwrap();
-    let (mut child, out_buf) = boot_reload_serve(&cfg_path, port, "/v1/api").await;
+    let (mut child, out_buf) = boot_reload_serve(&cfg_path, port, "/v1/api", false).await;
     let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
 
     // 装前：b 404，a 基线正常。
@@ -2891,7 +2899,7 @@ async fn hot_apply_squatting_rejected() {
     let lock_shop: std::collections::BTreeMap<String, String> =
         std::iter::once(("shop".to_string(), "0.1.0".to_string())).collect();
     oj::manifest::save_lock(&root.join("dist/manifests.yaml"), &lock_shop).unwrap();
-    let (mut child, out_buf) = boot_reload_serve(&cfg_path, port, "/pf/api").await;
+    let (mut child, out_buf) = boot_reload_serve(&cfg_path, port, "/pf/api", false).await;
     let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let (st, body) = req_rel(addr, "GET", "/pf/api/admin/x/").await;
     assert_eq!(
@@ -2970,7 +2978,7 @@ async fn hot_apply_uninstall_last_module() {
         false,
     )
     .await;
-    let (mut child, out_buf) = boot_reload_serve(&cfg_path, port, "/v1/api").await;
+    let (mut child, out_buf) = boot_reload_serve(&cfg_path, port, "/v1/api", false).await;
     let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let (st, body) = req_rel(addr, "GET", "/v1/api/a/list/").await;
     assert_eq!(st, 200, "baseline: {body}\n{}", out_buf.lock().unwrap());
@@ -3054,7 +3062,7 @@ async fn cron_survives_reload_fires_once() {
     );
     let cfg_path = root.join("config.yaml");
     std::fs::write(&cfg_path, &cfg).unwrap();
-    let (mut child, out_buf) = boot_reload_serve(&cfg_path, port, "/v1/api").await;
+    let (mut child, out_buf) = boot_reload_serve(&cfg_path, port, "/v1/api", false).await;
     let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let count = || async {
         let (st, body) = req_rel(addr, "GET", "/v1/api/cronmod/count/").await;

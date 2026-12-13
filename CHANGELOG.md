@@ -24,6 +24,50 @@
   `_system/config` CRUD 与跨平台 supervisor/worker 零停机滚动换代（详见
   `docs/superpowers/specs/2026-11-11-table-config-overlay-design.md`）。
 
+**`oj serve` 父子进程监督者（默认开启）**：
+
+- `oj serve` 默认以 supervisor/worker 形态启动：父进程持监听 socket，业务跑在
+  worker 子进程里（监听 FD 继承）。`server.worker_processes`（`0` = CPU 核数）
+  多 worker；滚动换代任意时刻存活 ≤ N+1。**Windows 沿用 nginx 策略恒为单
+  worker**（监听共享机制 WSADuplicateSocketW 保留）。`OJ_SUPERVISOR=off` 回退
+  v1 单进程形态（仅 YAML 模式；DSN 强制监督者）。
+- 零停机语义：`POST/PUT` 触发的换代先拉新槽 Ready 再排空旧槽；调用方槽排最后
+  且 held 到响应写回后；`server.drain_timeout` 界定排空上限，超时强杀。
+  最坏换代耗时 ≈ `N × (worker boot + drain_timeout)`。
+- 崩溃自愈：worker 退出/被杀自动补员（3 次重试）；supervisor 自身退出即随
+  systemd/K8s 重启策略恢复。
+
+**`--config` 双形态**：
+
+- `-c` 指向 YAML 文件 → 原行为（磁盘 diff 热更）；指向 DB DSN（`mysql://` /
+  `postgres://` / `sqlite://…`）→ 配置存 `_oj_config` 表：首启缺表自动建表并从
+  `config.yaml`（或内置最小配置）导入；`OJ_SUPERVISOR=off` 在 DSN 模式报错。
+- 新 CLI：`oj config init [--dsn …] [--from config.yaml] [--dry-run]`（无
+  `--from` 时用内置最小配置初始化，无需额外文件）与 `oj config export --dsn …
+  [--include-pending] [-o file]`。
+
+**`_system/config` CRUD（DSN 模式）**：
+
+- `GET` 返回脱敏 `doc` + supervisor 元数据（`sha256`/`apply_status`/`generation`/
+  `workers[]`/`leader_status`）；密码/密钥类字段一律 `******`。
+- `PUT`（superadmin）：`{"patch": {段: 值|null}}` 或整份脱敏 doc 回写——回写中的
+  `******` 占位按 masked 路径自动还原为库存原值（仅占位路径允许 `******`）；
+  `?wait=0` → `202` + `rollout_id`（仅暂存），缺省同步等换代完成。
+- `DELETE ?section=<名>`：段置空墓碑；`auth`/`db`/`server` 保护段需
+  `&confirm=reset-<名>`。
+- `POST ?revert=1` 清未提交暂存；`POST ?rollback=1` 回滚到上一代 doc；
+  `POST`（空 body）为 v1 触发语义（DSN 模式下会合并已暂存段一并换代）。
+- 写门禁：`auth:` 已配 → 必须验签通过且 `roles` 含 `superadmin`（匿名 401、
+  普通用户 403）；未配 `auth:` → 仅回环可写。`GET` 要求认证（匿名即使命中
+  `anonymous_paths` 也 401）。YAML 模式 `PUT`/`DELETE` 恒 `409`（走 POST 触发）。
+- 冻结契约：`platform`/`fs` 段变更只报 `restart_pending` 且**不随换代生效**
+  （自提权封堵），supervisor 重启后才生效；其余 `restart_pending` 段（vars/db/…）
+  随换代生效——「需重启」由滚动换代本身兑现。
+
+**文档**：`docs/devkit/api-manual.md`（`_system/config` CRUD 语义与状态码）、
+`docs/ops-manual.md`（systemd/K8s 探针与 `TimeoutStopSec`）、`docs/devkit/SKILL.md`
+（陷阱速查）同步更新。
+
 ## v0.1.159
 
 **评审收口修复（v0.1.148..HEAD 高优评审 8 项）**：

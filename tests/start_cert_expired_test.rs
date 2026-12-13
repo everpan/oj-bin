@@ -26,6 +26,10 @@ fn host_plugin_triple() -> String {
 #[tokio::test]
 #[should_panic(expected = "certificate")]
 async fn test_start_fails_when_cert_expired_and_grace_over() {
+    // 钉死 v1 单进程启动中止语义（panic 载荷断言）；supervisor 形态的启动失败
+    // 归 config_api_e2e 的子进程用例覆盖。edition 2024：set_var 是 unsafe。
+    // SAFETY: 单测线程独占进程 env（tokio::test 默认单线程），无并发读。
+    unsafe { std::env::set_var("OJ_SUPERVISOR", "off") };
     let now = now_secs();
     let dir = TempDir::new().unwrap();
     let (cert, key) = write_cert(dir.path(), now - 2000, now - 1000); // 已过期 1000 秒
