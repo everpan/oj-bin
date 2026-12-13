@@ -2,7 +2,8 @@
 //! 端到端网关装配在 oj/tests/e2e.rs（mini-vector 夹具）。
 
 use super::vector::{
-    ProgressState, VectorProgressRegistry, validate_collection, validate_dimension, validate_metric,
+    MAX_TRACKED_TICKETS, ProgressState, VectorProgressRegistry, validate_collection,
+    validate_dimension, validate_metric,
 };
 
 /// 白名单命中放行（fail-open WHERE allowed）。
@@ -67,4 +68,20 @@ fn given_ticket_when_progress_then_state_machine_persists() {
 
     reg.forget("vt-1");
     assert!(reg.snapshot("vt-1").is_none(), "回收后可查: 无");
+}
+
+/// 评审回归：票据注册表有界——超过 MAX_TRACKED_TICKETS 后最老 ticket 被淘汰，
+/// 最新 ticket 仍可查，长跑进程不无限涨内存。
+#[test]
+fn progress_registry_evicts_oldest_beyond_cap() {
+    let reg = VectorProgressRegistry::new();
+    for i in 0..=MAX_TRACKED_TICKETS {
+        reg.start(&format!("vt-{i}"), 10);
+    }
+    assert!(reg.snapshot("vt-0").is_none(), "最老票据应被淘汰");
+    assert!(reg.snapshot("vt-1").is_some(), "容量边界内的次老票据保留");
+    assert!(
+        reg.snapshot(&format!("vt-{MAX_TRACKED_TICKETS}")).is_some(),
+        "最新票据保留"
+    );
 }

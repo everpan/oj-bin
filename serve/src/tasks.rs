@@ -340,6 +340,7 @@ async fn run_once_handler(
     pool.submit_once(only_js::bridge::task_pool::OnceJob {
         name: entry.name.clone(),
         path: entry.path.clone(),
+        budget: entry.budget_ms.map(std::time::Duration::from_millis),
     });
     st.registry.log.record(
         "tasks.commands",

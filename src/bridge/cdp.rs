@@ -609,8 +609,9 @@ fn process_alive(pid: u32) -> bool {
 
 /// 扫 `<chrome_dir>/p<pid>` 兄弟目录，清无主者（重启换 pid 后旧进程的整棵 profile
 /// 根不再被引用）。单例创建处调用一次；best-effort——IO 失败静默，下次启动再试。
-/// 存活判定：unix `kill(pid, 0)` 探活（存活/EPERM → 保留；非 unix 无探测原语，按
-/// 目录名直删）；非 `p<数字>` 名与自身 pid 跳过。
+/// 存活判定：unix `kill(pid, 0)` 探活（存活/EPERM → 保留）；非 unix 无探活原语，
+/// 保守跳过跨 pid 清扫（防同 config_dir 第二进程误删首进程活 profile）；非 `p<数字>`
+/// 名与自身 pid 跳过。
 pub fn sweep_stale_profile_roots(chrome_dir: &std::path::Path, own_pid: u32) {
     let Ok(entries) = std::fs::read_dir(chrome_dir) else {
         return;
@@ -624,15 +625,23 @@ pub fn sweep_stale_profile_roots(chrome_dir: &std::path::Path, own_pid: u32) {
         else {
             continue;
         };
-        if pid == own_pid {
-            continue;
-        }
-        #[cfg(unix)]
-        if process_alive(pid) {
+        if pid == own_pid || !can_sweep_pid(pid) {
             continue;
         }
         let _ = std::fs::remove_dir_all(e.path());
     }
+}
+
+#[cfg(unix)]
+fn can_sweep_pid(pid: u32) -> bool {
+    !process_alive(pid)
+}
+
+// shortcut: Windows 无进程探活原语，跳过跨 pid 清扫；接入 windows-sys OpenProcess 探活后恢复。
+#[cfg(not(unix))]
+fn can_sweep_pid(pid: u32) -> bool {
+    let _ = pid;
+    false
 }
 
 /// 泵命令。

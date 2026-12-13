@@ -161,7 +161,9 @@ fn locks_changed_per_file_cross_mount_move() {
 /// B19 后半：vars/oidc/db_query/db_trace/ws 冻结段改动 → restart_pending（不再误标 applied）。
 #[test]
 fn diff_configs_frozen_sections_now_restart_pending() {
-    for key in ["vars", "oidc", "db_query", "db_trace", "ws"] {
+    for key in [
+        "vars", "oidc", "db_query", "db_trace", "ws", "work", "chrome",
+    ] {
         let old = base_doc();
         let mut new = base_doc();
         new[key] = serde_yaml::from_str("x: 1").unwrap();

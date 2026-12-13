@@ -591,6 +591,8 @@ pub fn parse_crontab_line(line: &str) -> Result<(CronExpr, String), String> {
 pub struct OnceJob {
     pub name: String,
     pub path: PathBuf,
+    /// 任务级看门狗预算（模块 jobs.timeoutMs / 注册表 budget_ms）；None 回落 30s 缺省。
+    pub budget: Option<Duration>,
 }
 
 /// 池化任务执行体：W 个 Worker 线程，long 任务静态轮询分配，本地轮转 loop_body；
@@ -913,9 +915,8 @@ impl TaskPool {
             serde_json::json!({ "task": job.name }),
         );
         let flag = Arc::new(AtomicBool::new(false));
-        let exit = bridge
-            .run_task(&job.path, flag, Duration::from_secs(30))
-            .await;
+        let grace = job.budget.unwrap_or(Duration::from_secs(30));
+        let exit = bridge.run_task(&job.path, flag, grace).await;
         match exit {
             super::TaskExit::Stopped => {
                 self.registry.bump_run(&job.name);

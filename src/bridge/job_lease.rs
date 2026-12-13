@@ -11,13 +11,13 @@
 //!   DB 租约，而非站点 crontab 的单机权威 `resume` 闸。
 //! - 标识符全是框架自有表/列名（固定字符串），值一律绑定参数——杜绝 SQL 注入。
 //!
-//! 进程级资源（实例身份、建表缓存）用 `OnceLock`/`Mutex<HashSet>` 共享；不进
+//! 进程级资源（实例身份、建表缓存）用 `OnceLock`/`Mutex` 共享；不进
 //! `StableState`（无配置段、无 ABI 影响），热更沿用同一进程身份即可。
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use deno_core::{OpState, op2};
@@ -56,10 +56,11 @@ pub fn instance_id() -> &'static str {
     })
 }
 
-/// 建表缓存：键 = accessor 指针地址（每个物理库一次）。幂等 DDL，缓存仅省往返。
-fn ddl_cache() -> &'static Mutex<HashSet<usize>> {
-    static CACHE: OnceLock<Mutex<HashSet<usize>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashSet::new()))
+/// 建表缓存：键 = accessor 指针地址 + Weak 存活校验（防旧连接析构后地址复用
+/// 误判已建表——并行单测各自独立 sqlite::memory: 即命中过此 ABA）。幂等 DDL。
+fn ddl_cache() -> &'static Mutex<HashMap<usize, Weak<dyn DataAccessor>>> {
+    static CACHE: OnceLock<Mutex<HashMap<usize, Weak<dyn DataAccessor>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn now_ms() -> i64 {
@@ -181,12 +182,14 @@ fn default_da(state: &Rc<RefCell<OpState>>) -> Result<Arc<dyn DataAccessor>, JsE
 
 async fn ensure_tables(da: &Arc<dyn DataAccessor>) -> Result<(), JsErrorBox> {
     let key = Arc::as_ptr(da) as *const () as usize;
-    if ddl_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains(&key)
     {
-        return Ok(());
+        let mut g = ddl_cache().lock().unwrap_or_else(|e| e.into_inner());
+        match g.get(&key).and_then(Weak::upgrade) {
+            Some(alive) if Arc::ptr_eq(&alive, da) => return Ok(()),
+            _ => {
+                g.remove(&key);
+            }
+        }
     }
     let dial = da.dialect();
     let lease = match dial {
@@ -244,7 +247,7 @@ async fn ensure_tables(da: &Arc<dyn DataAccessor>) -> Result<(), JsErrorBox> {
     ddl_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(key);
+        .insert(key, Arc::downgrade(da));
     Ok(())
 }
 
@@ -317,13 +320,21 @@ async fn do_acquire(da: &Arc<dyn DataAccessor>, a: &AcquireArgs) -> Result<Acqui
             .await
             .map_err(|e| arg(CODE_DB, format!("jobs.acquire 读租约失败: {e}")))?;
         let cur = rows.first();
+        if let Some(r) = cur {
+            let until = as_i64(r.get("lease_until")).unwrap_or(0);
+            let own = r.get("owner").and_then(|v| v.as_str()).unwrap_or("");
+            // 本人持有未过期租约（含 release 提升后为排队方预留的租约）：直接交还
+            // 既有 fence——被提升实例轮询 acquire 即领到 release 配发的同一令牌。
+            if own == owner && until > now {
+                return Ok(Acquire::Won {
+                    fence: as_i64(r.get("fence")).unwrap_or(0),
+                    owner: owner.clone(),
+                });
+            }
+        }
         let free = match cur {
             None => true,
-            Some(r) => {
-                let until = as_i64(r.get("lease_until")).unwrap_or(0);
-                let own = r.get("owner").and_then(|v| v.as_str()).unwrap_or("");
-                until <= now || own == owner
-            }
+            Some(r) => as_i64(r.get("lease_until")).unwrap_or(0) <= now,
         };
         if free {
             let fence = super::db_seq::next_seq_value(da.as_ref(), "oj_job_fence")
@@ -653,6 +664,15 @@ async fn release_core(
     da.exec_with_params(&qdel, &dp)
         .await
         .map_err(|e| arg(CODE_DB, format!("jobs.queue 出队失败: {e}")))?;
+    emit_audit_raw(
+        da,
+        &key.job,
+        &key.tenant,
+        &key.slot,
+        "JOB_PROMOTED",
+        &json!({ "owner": next_owner, "fence": fence, "ttlMs": DEFAULT_TTL_MS }),
+    )
+    .await?;
     Ok(Release::Promoted(next_owner, fence))
 }
 
@@ -771,8 +791,9 @@ pub async fn op_jobs_renew(
     Ok(json!({ "renewed": renewed, "fence": opts.fence }))
 }
 
-/// 释放 + 队列提升：释放当前租约，并把最老的一条排队项提升为新持有人
-/// （新 fence），返回 promoted 供调用方接续执行——这就是 overlap=queue 的串行化。
+/// 释放 + 队列提升：释放当前租约，把最老排队项提升为新持有人（预留 30s 租约 +
+/// 新 fence，落 JOB_PROMOTED 审计）。排队方在 TTL 内轮询 `jobs.acquire` 领取同一
+/// fence 后接续执行——这就是 overlap=queue 的串行化交接。
 #[op2]
 #[serde]
 pub async fn op_jobs_release(

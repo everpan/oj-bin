@@ -985,7 +985,32 @@ async fn js_worker_post_budget_ms_overrides() {
     mgr.shutdown_join();
 }
 
-/// 终审#5：onerror 只收死亡类——busy 门禁错误不触发（且 kind 保形状上抛），
+/// 评审回归：构造期 / per-post `budgetMs: 0` 视为未声明，回落缺省预算而非武装
+/// 0ms 看门狗立即强杀 worker。
+#[tokio::test(flavor = "current_thread")]
+async fn js_worker_zero_budget_falls_back_to_default() {
+    let dir = work_module_fx(
+        r#"export default { get: async () => {
+            const w = new Worker("./w", { budgetMs: 0 });
+            try {
+              const r = await w.post({ x: 1 }, { budgetMs: 0 });
+              w.terminate();
+              json.ok({ ok: true, r });
+            } catch (e) { json.ok({ ok: false, kind: e.kind }); }
+        } };"#,
+        Some(
+            "onmessage = async (e) => { const t0 = Date.now(); while (Date.now() - t0 < 100) { await 0; } postMessage({echo: e.message.x}); };\n",
+        ),
+    );
+    let mgr = WorkerManager::new(make_bridge(), work_limits(2000, 60_000, 1 << 20, 2));
+    let b = work_bridge(&dir, Some(mgr.clone()));
+    let data = work_run(&b, &dir.join("api.js"), "get").await;
+    assert_eq!(
+        data["ok"], true,
+        "budgetMs: 0 应回落缺省预算而非秒杀: {data}"
+    );
+    mgr.shutdown_join();
+}
 /// terminated（忙者即时收敛路径）触发。
 #[tokio::test(flavor = "current_thread")]
 async fn js_worker_onerror_death_whitelist() {

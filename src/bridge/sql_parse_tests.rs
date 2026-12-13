@@ -793,3 +793,31 @@ async fn sql_parse_duckdb_unsupported_construct_fails_loud() {
     assert_eq!(v["data"]["dialect"], "duckdb", "错误带 dialect: {v}");
     assert_eq!(v["data"]["construct"], "QUALIFY", "错误点名构造: {v}");
 }
+
+/// 评审回归：duckdb 字符串字面量 / 双引号标识符 / 注释中的关键字（QUALIFY、
+/// read_csv( 等）不得被未覆盖构造扫描误判；真实 QUALIFY 仍报错且 offset 精确。
+#[tokio::test(flavor = "current_thread")]
+async fn sql_parse_duckdb_ignores_keywords_in_literals_and_comments() {
+    let (b, _) = new_bridge();
+    let cap = b
+        .run_with(
+            r#"const q = "SELECT 'QUALIFY' AS kw, \"PIVOT\" FROM t -- read_csv(\n/* PIVOT */ WHERE id = 1";
+               const r = sql.parse(q, { dialect: "duckdb" });
+               let e = null;
+               try { sql.parse("SELECT 'x' FROM t QUALIFY row_number() OVER () = 1", { dialect: "duckdb" }); } catch (x) { e = x; }
+               json.ok({ col: r.columns[0].column, table: r.tables[0].name, errOffset: e && e.offset });"#,
+            RequestInfo::default(),
+        )
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_slice(&cap.body).unwrap();
+    assert_eq!(
+        v["data"]["table"], "t",
+        "字面量/注释中的关键字不应误报: {v}"
+    );
+    assert_eq!(v["data"]["col"], "PIVOT", "双引号标识符正常解析: {v}");
+    assert_eq!(
+        v["data"]["errOffset"], 18,
+        "真实 QUALIFY 的 offset 不应漂移: {v}"
+    );
+}

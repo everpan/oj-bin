@@ -1516,11 +1516,19 @@ pub fn op_work_new(
             "worker heapLimitBytes below minimum (32MiB)",
         ));
     }
+    // 0 与 task 平面 extract_budget_ms 同口径：视为未声明，回落 manager 缺省预算，
+    // 不武装 0ms 看门狗把首跑立即打死。
     let budget_ms = match opts.get("budgetMs") {
         None | Some(Value::Null) => None,
-        Some(Value::Number(n)) => Some(n.as_u64().ok_or_else(|| {
-            JsErrorBox::generic("worker budgetMs must be a non-negative integer")
-        })?),
+        Some(Value::Number(n)) => match n.as_u64() {
+            Some(0) => None,
+            Some(ms) => Some(ms),
+            None => {
+                return Err(JsErrorBox::generic(
+                    "worker budgetMs must be a non-negative integer",
+                ));
+            }
+        },
         Some(_) => return Err(JsErrorBox::generic("worker budgetMs must be a number")),
     };
     let base_dir = module_base_dir(state)?;
@@ -1566,6 +1574,7 @@ pub async fn op_work_post(
     // 溢出）按缺省处理——本 op 不抛的既有口径，与 new Worker 的显式校验不同面。
     let per_post = budget_ms
         .and_then(|ms| u64::try_from(ms).ok())
+        .filter(|&ms| ms > 0)
         .map(Duration::from_millis);
     let payload = WorkPayload {
         json: msg,

@@ -1763,7 +1763,9 @@ pg 风格 `::` cast 与 `ILIKE`、反引号标识符（转写为 pg 双引号，
 `dialect:"duckdb"`（回显调用方方言）。**子集外构造 fail-loud**：`QUALIFY` / `PIVOT` /
 `UNPIVOT`、`read_*()` 表函数、duckdb 专有时间函数、`::STRUCT/LIST/...` 集合 cast 一律抛
  `reason:"unsupported_duckdb_syntax"`（附 `construct` / `snippet` / `offset`），绝不静默按 pg
-解析出误导 AST。duckdb 下语法错误的 `location` 偏移基于转写后 SQL。
+解析出误导 AST。扫描前先屏蔽单引号字符串、双引号/反引号标识符与 `--`/`/* */` 注释
+（等长空格替换，真实构造的 `offset` 不漂移），故 `'QUALIFY'` 字面量或注释里的关键字不误报。
+duckdb 下语法错误的 `location` 偏移基于转写后 SQL。
 
 **返回字段**：
 
@@ -2293,6 +2295,9 @@ const p = await vector.progress(ticket); // { state:"running", processed, total 
 // state: pending → running → done | failed
 ```
 
+进度票据存于进程级有界注册表（容量 4096，超出按 FIFO 淘汰最老票据，防长跑进程频繁
+migrate 无限涨内存）；被淘汰或重启前的旧票查询报 `OJ_VECTOR` unknown ticket。
+
 宿主侧闸（插件不可绕过），按序执行：
 
 1. **后端在位（闸 0）**：后端轴经 `vector.axis`（默认 `vector`）在装配期**收编**出
@@ -2380,11 +2385,11 @@ const { events } = await jobs.auditQuery({ job: "nightly", tenant: "t1", limit: 
 
 | 方法 | 语义 |
 |---|---|
-| `acquire(opts)` | 抢租约。`owner` 缺省 = 本实例身份（`hostname-pid-random`）；`overlap` ∈ `skip`（默认）\| `queue`；`ttlMs` 缺省 30000、上限 3600000。Won 返回单调 `fence`；SKIPPED 回传当前持有人 `fence`（败方无独立令牌）；queue 满抛 `OJ_JOB_CAPACITY` |
+| `acquire(opts)` | 抢租约。`owner` 缺省 = 本实例身份（`hostname-pid-random`）；`overlap` ∈ `skip`（默认）\| `queue`；`ttlMs` 缺省 30000、上限 3600000。Won 返回单调 `fence`；SKIPPED 回传当前持有人 `fence`（败方无独立令牌）；queue 满抛 `OJ_JOB_CAPACITY`。同一 `owner` 持有未过期租约时幂等返回既有 `fence`——被提升的排队实例在 30s TTL 内轮询 `acquire` 即领到 `release` 配发的同一令牌 |
 | `check(opts)` | fencing 校验：`fence` 仍是当前有效令牌（且未过期）→ `{valid:true}`；否则 `{valid:false}` 并落 `JOB_FENCED_REJECT` 审计。**任何副作用前必调** |
 | `renew(opts)` | 续期（同 fence 不换号）：过期令牌拒续（`{renewed:false}`），陈旧 owner 无权复活 |
-| `release(opts)` | 释放 + 队列提升：`{released:true, promoted}` 或 `{released:false}`（陈旧/已失效 fence）。`overlap=queue` 时把最老排队项提升为新持有人并配发新 fence，实现串行化 |
-| `audit(opts)` | 显式补审计事件（抢约/跳过/释放由网关自动落盘）；`event` 1..64 字符 |
+| `release(opts)` | 释放 + 队列提升：`{released:true, promoted}` 或 `{released:false}`（陈旧/已失效 fence）。`overlap=queue` 时把最老排队项提升为新持有人、预留 30s 租约并配发新 fence（落 `JOB_PROMOTED` 审计）；排队方须在 TTL 内轮询 `acquire` 领取该 fence 后执行，超期未领租约自动回收可重放 |
+| `audit(opts)` | 显式补审计事件（抢约/跳过/提升/释放由网关自动落盘）；`event` 1..64 字符 |
 | `auditQuery(opts)` | 审计检索：`job`/`tenant` 过滤（空 = 不过滤），`limit` 缺省 100、钳 1..1000。DB 持久化，重启后仍可按 job/tenant 定位 |
 
 **触发路径**：模块 `manifest.yaml` 的 `jobs:` 声明的 job 由**每实例投递**（各实例都收到
@@ -2393,7 +2398,8 @@ cron 触发），去重靠本网关的 DB 租约；这**不同于**站点级 `cr
 （沿用任务池同名拒启）。模块声明的 `jobs:` 经结构检查 **S010** 静态校验（cron 5 段、
 handler 须模块内存在的 `.ts`/`.js`、`overlap` ∈ skip\|queue、`tenantScope` ∈
 per-tenant\|global、`timeoutMs` > 0、job 名安全）——非法声明在 `oj build --check` /
-启动前置拦截，不留到运行期变成不可检索的丢单。
+启动前置拦截，不留到运行期变成不可检索的丢单。`timeoutMs`（缺省 600000）作为该 cron
+一次性执行的看门狗预算在运行期生效，超时强杀并标记任务失败。
 
 **框架表**（自动建，不进业务 schema）：`oj_job_lease`（租约，PK=`(job,tenant,slot)`）、
 `oj_job_queue`（overlap=queue 等待队列）、`oj_job_audit`（落盘审计）、复用 `_oj_sequences`
@@ -3062,8 +3068,8 @@ w.terminate();                                                   // 显式回收
 
 | 成员 | 签名 | 说明 |
 |---|---|---|
-| `constructor` | `new Worker(spec, {heapLimitBytes?, budgetMs?})` | spec 为**项目内本地路径、不写扩展名**（见下）；`heapLimitBytes` 缺省 = `server.js_heap_limit_bytes`，显式值（或该缺省值）< 32MiB 同步拒绝；`budgetMs` 为该 Worker 的缺省任务预算，缺省 = `work.budget_ms`（30s）。构造同步阻塞至 entry 装载回执（spawn 失败同步可见） |
-| `post` | `await w.post(msg, {budgetMs?, bytes?})` | 投递工单，resolve **首条回报**：纯 JSON 回报 resolve 为消息本体；带字节回报 resolve 为 `{message, bytes}`（bytes 是 Uint8Array）。`bytes` 传 ArrayBuffer/TypedArray 视图；`budgetMs` 只覆盖本笔工单预算（非法值回落 Worker 缺省）。**永不同步 throw**——门禁失败（busy/overweight/死亡）一律以错误信封 **reject** |
+| `constructor` | `new Worker(spec, {heapLimitBytes?, budgetMs?})` | spec 为**项目内本地路径、不写扩展名**（见下）；`heapLimitBytes` 缺省 = `server.js_heap_limit_bytes`，显式值（或该缺省值）< 32MiB 同步拒绝；`budgetMs` 为该 Worker 的缺省任务预算，缺省 = `work.budget_ms`（30s）；`budgetMs: 0` 视为未声明（回落缺省，不武装 0ms 看门狗秒杀首跑）。构造同步阻塞至 entry 装载回执（spawn 失败同步可见） |
+| `post` | `await w.post(msg, {budgetMs?, bytes?})` | 投递工单，resolve **首条回报**：纯 JSON 回报 resolve 为消息本体；带字节回报 resolve 为 `{message, bytes}`（bytes 是 Uint8Array）。`bytes` 传 ArrayBuffer/TypedArray 视图；`budgetMs` 只覆盖本笔工单预算（`0` 或非法值回落 Worker 缺省）。**永不同步 throw**——门禁失败（busy/overweight/死亡）一律以错误信封 **reject** |
 | `recv` | `await w.recv()` | 拉取后续缓冲回报（无则挂起；worker 死亡则以信封 reject）。**无推送回调**——回报缓冲在 slab，主 isolate 是池化的（请求间隙归还池闲置），只能在当前已 checkout 的 isolate 内拉取消费 |
 | `onerror` | `w.onerror = (e) => {}` | **只收死亡类**（oom/crashed/terminated）；同一信封同时 reject 在途 post/recv。handler/busy/overweight 类**不经 onerror**，只走 reject/throw |
 | `terminate` | `w.terminate()` | 即时收敛：忙者（在跑脚本）跨线程 terminate 在跑 isolate、不等预算边界，在途工单落 kind=terminated；空闲者走唤醒收敛。terminate 后同句柄 post/recv 报 kind=terminated（非 crashed） |
@@ -3745,7 +3751,7 @@ mounts:
 
 - **幂等**：归一后落盘文件 sha256 **与 manifests 锁（`dist/manifests.yaml`，release 树）双双未变** → 返回 `{"code":0,"msg":"unchanged","generation":<n>}`，不装配、不 swap。（v0.1.122 起锁纳入变化检测：只改锁不改 config 也会触发装配——装/卸模块免重启的检测面。）`unchanged` 的语义是「**活代已与盘上一致**」（闸门状态只在 commit 成功时更新）——调用方（如安装器）应把它当**幂等成功**处理，要强制重装配用 `?force=1`，不要改 config 凑 diff。force 不改变闸门基线。
 - **段 diff 三清单**（每次成功 swap 返回）：
-  - `restart_pending`：后端段（`db`/`redis`/`blob`/`es`/`broker`/`smtp`/`ldap`/`kafkas`/`rabbits`/`plugins`/`plugins_dir`/`secrets`）、**特权面段（`platform`/`fs`）**、**冻结段（`vars`/`oidc`/`db_query`/`db_trace`/`ws`，v0.1.122 起）**与**装配期冻结段（`db_access`/`db_client`/`db_session`/`audit`/`mgmt`/`predict`——v0.1.147 补 `predict`：网关配置装配期进 StableState，热改授权/白名单须重启生效，不再假 `applied`）**——已验证合法，但本代沿用旧连接池/旧插件后端/旧授权面/旧装配期常量，**重启后生效**。特权面段不热生效是安全语义：特权模块不能热改自己的 API/exec/fs 白名单（防自提权）；冻结段不热生效是「装配期冻结」红线（**v0.1.122 行为修正**：旧版把 `vars` 等静默误标进 `applied`，实际并未热生效——现如实归入 `restart_pending`）。
+  - `restart_pending`：后端段（`db`/`redis`/`blob`/`es`/`broker`/`smtp`/`ldap`/`kafkas`/`rabbits`/`plugins`/`plugins_dir`/`secrets`）、**特权面段（`platform`/`fs`）**、**冻结段（`vars`/`oidc`/`db_query`/`db_trace`/`ws`，v0.1.122 起）**与**装配期冻结段（`db_access`/`db_client`/`db_session`/`audit`/`mgmt`/`predict`/`vector`/`work`/`chrome`——网关与 `WorkerManager`/`ChromeManager` 进程级单例均装配期冻结，热改须重启生效，不再假 `applied`）**——已验证合法，但本代沿用旧连接池/旧插件后端/旧授权面/旧装配期常量，**重启后生效**。特权面段不热生效是安全语义：特权模块不能热改自己的 API/exec/fs 白名单（防自提权）；冻结段不热生效是「装配期冻结」红线（**v0.1.122 行为修正**：旧版把 `vars` 等静默误标进 `applied`，实际并未热生效——现如实归入 `restart_pending`）。
   - **`auth` 段键粒度（v0.1.146）**：`auth.anonymous_paths` 自 v0.1.122 起随换代即时生效（宿主前置管线随影子装配 per-App 重建）——**仅 anonymous_paths 变化归 `applied`**（市场首装给新模块接线匿名端点不再产生无谓的重启要求）；`jwt_secret`/`signing_method`/token 时长/`cookie` 走 oj-auth 插件 init 期冻结 cfg（热更复用 Backend 不重 init），**任一冻结键变化仍整段报 `restart_pending`**（含混合变化，fail-closed 一次性重启生效）。剥离 anon 后剩余为空 mapping 视同段缺席（缺席 = 全缺省，不算冻结键变化）。
   - `kept_listener`：`server` 段（port/host/证书路径）——listener 永生，本代沿旧，改了也**下个进程**才生效。
   - `applied`：其余段（`mounts`/`tenant`/`tasks`）——本代即生效；v0.1.122 起追加 **manifests 锁 diff 条目**（见下「热装配」）。

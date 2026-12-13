@@ -12,7 +12,7 @@
 //! 红线：collection 名只做白名单匹配，**绝不拼进 SQL 标识符**；维度/数量上限 fail-loud。
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
@@ -83,10 +83,19 @@ pub struct Progress {
     pub total: u64,
 }
 
+/// 票据容量上界：长跑进程频繁 migrate 时淘汰最老 ticket（同 predict CancelledTicketRegistry）。
+pub(crate) const MAX_TRACKED_TICKETS: usize = 4096;
+
+#[derive(Default)]
+struct ProgressInner {
+    entries: HashMap<String, Progress>,
+    order: VecDeque<String>,
+}
+
 /// 进程级进度注册表（装配期 Arc 注入，跨 Bridge 同源；壳不可变、内部 Mutex 可变）。
 #[derive(Default)]
 pub struct VectorProgressRegistry {
-    inner: Mutex<HashMap<String, Progress>>,
+    inner: Mutex<ProgressInner>,
 }
 
 impl VectorProgressRegistry {
@@ -97,7 +106,15 @@ impl VectorProgressRegistry {
     /// migrate 发起时登记票据（pending）。
     pub fn start(&self, ticket: &str, total: u64) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.insert(
+        if g.entries.contains_key(ticket) {
+            return;
+        }
+        if g.order.len() >= MAX_TRACKED_TICKETS
+            && let Some(old) = g.order.pop_front()
+        {
+            g.entries.remove(&old);
+        }
+        g.entries.insert(
             ticket.to_string(),
             Progress {
                 state: ProgressState::Pending,
@@ -105,12 +122,13 @@ impl VectorProgressRegistry {
                 total,
             },
         );
+        g.order.push_back(ticket.to_string());
     }
 
     /// 更新进度（插件上报 progress 时经网关落入）。
     pub fn update(&self, ticket: &str, processed: u64, total: u64, state: ProgressState) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(p) = g.get_mut(ticket) {
+        if let Some(p) = g.entries.get_mut(ticket) {
             p.processed = processed;
             p.total = total;
             p.state = state;
@@ -119,12 +137,12 @@ impl VectorProgressRegistry {
 
     pub fn snapshot(&self, ticket: &str) -> Option<Progress> {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.get(ticket).cloned()
+        g.entries.get(ticket).cloned()
     }
 
     pub fn forget(&self, ticket: &str) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.remove(ticket);
+        g.entries.remove(ticket);
     }
 }
 

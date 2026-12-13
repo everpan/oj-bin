@@ -250,6 +250,7 @@ async fn given_stopping_when_run_once_then_rejected_without_status_change() {
             &OnceJob {
                 name: "nightly".into(),
                 path: PathBuf::from("/t/nightly.ts"),
+                budget: None,
             },
         )
         .await

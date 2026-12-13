@@ -18,6 +18,29 @@
 
 ## v0.1.159（未打标签）
 
+**评审收口修复（v0.1.148..HEAD 高优评审 8 项）**：
+
+- **FIX-1（jobs `overlap=queue` 提升闭环）**：`release` 提升排队项后预留 30s 租约并落
+  `JOB_PROMOTED` 审计；同一 `owner` 未过期租约的 `jobs.acquire` 幂等返回既有 `fence`，
+  被提升实例轮询 `acquire` 即领到同一令牌（此前提升后无人持有可执行凭证，排队任务悬空）。
+  `ddl_cache` 改存 `Weak<dyn DataAccessor>` + `Arc::ptr_eq` 校验，修掉连接析构后地址复用
+  跳过建表的 ABA 竞态。devkit 场景 94 改为可照抄的有界轮询领取范式。
+- **FIX-2（热更 `work` / `chrome` 归 `restart_pending`）**：`chrome` 补入
+  `known_top_level_keys()`（此前改动完全进不了 diff），`work` / `chrome` 随进程级单例
+  `WorkerManager` / `ChromeManager` 如实报 `restart_pending`，不再假 `applied`。
+- **FIX-3（DuckDB 字面量/注释误报）**：`sql.parse(..., {dialect:"duckdb"})` 未覆盖构造扫描前
+  等长屏蔽单引号字符串、双引号/反引号标识符与 `--`/`/* */` 注释，`'QUALIFY'` 等字面量或
+  注释中的关键字不再误抛 `unsupported_duckdb_syntax`，真实构造 `offset` 不漂移。
+- **FIX-4（vector 票据有界）**：`VectorProgressRegistry` 容量封顶 4096，FIFO 淘汰最老票据。
+- **FIX-5（Worker `budgetMs: 0`）**：`new Worker(..., {budgetMs: 0})` 与 `w.post(..., {budgetMs: 0})`
+  视为未声明回落缺省预算（对齐 task 平面），不再武装 0ms 看门狗首跑即杀。
+- **FIX-6（Windows Chrome profile 防误删）**：非 Unix 平台无进程探活原语，跳过跨 pid 的
+  `.oj-chrome/p<pid>` 清扫，避免同 `config_dir` 第二进程删掉首进程活 profile。
+- **FIX-7（模块 `jobs.<name>.timeoutMs` 生效）**：写入 `TaskEntry.budget_ms` 并透传
+  `OnceJob.budget` 至 `run_task` 看门狗，不再只校验不执行。
+- **FIX-8（sheet `engine_deferred` 暂存回收）**：inline `open` 遇引擎 off-loop 提前返回时
+  立即删除暂存工作簿与目录，不再滞留 TMPDIR 等 1 小时孤儿清扫。
+
 **升级链路缺口修复（阶段 1 / P0，按四路评审修订的分阶段计划推进）**：
 
 - **UPG-04**：api.ts 跨路由 import 守卫前移至 `checks::run` 作为 S009，`oj build --check` 与

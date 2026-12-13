@@ -135,6 +135,28 @@ async fn given_overlap_queue_when_second_trigger_then_promoted_on_release() {
         check_fence_core(&db, &k, f2).await.unwrap(),
         "B 接管后 fence 有效"
     );
+
+    // 评审回归：B 在 TTL 内轮询 acquire 必须领到 release 配发的同一 fence（不被覆盖），
+    // 且第三方 C 在此期间只能排队、不得抢占 B 的租约。
+    let claimed = do_acquire(&db, &acquire("nightly", "t3", "r1", "inst-B", "queue"))
+        .await
+        .unwrap();
+    assert!(
+        matches!(claimed, Acquire::Won { fence, .. } if fence == f2),
+        "被提升方轮询 acquire 须领到同一 fence {f2}，got {claimed:?}"
+    );
+    let third = do_acquire(&db, &acquire("nightly", "t3", "r1", "inst-C", "queue"))
+        .await
+        .unwrap();
+    assert!(
+        matches!(third, Acquire::Queued { depth: 1 }),
+        "B 持约期间 C 只能入队，got {third:?}"
+    );
+    let audit = audit_query_core(&db, "nightly", "t3", 100).await.unwrap();
+    assert!(
+        audit.iter().any(|r| r["event"] == "JOB_PROMOTED"),
+        "提升须落 JOB_PROMOTED 审计: {audit:?}"
+    );
 }
 
 /// BDD：租户隔离——不同 tenant 的同名 job 在同 slot 各自拿租约，互不阻塞。

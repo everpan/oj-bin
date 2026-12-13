@@ -82,6 +82,15 @@ devkit 四件同步：api-manual §2 manifest jobs: + §6 jobs.* 节 + §13 限�
 四行、场景 94、sample/global.d.ts `JobApi` / `JobKey` / `JobAuditEvent` / `JobOverlap`；
 oj-predict 0.1.0 → 0.1.1（cancel op），oj-db-jdbc 0.1.142 → 0.1.143。
 
+v0.1.159 评审收口修复：① `jobs` `overlap=queue` 提升后预留 30s 租约 + 落 `JOB_PROMOTED`
+审计，同 `owner` 未过期租约 `acquire` 幂等返回同一 `fence`（排队方须在 TTL 内轮询领取，
+场景 94 已给范式）；`ddl_cache` 修地址复用 ABA。② 热更 `work:` / `chrome:` 如实报
+`restart_pending`（`chrome` 补入 `known_top_level_keys`）。③ `sql.parse` duckdb 扫描前屏蔽
+字符串/引用标识符/注释，字面量关键字不误报且 `offset` 不漂移。④ `vector` 进度票据封顶 4096
+FIFO 淘汰。⑤ Worker 构造与 `post` 的 `budgetMs: 0` 回落缺省预算。⑥ Windows 跳过跨 pid
+Chrome profile 清扫防误删活实例。⑦ 模块 `jobs.<name>.timeoutMs` 接入 cron 看门狗运行期预算。
+⑧ sheet inline `open` 遇 `engine_deferred` 立即回收暂存文件。devkit 四件同步。
+
 v0.1.152 已落地部分：**P3 接线项——readChunks/writeChunks 暴露为 blob global 方法**——
 v0.1.151 的「业务 handler 面包装接线在后续任务」披露解除：`blob.writeChunks(key, chunks,
 opts?)`（`Promise<{bytes}>`，chunks 任意同步/异步 iterable，async function* 产块）与

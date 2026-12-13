@@ -2298,13 +2298,13 @@ globalThis.Worker = class Worker {
   async post(msg, opts) {
     const bytes = ojWorkerBytes(opts && opts.bytes);
     // per-post budgetMs overrides the constructor-level budget for this ticket
-    // only (null = fall back to the handle default); invalid values use the
+    // only (null = fall back to the handle default); 0 or invalid values use the
     // default (op_work_post never throws by contract). Non-integers must be
     // dropped here: serde_v8 rejects them before the op body runs and the
     // catch below would mislabel it "message not serializable (circular?)".
     const b = opts && opts.budgetMs;
     const budgetMs =
-      typeof b === "number" && Number.isInteger(b) && b >= 0 ? b : null;
+      typeof b === "number" && Number.isInteger(b) && b > 0 ? b : null;
     let r;
     try {
       r = await op_work_post(this.id, msg, bytes, budgetMs);

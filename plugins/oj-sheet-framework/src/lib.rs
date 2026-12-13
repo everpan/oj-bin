@@ -242,10 +242,14 @@ fn unstage_close(session_id: Option<&str>) {
         .unwrap_or_else(|error| error.into_inner())
         .remove(sid);
     if let Some(path) = path {
-        let _ = std::fs::remove_file(&path);
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::remove_dir(dir);
-        }
+        remove_staged_file(&path);
+    }
+}
+
+fn remove_staged_file(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::remove_dir(dir);
     }
 }
 
@@ -261,12 +265,7 @@ fn record_staged_path(path: PathBuf, response: &[u8]) {
                 .unwrap_or_else(|error| error.into_inner())
                 .insert(sid, path);
         }
-        _ => {
-            let _ = std::fs::remove_file(&path);
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::remove_dir(dir);
-            }
-        }
+        _ => remove_staged_file(&path),
     }
 }
 
@@ -356,6 +355,9 @@ pub fn dispatch_core_with_id<E: SheetEngine + ?Sized>(
     let response = match engine.handle_line(&line) {
         Some(response) => response.into_bytes(),
         None => {
+            if let Some(path) = staged_path {
+                remove_staged_file(&path);
+            }
             return Ok(error_envelope(
                 request_id,
                 "engine_deferred",
@@ -563,6 +565,39 @@ mod tests {
             code(&dispatch_core_with_id(&mut engine, "rid", "recalc_cells", "{}").unwrap()),
             "engine_deferred"
         );
+    }
+
+    /// 评审回归：inline open 遇引擎 off-loop（engine_deferred）时立即回收暂存文件，
+    /// 不留未登记孤儿目录等 1h 清扫。
+    #[test]
+    fn deferred_inline_open_cleans_staged_file() {
+        let _g = GATE.lock().unwrap();
+
+        struct DeferringEngine;
+        impl SheetEngine for DeferringEngine {
+            fn handle_line(&mut self, _line: &str) -> Option<String> {
+                None
+            }
+        }
+        let mut engine = DeferringEngine;
+        let before = staged_dir_count();
+        let args =
+            json!({ "bytes": STANDARD.encode(b"deferred-bytes"), "name": "d.xlsx" }).to_string();
+        let resp = dispatch_core_with_id(&mut engine, "rid-def", "open", &args).unwrap();
+        assert_eq!(code(&resp), "engine_deferred");
+        assert_eq!(staged_dir_count(), before, "deferred 分支须清掉暂存目录");
+        assert!(staged().lock().unwrap().is_empty());
+    }
+
+    fn staged_dir_count() -> usize {
+        let prefix = format!("sheet-stage-{}-", std::process::id());
+        std::fs::read_dir(std::env::temp_dir())
+            .map(|rd| {
+                rd.flatten()
+                    .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+                    .count()
+            })
+            .unwrap_or(0)
     }
 
     /// 孤儿清扫：未登记超龄目录回收、在册活会话跳过。TTL=0 的 sweep 侧用有界轮询

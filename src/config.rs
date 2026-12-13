@@ -1727,6 +1727,7 @@ pub fn known_top_level_keys() -> &'static [&'static str] {
         "secrets",
         "ws",
         "work",
+        "chrome",
         "platform",
         "db_access",
         "db_client",

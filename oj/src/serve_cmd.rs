@@ -705,9 +705,9 @@ fn diff_configs(
             // U-1 v0.1.93：访问控制策略段（`db_access:` / `db_client:`）改动**不强行热生效**
             // —— StableState 不可变，强行热改会破坏红线。纳入已知键并标 restart_pending，
             // 让运维明确知道「改了这两段必须重启」，消除旧授权静默盲区的误标 `applied`。
-            "db_access" | "db_client" | "db_session" | "audit" | "mgmt" | "predict" | "vector" => {
-                restart_pending.push((*key).to_string())
-            }
+            // work / chrome：WorkerManager 与 ChromeManager 均为进程级单例，热更沿用旧实例。
+            "db_access" | "db_client" | "db_session" | "audit" | "mgmt" | "predict" | "vector"
+            | "work" | "chrome" => restart_pending.push((*key).to_string()),
             // 冻结段（v0.1.122 D4）：vars（部署期常量）/ oidc / db_query / db_trace / ws
             // 改动随热更生效会破坏「装配期冻结」红线或 WS 池代际语义——归 restart_pending，
             // 不再落入默认 applied 臂（旧代码的静默误标）。

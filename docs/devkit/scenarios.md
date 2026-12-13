@@ -6208,16 +6208,30 @@ export async function run(ctx: { tenant: string }) {
 }
 ```
 
-### ② overlap=queue：第二轮入队，首轮 release 提升（串行化）
+### ② overlap=queue：第二轮入队，首轮 release 提升后轮询领取（串行化）
 
 ```ts
 // 第二个触发实例（首轮未完）：acquire 返回 {acquired:false, queued:true, depth:1}
-// 首轮 release 时自动把最老排队项提升为新持有人：
+// 首轮 release 时自动把最老排队项提升为新持有人（预留 30s 租约 + 落 JOB_PROMOTED 审计）：
 //   {released:true, promoted:{owner:"inst-B", fence:<更大的单调号>}}
-// 被提升方用自己的新 fence 继续 check → 执行 → release，实现串行消费。
-const a2 = await jobs.acquire({ ...key, owner: "inst-B", overlap: "queue" });
-// a2.queued === true → 本轮不执行，等待被提升后再跑。
+// 被提升方 B 在 TTL 内轮询 acquire（同一 owner），领到同一 fence 后再 check → 执行 → release：
+const deadline = Date.now() + 25_000; // < 30s 提升租约 TTL，留出执行窗口
+let a2 = await jobs.acquire({ ...key, owner: "inst-B", overlap: "queue" });
+while (!a2.acquired && Date.now() < deadline) {
+  await new Promise((r) => setTimeout(r, 200));
+  a2 = await jobs.acquire({ ...key, owner: "inst-B", overlap: "queue" });
+}
+if (a2.acquired) {
+  try {
+    // a2.fence 即首轮 release 提升时配发的 fence；每次副作用前照 ① 做 jobs.check
+  } finally {
+    await jobs.release({ ...key, owner: "inst-B", fence: a2.fence });
+  }
+}
 ```
+
+> 注意：`queued:true` 时直接 return 且无人再调 `acquire`，被预留的 30s 租约到期后会回收，
+> 队列消费不会自动跨进程回调——必须保留轮询领取循环（或在上层调度器重投）。
 
 ### ③ 审计检索（DB 持久化，重启后仍可按 job/tenant 定位）
 
@@ -6234,6 +6248,7 @@ const { events } = await jobs.auditQuery({ job: "nightly", tenant: ctx.tenant, l
    「至多一次 + 可恢复」而非恰好一次，业务须配幂等键。长任务周期 `jobs.renew` 续期。
 3. **`overlap` 不是并发开关**：`skip` 跳过（记 `JOB_SKIPPED`）、`queue` 排队
    （入 `oj_job_queue`，满 10000 报 `OJ_JOB_CAPACITY`）；别期望 `released:true` 等于
-   全局只跑一次。
+   全局只跑一次。`queue` 提升后由被提升方轮询 `jobs.acquire` 领取 fence（30s TTL）。
 4. **同名冲突**：站点 `crontab.yaml` 与模块 `jobs:` 同名 → 启动拒启；模块 `jobs:` 由
-   S010 静态校验（cron 5 段 / handler 模块内存在 / overlap·tenantScope 枚举 / timeoutMs>0）。
+   S010 静态校验（cron 5 段 / handler 模块内存在 / overlap·tenantScope 枚举 / timeoutMs>0），
+   `timeoutMs` 作为 cron 一次性执行的看门狗预算在运行期生效。

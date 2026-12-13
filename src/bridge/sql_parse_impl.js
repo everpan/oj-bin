@@ -58,9 +58,64 @@ const DUCKDB_UNSUPPORTED = [
   { re: /::\s*(struct|list|map|union|enum)\b/i, name: "duckdb collection cast type" },
 ];
 
+// Blank out string literals, quoted identifiers, and comments with spaces
+// (preserving length and newlines) so the unsupported-construct regexes only
+// inspect real SQL tokens, not text like 'QUALIFY' or `-- read_csv(`.
+function maskDuckDbNonCode(sql) {
+  let out = "";
+  let i = 0;
+  const n = sql.length;
+  while (i < n) {
+    const c = sql[i];
+    const next = sql[i + 1];
+    if (c === "'" || c === '"' || c === "`") {
+      out += " ";
+      i++;
+      while (i < n) {
+        const ch = sql[i];
+        out += ch === "\n" ? "\n" : " ";
+        i++;
+        if (ch === c) {
+          if (sql[i] === c) {
+            out += " ";
+            i++;
+          } else {
+            break;
+          }
+        }
+      }
+      continue;
+    }
+    if (c === "-" && next === "-") {
+      while (i < n && sql[i] !== "\n") {
+        out += " ";
+        i++;
+      }
+      continue;
+    }
+    if (c === "/" && next === "*") {
+      out += "  ";
+      i += 2;
+      while (i < n && !(sql[i] === "*" && sql[i + 1] === "/")) {
+        out += sql[i] === "\n" ? "\n" : " ";
+        i++;
+      }
+      if (i < n) {
+        out += "  ";
+        i += 2;
+      }
+      continue;
+    }
+    out += c;
+    i++;
+  }
+  return out;
+}
+
 function rewriteDuckDb(sql) {
+  const code = maskDuckDbNonCode(sql);
   for (const u of DUCKDB_UNSUPPORTED) {
-    const m = u.re.exec(sql);
+    const m = u.re.exec(code);
     if (m) {
       fail(
         "unsupported_duckdb_syntax",

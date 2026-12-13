@@ -472,7 +472,9 @@ pub fn assemble_tasking(
                 mj.name, mj.module
             ));
         }
-        registry.upsert(TaskEntry::cron(mj.name.clone(), mj.path, mj.expr));
+        registry.upsert(
+            TaskEntry::cron(mj.name.clone(), mj.path, mj.expr).with_budget(Some(mj.timeout_ms)),
+        );
         registry.mark_module_job(&mj.name);
         eprintln!(
             "module job: {}/{} → every-instance trigger (overlap={}, scope={}, timeout={}ms)",
@@ -589,6 +591,7 @@ fn spawn_cron_driver(
                     pool.submit_once(OnceJob {
                         name: fresh.name.clone(),
                         path: fresh.path.clone(),
+                        budget: fresh.budget_ms.map(Duration::from_millis),
                     });
                     // 触发路径隔离（REQ-CQ-01）：模块 job 走每实例投递 + 运行期 DB
                     // 租约去重，事件类型与站点 crontab 单机权威分开，便于按 job 检索。
@@ -1563,7 +1566,7 @@ mod module_job_tests {
         let d = tmpdir("assemble");
         write(
             d.join("report/manifest.yaml"),
-            "name: report\ndesc: d\nversion: 0.1.0\njobs:\n  nightly:\n    cron: \"0 3 * * *\"\n    handler: \"jobs/n.ts\"\n",
+            "name: report\ndesc: d\nversion: 0.1.0\njobs:\n  nightly:\n    cron: \"0 3 * * *\"\n    handler: \"jobs/n.ts\"\n    timeoutMs: 5000\n",
         );
         write(d.join("report/jobs/n.ts"), "export {};\n");
         let flag = Arc::new(AtomicBool::new(false));
@@ -1590,7 +1593,11 @@ mod module_job_tests {
         )
         .unwrap();
         let pool = tasking.pool.expect("module job must assemble a pool");
-        assert!(pool.registry.get("nightly").is_some());
+        assert_eq!(
+            pool.registry.get("nightly").and_then(|e| e.budget_ms),
+            Some(5000),
+            "jobs.timeoutMs 必须落到运行期看门狗预算"
+        );
         assert!(
             pool.registry.is_module_job("nightly"),
             "module job must be marked as every-instance trigger path"
