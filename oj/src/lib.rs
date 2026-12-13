@@ -33,6 +33,7 @@ pub mod schema;
 pub mod secret_cmd;
 pub mod seed;
 pub mod serve_cmd;
+pub mod supervisor;
 pub mod tasks;
 pub mod test_cmd;
 pub mod test_ext;

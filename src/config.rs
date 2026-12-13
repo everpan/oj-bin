@@ -1410,6 +1410,9 @@ pub struct TasksCfg {
     pub crontab: String,
     /// 执行事件日志（JSONL；disabled = 不写盘）。
     pub event_log: TaskEventLogCfg,
+    /// 多 worker 任务归属（v0.2.0）：leader（默认，仅 0 号槽跑 cron/TLA）| all（各槽自建池，需 DB 租约）。
+    #[serde(default = "default_tasks_run_on")]
+    pub run_on: String,
 }
 
 /// 池化任务执行体配置。
@@ -1497,6 +1500,7 @@ impl Default for TasksCfg {
             pool: TaskPoolCfg::default(),
             crontab: "task/crontab.yaml".into(),
             event_log: TaskEventLogCfg::default(),
+            run_on: default_tasks_run_on(),
         }
     }
 }
@@ -1887,6 +1891,10 @@ fn default_js_heap_limit_bytes() -> u64 {
 /// 注：不可复用 `oj::schema::default_true` —— 那会出现 `only-js` 反向依赖 `oj`。
 fn default_true() -> bool {
     true
+}
+
+fn default_tasks_run_on() -> String {
+    "leader".into()
 }
 
 fn default_worker_processes() -> usize {

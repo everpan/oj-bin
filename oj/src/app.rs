@@ -2149,6 +2149,34 @@ impl App {
         // seed、路由共用同一份「哪个目录是模块」的判定。
         module_index: Option<Arc<ModuleIndex>>,
     ) -> Result<App, String> {
+        self::App::from_config_as_worker(
+            cfg,
+            top,
+            config_dir,
+            fixtures,
+            profiles,
+            reuse_backend,
+            reload_slot,
+            module_index,
+            0,
+        )
+        .await
+    }
+
+    /// 监督者 worker 装配入口（v0.2.0）：`worker_index > 0` 跳过启动迁移与 seed 重放，
+    /// 防止多 worker 并发改库（`verify` 亦仅在 0 号槽执行，非 0 号信任首代门禁）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn from_config_as_worker(
+        cfg: Config,
+        top: &serde_json::Value,
+        config_dir: &Path,
+        fixtures: bool,
+        profiles: &ResourceProfiles,
+        reuse_backend: Option<Arc<Backend>>,
+        reload_slot: Option<Arc<only_js::bridge::reload_bridge::ReloadSlot>>,
+        module_index: Option<Arc<ModuleIndex>>,
+        worker_index: usize,
+    ) -> Result<App, String> {
         // 挂载解析（v0.1.58）：结构校验（程序化构造的 cfg 不经 load 层，这里兜底）→
         // 归一 / canonicalize / 逐条目 dev-release（规则 4）。primary = 第一条 api 挂载
         // （base/loader 全局 ts 取自它；迁移/seed/fixtures 逐 api 树循环）；纯静态时
@@ -2251,8 +2279,8 @@ impl App {
         // 迁移门禁（§4.6，先于 seed）：dev 默认 auto（apply），release 默认 verify
         // （M003/M004 校验，账本落后拒启）；`migrate_on_start: off` 为逃生门。
         // 热更路径强制 verify-only（dev 默认 auto-apply 会打生产库，§5 ②）。
-        let gate = if reused {
-            "verify"
+        let gate = if reused || worker_index > 0 {
+            "off"
         } else {
             migrate_gate_of(&cfg, ts)
         };
@@ -2304,7 +2332,7 @@ impl App {
         eprintln!("oj: startup: migrate gate ({gate}) {:?}", t_asm.elapsed());
         // 种子重放（P0）：各 api 树的模块 seed.sql（§8-1）。热更复用时不重放
         // （种子是一次性初始化，重载不应再灌库，§5 ②）。
-        if !reused {
+        if !reused && worker_index == 0 {
             for (tdir, _) in &trees {
                 crate::seed::replay_all(stable.dbs.get(db_key), tdir, module_index.as_deref())
                     .await?;
@@ -2831,6 +2859,15 @@ impl App {
         let listener = tokio::net::TcpListener::bind(addr)
             .await
             .map_err(|e| format!("bind: {e}"))?;
+        self.serve_graceful_on(listener, shutdown).await
+    }
+
+    /// 监督者模式（v0.2.0）：复用父进程继承的 listener，不再重复 bind。
+    pub async fn serve_graceful_on(
+        &self,
+        listener: tokio::net::TcpListener,
+        shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> Result<(SocketAddr, JoinHandle<()>), String> {
         let bound = listener
             .local_addr()
             .map_err(|e| format!("local_addr: {e}"))?;
@@ -2853,6 +2890,16 @@ impl App {
         let listener = tokio::net::TcpListener::bind(addr)
             .await
             .map_err(|e| format!("bind: {e}"))?;
+        self.serve_hot_reload_on(listener, rs, shutdown).await
+    }
+
+    /// 监督者模式（v0.2.0）：复用父进程继承的 listener 启动可热更服务。
+    pub async fn serve_hot_reload_on(
+        &self,
+        listener: tokio::net::TcpListener,
+        rs: std::sync::Arc<serve::reload::ReloadState>,
+        shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> Result<(SocketAddr, JoinHandle<()>), String> {
         let bound = listener
             .local_addr()
             .map_err(|e| format!("local_addr: {e}"))?;
