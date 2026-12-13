@@ -96,6 +96,39 @@ fn parse_password(v: Option<&Value>) -> Result<Option<String>, String> {
     }
 }
 
+/// REQ-A4（v0.1.159）：`describe().vendorCapabilities` 覆盖的七方言（与 §5.5 vendor
+/// 识别表输出名同源）。工厂级 `describe()` 无连接上下文，故以矩阵而非单字段透出。
+/// 宿主仅把这些能力串当路由提示，不拼进任何 SQL 标识符（见设计 §3.3）。
+pub const VENDOR_DIALECTS: &[&str] = &[
+    "duckdb",
+    "snowflake",
+    "databricks",
+    "clickhouse",
+    "trino",
+    "kyuubi",
+    "heavydb",
+];
+
+/// 七方言统一开放的最小目录摄取能力面：下游据此走统一 `db.catalog` / `db.listTables`，
+/// 不再各模块手写 `information_schema`。真实 SQL 可行性由宿主分级门控（duckdb 转写 + fail-loud
+/// 子集见 REQ-PARSE 阶段），本矩阵只声明「这些方言是候选」，不越权承诺执行成功。
+pub const VENDOR_CAPS: &[&str] = &["catalog", "list_tables"];
+
+/// 构造 `describe().vendorCapabilities` 的 JSON 对象串（键固定排序，便于对账与测试）。
+pub fn vendor_capabilities_json() -> String {
+    let caps = VENDOR_CAPS
+        .iter()
+        .map(|c| format!("\"{c}\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    let entries = VENDOR_DIALECTS
+        .iter()
+        .map(|v| format!("\"{v}\":[{caps}]"))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{{{entries}}}")
+}
+
 /// vendor 识别表（spec §5.5）：`jdbc:<vendor>:...` 的子协议段 → 方言族。
 /// 仅识别，不改变运行时行为（`dialect()` 恒 "jdbc"）；结果用于诊断日志/错误文案。
 /// 未知 vendor 原样透出；`&'static` 签名下以 Box::leak 承载（每连接一次，量级可忽略）。

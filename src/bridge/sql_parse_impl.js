@@ -10,8 +10,12 @@ import nodeSqlParser from "ext:bridge_ext/vendor_sql_parser.js";
 const DIALECTS = [
   "mysql", "mariadb", "postgresql", "sqlite", "snowflake", "transactsql",
   "trino", "bigquery", "hive", "flinksql", "db2", "redshift", "athena", "noql",
+  "duckdb",
 ];
 const DIALECT_ALIASES = { pg: "postgresql", mssql: "transactsql" };
+
+// v0.1.159 (REQ-PARSE): recursive-lineage depth budget (stack-overflow guard).
+const MAX_LINEAGE_DEPTH = 32;
 
 // Budget: input length cap (chars), mirroring yaml.parse's bounded-parse style.
 // The AST JSON can reach ~10x the input size -- that is the caller's cost, the
@@ -27,6 +31,92 @@ function fail(reason, message, extra) {
     for (const k of Object.keys(extra)) e[k] = extra[k];
   }
   throw e;
+}
+
+// ---------------------------------------------------------------------------
+// DuckDB -> postgresql rewrite (v0.1.159, frozen compatible subset)
+//
+// Compatible subset: standard SELECT / CTE / JOIN / WHERE / GROUP BY /
+// ORDER BY / LIMIT, pg-style `::` casts and ILIKE, plus backtick-quoted
+// identifiers (rewritten to pg double quotes). Anything outside the subset
+// fails loudly with `unsupported_duckdb_syntax` -- never silently parsed as pg
+// (that would produce a misleading AST for SQL pg cannot actually express).
+// ---------------------------------------------------------------------------
+
+const DUCKDB_UNSUPPORTED = [
+  { re: /\bQUALIFY\b/i, name: "QUALIFY" },
+  { re: /\bPIVOT\b/i, name: "PIVOT" },
+  { re: /\bUNPIVOT\b/i, name: "UNPIVOT" },
+  {
+    re: /\bread_(csv|parquet|json|ndjson|text|csv_auto|json_auto)\s*\(/i,
+    name: "read_* table function",
+  },
+  {
+    re: /\b(strftime|strptime|epoch_ms|make_timestamp)\s*\(/i,
+    name: "duckdb time function",
+  },
+  { re: /::\s*(struct|list|map|union|enum)\b/i, name: "duckdb collection cast type" },
+];
+
+function rewriteDuckDb(sql) {
+  for (const u of DUCKDB_UNSUPPORTED) {
+    const m = u.re.exec(sql);
+    if (m) {
+      fail(
+        "unsupported_duckdb_syntax",
+        "sql.parse: duckdb construct not supported: " + u.name,
+        {
+          dialect: "duckdb",
+          construct: u.name,
+          snippet: sql.slice(m.index, m.index + 48),
+          offset: m.index,
+        },
+      );
+    }
+  }
+  // Backtick identifiers -> pg double quotes, skipping single-quoted strings
+  // (a backtick inside '...' is a literal, not an identifier delimiter).
+  let out = "";
+  let inSingle = false;
+  for (let i = 0; i < sql.length; i++) {
+    const c = sql[i];
+    if (inSingle) {
+      out += c;
+      if (c === "'") {
+        if (sql[i + 1] === "'") out += sql[++i]; // doubled '' escape
+        else inSingle = false;
+      }
+      continue;
+    }
+    if (c === "'") {
+      inSingle = true;
+      out += c;
+      continue;
+    }
+    if (c === "`") {
+      let j = i + 1;
+      let id = "";
+      while (j < sql.length) {
+        if (sql[j] === "`") {
+          if (sql[j + 1] === "`") { id += "`"; j += 2; continue; }
+          break;
+        }
+        id += sql[j++];
+      }
+      if (j >= sql.length) {
+        fail("unsupported_duckdb_syntax", "sql.parse: unterminated backtick identifier", {
+          dialect: "duckdb",
+          construct: "backtick identifier",
+          offset: i,
+        });
+      }
+      out += '"' + id.replace(/"/g, '""') + '"';
+      i = j;
+      continue;
+    }
+    out += c;
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -307,6 +397,103 @@ function collectLineage(ast, ctes) {
 }
 
 // ---------------------------------------------------------------------------
+// Recursive lineage (v0.1.159, REQ-PARSE Task 4.1)
+//
+// `lineage[].sources` stays single-level (frozen golden contract). These
+// helpers compute a PARALLEL top-level `sourcesRecursive` that follows CTE /
+// derived definitions all the way to base tables. Three guards keep it safe:
+//   - dedup key includes the path (DAG branches to the same base survive);
+//   - `visited` is a stack (removed on unwind) so a repeated CTE in a DAG is
+//     NOT mistaken for a cycle, while a genuine self-reference is;
+//   - `depth` budget `MAX_LINEAGE_DEPTH` bounds stack growth.
+// ---------------------------------------------------------------------------
+
+/** Recursive pass-through against one scope entry (CTE / derived / base). */
+function resolveThroughRecursive(entry, column, scope, visited, path, depth) {
+  if (entry.kind === "base") return [{ table: entry.name, column, path: path.slice() }];
+  const name = entry.name;
+  if (name !== null && visited.has(name)) {
+    fail("lineage_cycle", "sql.parse: cyclic CTE reference: " + name, {
+      cte: name,
+      path: path.slice(),
+    });
+  }
+  const nextVisited = new Set(visited);
+  if (name !== null) nextVisited.add(name);
+  const nextPath = name === null ? path.slice() : path.concat([name]);
+  const raw = entry.def || (name !== null ? scope.cteDefs.get(name) : null);
+  const def = raw && raw.ast ? raw.ast : raw;
+  if (!def || def.type !== "select") {
+    return [{ table: name, column, path: nextPath }];
+  }
+  const inner = buildScope(def, scope);
+  for (const item of Array.isArray(def.columns) ? def.columns : []) {
+    if (outputName(item) === column) {
+      const sources = resolveExprRecursive(item.expr, inner, nextVisited, nextPath, depth + 1);
+      return sources.length > 0 ? sources : [{ table: name, column, path: nextPath }];
+    }
+  }
+  // SELECT * / non-materialized column: stop at the boundary name.
+  return [{ table: name, column, path: nextPath }];
+}
+
+/** Resolve a qualifier / bare column recursively (mirrors resolveCol). */
+function resolveColRecursive(qualifier, column, scope, visited, path, depth) {
+  if (qualifier) {
+    const entry =
+      scope.aliasMap.get(qualifier) ||
+      scope.entries.find((e) => e.name === qualifier && !e.alias) ||
+      null;
+    if (!entry) return [];
+    return resolveThroughRecursive(entry, column, scope, visited, path, depth);
+  }
+  if (scope.entries.length === 1) {
+    return resolveThroughRecursive(scope.entries[0], column, scope, visited, path, depth);
+  }
+  return [];
+}
+
+/** Resolve every column ref of an expression recursively, dedup key incl. path. */
+function resolveExprRecursive(expr, scope, visited, path, depth) {
+  if (depth > MAX_LINEAGE_DEPTH) {
+    fail(
+      "lineage_depth",
+      "sql.parse: lineage recursion depth exceeds " + MAX_LINEAGE_DEPTH,
+      { max: MAX_LINEAGE_DEPTH, path: path.slice() },
+    );
+  }
+  const out = [];
+  const seen = new Set();
+  const push = (s) => {
+    const key = s.table + "." + s.column + "|" + s.path.join(">");
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(s);
+  };
+  walk(expr, (o) => {
+    const ref = normColumnRef(o);
+    if (!ref) return;
+    for (const s of resolveColRecursive(ref.table, ref.column, scope, visited, path, depth)) push(s);
+  });
+  return out;
+}
+
+/** Top-level recursive result, parallel to `lineage` (same output order). */
+function collectSourcesRecursive(ast, scope, lineage) {
+  if (ast.type !== "select") return [];
+  const top = buildScope(ast, scope);
+  const items = (Array.isArray(ast.columns) ? ast.columns : []).filter((it) => it && it.expr);
+  const out = [];
+  for (let i = 0; i < items.length; i++) {
+    out.push({
+      output: lineage[i] ? lineage[i].output : { table: null, column: outputName(items[i]) },
+      sources: resolveExprRecursive(items[i].expr, top, new Set(), [], 0),
+    });
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
 // Entry point (frozen contract; lineage filled in plan task 3)
 // ---------------------------------------------------------------------------
 
@@ -338,6 +525,10 @@ export default {
         { dialect: raw, supported: DIALECTS.slice() },
       );
     }
+    // duckdb: rewrite into the pg-compatible subset and parse as postgresql,
+    // while echoing the caller's dialect ("duckdb") in results and errors.
+    const parseDialect = dialect === "duckdb" ? "postgresql" : dialect;
+    const sqlToParse = dialect === "duckdb" ? rewriteDuckDb(sqlText) : sqlText;
     // budget: before parsing (a 1MiB+ input must not reach the parser).
     if (sqlText.length > MAX_INPUT_CHARS) {
       fail(
@@ -349,7 +540,7 @@ export default {
     }
     let ast;
     try {
-      ast = new nodeSqlParser.Parser().astify(sqlText, { dialect });
+      ast = new nodeSqlParser.Parser().astify(sqlToParse, { dialect: parseDialect });
     } catch (e) {
       // Stack exhaustion (deep nesting) is an engine limit, not SQL syntax.
       if (e instanceof RangeError) {
@@ -392,6 +583,7 @@ export default {
     let tables;
     let columns;
     let lineage;
+    let sourcesRecursive;
     try {
       scope = collectScope(ast);
       tables = scope.sources.map((s) => ({
@@ -405,6 +597,7 @@ export default {
       const isDdl = ast.type === "create" || ast.type === "alter" || ast.type === "drop";
       columns = isDdl ? [] : collectColumns(ast, scope);
       lineage = isDdl ? [] : collectLineage(ast, scope);
+      sourcesRecursive = isDdl ? [] : collectSourcesRecursive(ast, scope, lineage);
     } catch (e) {
       if (e && e.code === "OJ_SQL_PARSE") throw e;
       fail("engine", "sql.parse: contract extraction failed (" + (e && e.name) + ")", {
@@ -417,6 +610,7 @@ export default {
       columns,
       ctes: scope.ctes,
       lineage,
+      sourcesRecursive,
       ast,
     };
   },

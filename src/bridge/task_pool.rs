@@ -5,7 +5,7 @@
 //! 控制面（启停/重载）只翻注册表 desired 位，Worker 每轮自愈对齐——无独立命令总线
 //! （ponytail：状态机权威在 Rust 侧注册表，事件池不追消息级可靠性）。
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -230,6 +230,9 @@ impl TaskEntry {
 /// cron 任务不驻留 Worker，由调度器到点投一次性作业。
 pub struct TaskRegistry {
     map: Mutex<BTreeMap<String, TaskEntry>>,
+    /// 模块 jobs（REQ-CQ-01）标记：与站点 crontab 的单机权威触发路径隔离——
+    /// 这些条目由每实例各自投递，靠运行期 jobs 网关（DB 租约 + fencing）去重。
+    module_jobs: Mutex<BTreeSet<String>>,
     pub log: TaskEventLog,
 }
 
@@ -237,8 +240,25 @@ impl TaskRegistry {
     pub fn new(log: TaskEventLog) -> Arc<Self> {
         Arc::new(Self {
             map: Mutex::new(BTreeMap::new()),
+            module_jobs: Mutex::new(BTreeSet::new()),
             log,
         })
+    }
+
+    /// 标记为模块 job 触发路径（装配期调用；仅影响审计事件类型，不影响执行）。
+    pub fn mark_module_job(&self, name: &str) {
+        self.module_jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name.to_string());
+    }
+
+    /// 是否模块 job 触发路径（cron driver 用它区分 module_job.triggered / cron.triggered）。
+    pub fn is_module_job(&self, name: &str) -> bool {
+        self.module_jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(name)
     }
 
     pub fn upsert(&self, entry: TaskEntry) {

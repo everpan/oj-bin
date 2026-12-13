@@ -186,6 +186,7 @@ oj（only-js）是一个低代码后端框架：你用 JS/TS 写 handler，框�
 | 去重计数用 `distinct().all()` 拉行再 `.length` | **静默漏算**：顶层 select 未给 limit 隐式补 100、显式也被 clamp 到 max_limit（默认 1000）——总数超限就少算。用 `select([{fn:"count",distinct:true,field,as}])`（v0.1.82）：聚合一行返回，与 LIMIT 无关 |
 | 「清空整表」写裸 `db.exec("delete from t", [])` | 用 `db.table("t").truncate().run()`（v0.1.82）：命名式明示、可 grep。**租户表上只清当前租户的行**（守卫照常注入，清不出租户边界）——要整库清空在 `db.asSystem` 下执行；带 where 报 `truncate does not accept where` |
 | 卸载/巡检要枚举当前库的表，按方言分支 `information_schema`/`sqlite_master` | 用 `db.listTables(prefix?)`（v0.1.82）：三内置方言同口径（其他方言 `OJ_DB_UNSUPPORTED`）、前缀转义引擎做（绑定参数）、未登记 registry 的表也返回、按名排序。sqlite 内部表（`sqlite_*`）已排除 |
+| JDBC 后端想用 `db.dialect()` 判断真实厂商方言（恒 `"jdbc"`） | 用 `db.describe()`（v0.1.159）：`dialect` 仍 `"jdbc"`，但 `vendorCapabilities` 给出七方言矩阵（duckdb/snowflake/...）。**vendor 值仅作能力路由，绝不拼进 SQL 标识符**；七方言 `db.catalog`/`listTables` 仍受 known-dialect 门控，元数据摄取继续用 `db.query` + `information_schema` |
 | 按方言拼 `information_schema`/`pragma_*` 拿列/索引/外键 | 用 `db.listColumns`/`db.listIndexes`/`db.listForeignKeys`（v0.1.90）：三方言同构返回、`nativeType` 是方言原始声明文本（零归一化）、`origin` 统一为 `c`/`u`/`pk`、`name` 只有 sqlite 外键为 null。表名只经绑定参数，不内联 |
 | 把 `listColumns` 返回的列名回填 `db.table()` 构造器或拼进裸 SQL | **禁止**：内省是目录读，不是标识符白名单；构造器只认 `SchemaRegistry`（未登记表报 `unknown table`）。需要白名单走 schema.yaml |
 | 把 `listColumns/Indexes/ForeignKeys` 的空数组当成「查询出错」 | 空数组 = 当前账号在当前 schema 下**看不到该表**（不存在/无权限/在别的 schema 都归空数组），不报错不区分。要校验表名先用 `db.listTables(prefix)` |
@@ -337,6 +338,7 @@ oj（only-js）是一个低代码后端框架：你用 JS/TS 写 handler，框�
 | 回显二进制协议帧型变成 Text | `ws.send` 帧型由参数类型决定：Uint8Array → Binary(0x2)，string → Text(0x1)——别把字节 decode 成 string 再发 |
 | `import "#x"` 报「未找到模块根」 | 该文件不在模块内（`tests/` 用例、`src/tasks/` 任务池），或 `--api-path` 在 project root 之外——这些场景用相对路径（v0.1.18 别名锚点 = 向上最近的 `manifest.yaml`） |
 | `oj build` 报「别名 #/m/x 跨模块引用 M 未声明依赖」 | S008 门禁：`M/manifest.yaml` 补 `deps: { M: "^<版本>" }`，或把共享代码放进本模块（`#x` 无需声明） |
+| `oj build` / `oj build --check` 报「S009: api.ts 不可被 import」 | 某文件 import 了 `api.ts`（路由入口，相对/别名/`?query`/`#frag` 写法均拦）：**共享逻辑下沉至 `src/<module>/api/_shared/*.ts`，路由入口 `api.ts` 只导出 handler**；npm 裸包 `pkg/api` 不受此限（第三方包子路径） |
 | `oj build` 报「扩展名不会进产物」 | 本地导入目标是 `.js`/`.json`——产物只转译 `.ts`，改目标为 `.ts` 或内联 |
 | `.route = "_id_"` 没参数化（v0.1.27） | `.route` 值是 matchit 语法：`_name_` 在其中是**字面段**；参数写 `{name}`——`_name_` 是**目录**写法（dev/build 会对该形态打 warn） |
 | 请求 `/…/_aa_/…` 落进了参数路由（v0.1.27） | `_aa_` 目录转换后不再有静态 `_aa_` 路由；URL 里写 `_aa_` 会被 `{aa}` 当实参吃掉（实参值就是 `"_aa_"`）。`_shared` 无尾下划线不受影响 |
@@ -419,6 +421,7 @@ oj（only-js）是一个低代码后端框架：你用 JS/TS 写 handler，框�
 | 想用 `axis("mongo")` 直调管理面 connector（v0.1.100） | 调不到——`mgmt.axes` 收编的轴在装配期从 `axis()` 公开面**消失**（特权旁路封堵，防绕过双档 allow/审计/并发闸）。管理调用只走 `mgmt.call`；`readOnly` 是插件自报（宿主不可验证），connector 须第一方 |
 | 想用 `axis("predict")` 直调预测引擎（v0.1.145） | 调不到——`predict.axis` 与 `mgmt.axes` 同款收编：装配期从 `axis()` 公开面消失（报 `unknown generic axis 'predict'`），`ojInfo().generic_axes` 也不含。引擎只可经 `predict.run`（宿主三闸：dataScope fail-closed / consent 授权表 / timeout + ticket 契约；`OJ_PREDICT_SCOPE`/`OJ_PREDICT_CONSENT`/`OJ_PREDICT_ENGINE` 按闸分流）；租户数据出境走自建 `fetch` 外呼预测服务 = 绕过合规治理（无审计痕迹） |
 | `predict.run` 的 consent 不是交互式授权（v0.1.145） | `predict.policy.grants` 是**部署期静态表**（id + scopes + `not_after_ms` unix 毫秒，过期 fail-closed）——不是用户在线授权流；改授权 = 改 config 重启。dataScope 也是声明式：网关只校验「声明 ⊆ 白名单」，**不解析 PQL** 验证取数与声明一致（引擎契约自律）；`dataScope` 缺省/空 = 声明零触达、闸 1 恒过 |
+| 想取消在途预测 / 担心超时后引擎继续吃资源（阶段 3） | `predict.cancel({ticket})`（或裸字符串）：owner/tenant 门——跨主体抛 `OJ_PREDICT_FORBIDDEN`，未知票 `{cancelled:false}` 幂等，重复 cancel 仍 true。置位注册表后引擎迟到结果被丢弃（审计 `cancelled_late`）；超时分支宿主有界下发引擎 cancel（≤1s，审计 status=timeout 带 capabilityMissing）；引擎须按 `run.deadlineMs`（=`predict.serverTimeoutMs`，缺省回落 `timeout_ms`）自中断——这是宿主 cancel 外的 B 兜底。引擎未实现 cancel 记 capabilityMissing 靠 deadlineMs 兜底，不回归 |
 | 把 `predict` 写进 `mgmt.axes` 想「纳管」引擎（v0.1.145） | 启动即拒（装配期 fail-fast）——重叠会让引擎轴静默归 mgmt，`mgmt.call` 可零三闸（dataScope/consent/PREDICT 审计）触达引擎 = 合规旁路。修法：从 mgmt.axes 删掉，或改 `predict.axis` 换名。`predict.timeout_ms: 0` 同样装配期拒启（恒立即超时） |
 | `secret.seal` 报 `secret axis not configured`（v0.1.101） | 该装配没有任何密钥：配置 `secrets.private_key_path` / `OJ_SECRET_KEY`（私钥，open 必需）或 `secrets.public_key_path`（仅 seal）。报错是 fail-closed 设计，不会静默当明文用；见 db-guide §11.9 |
 | 拿 `secret.seal` 的密文判等 / 当查询条件（v0.1.101） | 不行——信封每次随机（临时密钥 + 随机 nonce），同一明文两次 seal 密文必然不同。要比对就先 `secret.open` 再比明文；等值检索存明文哈希列 |
@@ -469,9 +472,9 @@ oj（only-js）是一个低代码后端框架：你用 JS/TS 写 handler，框�
 | rotate 完立刻用旧 bearer 再 rotate 报 409（v0.1.132） | 幂等护栏：同一 name 任意时刻至多一行 active，不要再换。旧 bearer 在**24h 宽限内**仍可过 jti 门（在途请求平滑），过期自动 40311——不是 bug。**v0.1.136 起宽限内的旧 bearer 调 `GET current` 也 40311**（被轮换凭据无权读出新令牌）——最新 token 以 rotate 响应为准立即回写共享存储；多实例拿到 409 就重读共享存储（rotator 已写入），不要拿旧票去刷 current |
 | 「先 SELECT 校验状态再 UPDATE 翻转」防并发（v0.1.133 rotate 竞态收口） | **防不住**：SELECT 与 UPDATE 之间无锁，两个并发请求都通过校验后各自 UPDATE+INSERT。并发栅栏必须做进**写语句**——条件 UPDATE（`WHERE … AND (status IS NULL OR status='active')`）按影响行数判胜负：行锁串行化后后到者命中 0 行 → 409，参考 `sample/src/system/service-token/rotate/api.ts` |
 | 给 rotate/current 端点发 scopes 豁免就当免认证（v0.1.132） | **不是**：豁免的只有 scopes 动词档位（read 档也要能自轮换）；jti 门照常——吊销的、宽限过期的旧 bearer 一律 40311 换不动（fail-closed） |
-| 拿 `sql.parse` 当全量递归血缘用（v0.1.143） | **单层口径**：`lineage` 只穿透一层 CTE / 派生子查询，链式 CTE 停在边界名（如 `b→a` 停在 `{table:"a"}` 不追到 `t1`）——无 schema 知识下的诚实边界，别拿它替代逐层物化的血缘引擎 |
+| 拿 `sql.parse` 的 `lineage.sources` 当全量递归血缘用（v0.1.143 口径） | `lineage.sources` **单层口径不变**：只穿透一层 CTE / 派生子查询，链式 `b→a` 停在 `{table:"a"}` 不追到 `t1`；要递归到基表用 v0.1.159 新字段 `sourcesRecursive`（平行同序，`sources[].path` 带别名链如 `["b","a"]`）。自引用 CTE 抛 `lineage_cycle`、深度 >32 抛 `lineage_depth`，DAG 重复引用不误判环 |
 | `sql.parse` 对 DDL 返回空 columns/lineage、对多语句直接抛错（v0.1.143） | 契约：create/alter/drop 只出 tables（create_definitions 是 schema 定义非引用）；多语句（`;` 分隔）一次一句显式拒绝（`reason:"syntax"` + `statements` 计数）——批量 SQL 先按语句拆分再逐句解析 |
-| `sql.parse` 传 `pg`/`mssql` 以为没识别、或传 `duckdb` 报错（v0.1.143） | `pg→postgresql`、`mssql→transactsql` 是内置别名（返回的 `dialect` 为归一后名）；**duckdb 5.4.0 不支持**——方言缺失/未知抛 `reason:"dialect"` 且 `supported` 带全表，无魔法默认方言，必须显式传 |
+| `sql.parse` 传 `pg`/`mssql` 以为没识别、或传 `duckdb` 报 dialect 错（v0.1.159 已改） | `pg→postgresql`、`mssql→transactsql` 是内置别名（返回 `dialect` 为归一后名）；**duckdb v0.1.159 起支持**：走 pg 兼容子集转写（标准 SELECT/CTE/JOIN、`::`/`ILIKE`、反引号→双引号），返回 `dialect:"duckdb"`；`QUALIFY`/`PIVOT`/`read_*()`/专有时间函数/集合 cast 抛 `unsupported_duckdb_syntax`（附 construct），**不静默降级**。方言缺失/未知仍抛 `reason:"dialect"` 且 `supported` 带全表，无魔法默认 |
 | ClickHouse jar 装上了却报 `No suitable driver`（v0.1.144） | **classifier 拿错了**：0.11.x 必须 `-all-dependencies`（内嵌 slf4j）；`-all` 不内嵌 slf4j，驱动类实例化即 `NoClassDefFoundError`，症状与没装 jar 一模一样——`cargo xtask jdbc-drivers` 已钉正确版本，手工下载照 `docs/plugins/jdbc.md` 分发矩阵 |
 | Kyuubi/Trino 连不上也报驱动问题（v0.1.144） | Kyuubi 必须 `kyuubi-hive-jdbc-shaded`（`org.apache.hive:hive-jdbc` thin 171KB 平面目录不可用）；Trino 周级发版 + JDK 基线 470 起提到 11——升级 pinned 版本先读 release notes 再重跑 `e2e_driver_smoke` 腿 |
 | DuckDB 大查询顶爆 JVM 堆（v0.1.144） | **全量内存无流式**：结果集全量物化，`db.stream` 对它只是分批搬运不省内存；约束冲突不回 SQLState（错误落 `internal` 兜底，按 message 判别）；内存库 `jdbc:duckdb:` 离线可用——七方言唯一零服务端可全链自测的方言 |
@@ -518,6 +521,14 @@ oj（only-js）是一个低代码后端框架：你用 JS/TS 写 handler，框�
 | `printToPDF({ format: "A4" })` 出来的不是 A4（v0.1.153） | **`format` 不是 CDP 参数**（Puppeteer 层字段）——opts 原样透传 `Page.printToPDF`，Chrome 静默忽略落默认 Letter：用英寸 `paperWidth: 8.27, paperHeight: 11.69`，或 `preferCSSPageSize: true` 跟随页面 `@page` |
 | 并发 `chrome.printToPDF` 产出串页/内容张冠李戴（v0.1.153） | **chrome.* 无内置排队**——并发调用隐式作用于同一活跃实例的同一 tab，navigate/evaluate/printToPDF 交错执行即串页出**错误结果**（不是排队而是坏产出）：消费方必须单飞（常驻 Worker 单发派发，pdfium 单飞模式即此）；多实例分派只经 Rust API |
 | blob 全部细节（配置/动态注册/分片/预签名/错误码表/MinIO 配方） | 已收敛进独立单册 `blob-guide.md`（随 devkit 发布）——本表只留高频陷阱，逐 API 语义以其为准（v0.1.147） |
+| `vector.createCollection` 报 `OJ_VECTOR_SCOPE`（v0.1.159） | collection 名走 `vector.collections` 白名单（**精确串、区分大小写**），空白名单 = 一切被拒（fail-closed）；collection 名只做匹配、绝不拼进 SQL 标识符 |
+| `vector` 维度/数量/metric 越界报 `OJ_VECTOR_DIM`（v0.1.159） | dimension ∈ [1, maxDimension]、`upsert` 数量 ∈ [1, maxVectors]、metric ∈ cosine\|l2\|ip——fail-loud 不裁剪；写入/检索向量维度须等于建集合维度（后端校验），不静默补齐 |
+| 想绕过网关 `axis("vector")` 直连后端（v0.1.159） | 后端轴经 `vector.axis` **收编**出 `axis()`（`axis("vector")` 报 unknown，`ojInfo().generic_axes` 不含）——只可经 `vector.*` 网关触达；后端缺席报 `OJ_VECTOR` 不静默降级 |
+| `vector.migrate` 想当场拿到重建完的索引（v0.1.159） | migrate 返 `{ticket}` 立即交付（不占宿主超时窗口），长任务由插件异步跑；须 `await vector.progress(ticket)` 轮询到 `state:"done"`（pending→running→done\|failed）；未知票 fail-closed。reembed 跨数据重嵌入在 JS handler 侧编排 |
+| `jobs.acquire` 报 `OJ_JOB_DB`（v0.1.159） | DB 是租约/审计信任根，须在 `config.db` 配 `default`——无库或 DB 故障 fail-fast，绝不静默退化成单机假单飞（内存互斥多实例各自成功 = 数据损坏级错误）；KV CAS 仅单机/无 DB 降级快路径 |
+| 模块 job 副作用前没做 `jobs.check`（v0.1.159） | fencing token 持久单调，但租约过期即可能被别的实例接手重放——**每次副作用前必 `check({...,fence}).valid`**，过期令牌拒写（落 `JOB_FENCED_REJECT` 审计）。「至多一次 + 可恢复」≠ 恰好一次，业务仍须幂等键；长任务周期 `jobs.renew` 续期 |
+| 把 `overlap` 当并发开关 / `release` 报 `released:true` 就以为只跑一次（v0.1.159） | `overlap=skip` = 第二实例记 `JOB_SKIPPED` 跳过；`queue` = 入 `oj_job_queue` 等首轮 `release` 提升（新 fence 串行化，队列满 10000 报 `OJ_JOB_CAPACITY`）。`released:true` 仅表示本次确实释放，不代表全局恰好执行一次 |
+| 站点 `crontab.yaml` 与模块 `jobs:` 给同一 job 起名（v0.1.159） | 启动 fail-fast——站点 cron 是单机权威（`resume` 闸），模块 jobs 每实例投递 + DB 租约去重，语义不同不可同名；模块 `jobs:` 由 S010 静态校验（cron 5 段 / handler 模块内存在 / overlap·tenantScope 枚举 / timeoutMs>0） |
 
 ## 手册
 

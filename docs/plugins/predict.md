@@ -11,7 +11,8 @@
 # config.yaml
 plugins_dir: bin/plugins        # oj-predict 已在 bin/plugins/<host-triple>/
 predict:
-  timeout_ms: 15000             # 引擎调用上界（毫秒）
+  timeout_ms: 15000             # 宿主等待引擎上界（毫秒）
+  serverTimeoutMs: 15000        # 透传 run.deadlineMs 的引擎自中断预算（缺省回落 timeout_ms）
   policy:
     allowed_sources:            # dataScope 白名单（精确或 db:<库名>.* 尾通配）
       - "db:crm.*"
@@ -41,7 +42,7 @@ const out = await predict.run({
 |---|---|---|
 | dataScope | 声明源逐条对 `allowed_sources`（精确串，**区分大小写** / `db:<库名>.*` 尾通配）；**任一条越界 → 整体拒绝**（绝不裁剪放行），violations 点名全部越界项。`dataScope` 缺省或 `sources` 空数组 = 声明零触达、恒过（闸 2 照常） | `OJ_PREDICT_SCOPE`（`e.data.violations`）+ 审计 `PREDICT_DENY` reason=scope |
 | consent | grant 存在 → 未过期（`now >= not_after_ms` 即过期，fail-closed）→ 声明 scopes ⊇ 请求 scopes | `OJ_PREDICT_CONSENT`（`e.data.reason`: no_such_grant / expired / scopes_insufficient）+ 审计 `PREDICT_DENY` reason=consent.* |
-| 引擎 | 收编轴在位；`timeout_ms` 有界（装配期 `0` 拒启）；引擎须回显网关 ticket（契约校验） | `OJ_PREDICT_ENGINE` + 审计 `PREDICT_AUDIT` status=timeout / error |
+| 引擎 | 收编轴在位；`timeout_ms` 有界（装配期 `0` 拒启）；引擎须回显网关 ticket（契约校验）；超时有界下发 cancel（≤1s） | `OJ_PREDICT_ENGINE` + 审计 `PREDICT_AUDIT` status=timeout / error；`e.data.ticket` / `cancelAcknowledged` / `capabilityMissing` 回传 |
 
 **审计**（U-9 同一出口，`audit.query({kind:"PREDICT_AUDIT"|"PREDICT_DENY"})` 可查）：
 成功、失败、超时、**拒绝**、连 payload 不可解析（AUDIT denied reason=bad_payload）都
@@ -74,17 +75,38 @@ error 中契约违例另带 reason），零凭据，PQL 原文不出审计（只
 `predict`；跨插件同名冲突装配期 fail-fast）：
 
 - 入口：`generic(predict) => &VT`，`config: "predict"`；descriptor name = 插件名。
-- op `run`：收**裸对象** `{"pql":…, "dataScope":{"sources":[…],"maxRows":n}, "ticket":"gt-…"}`，
-  回 `{"result": <任意 JSON>, "ticket": <原样回显>}`——ticket 不回显 = 契约违例
-  （网关拒收）。耗时工作在自己的 runtime 异步做（`catch_future` + `spawn_ffi_future`，
+- op `run`：收**裸对象** `{"pql":…, "dataScope":{"sources":[…],"maxRows":n}, "ticket":"gt-…",
+  "deadlineMs":n}`，回 `{"result": <任意 JSON>, "ticket": <原样回显>}`——ticket 不回显 = 契约违例
+  （网关拒收）。`deadlineMs`（= `predict.serverTimeoutMs`，缺省回落 `timeout_ms`）是引擎**自中断**
+  预算：到点须自行释放在途计算资源（宿主 cancel 无法保证外部进程回收，这是 B 兜底）。
+  耗时工作在自己的 runtime 异步做（`catch_future` + `spawn_ffi_future`，
   `call` 快速返回——同步阻塞会拖死网关计时器）。
+- op `cancel`（阶段 3，可选实现）：收 `{"ticket":"gt-…"}`，回
+  `{"cancelled": <boolean>, "ticket": <原样回显>}`——须**幂等**（重复 cancel 回 true）、
+  未知 ticket 回 false。宿主在 `predict.cancel(ticket)` 与 `run` 超时时以**独立 ≤1s 预算**
+  有界 await 本 op；**不实现**的引擎报 `unknown op 'cancel'` → 宿主记 capabilityMissing、
+  依赖 `deadlineMs` 兜底**不回归**。
 - 语义要求：**只读预测**（无租户写路径）；遵守 `dataScope.maxRows`；**pql 须非空
   字符串**（内置 mock 对空 pql 报错）；**错误消息不得嵌入 PQL/请求数据**（网关脱敏
   只剥精确整条回显，契约约束是第二道防线）；PQL 语义归引擎，网关不解析 PQL
   （dataScope 是声明式范围，引擎须自律在声明范围内取数）。
 
 内置 mock 引擎（`plugins/oj-predict`）：确定性（sha256(pql) 播种线性趋势，同 pql
-恒同值）、无外呼、不触租户数据——离线联调与部署冒烟用。
+恒同值）、cancel 幂等登记（进程内已取消票集，供联调观测）、无外呼、不触租户数据——
+离线联调与部署冒烟用。
+
+## 取消语义与引擎责任方（阶段 3）
+
+- **谁负责回收**：宿主 cancel 是有界（≤1s）**通知**，不保证外部进程真的停算。
+  引擎侧资源回收的**第一责任方是引擎自己**——必须遵守 `run.deadlineMs` 自中断；
+  `cancel` op 是宿主侧的确定性收口（网关置位票据注册表后，迟到结果一律丢弃并审计
+  `cancelled_late`）。两道机制缺一不可：cancel 保证宿主状态确定，deadlineMs 保证引擎
+  资源真回收。
+- **验收**：调用 `predict.cancel({ticket})` 或宿主超时后，引擎侧资源占用可观测回收
+  （内置 mock 以「已取消票集」实证；第三方引擎按本契约自备可观测指标并做契约验收）；
+  审计可按 ticket 检索 `cancelled` / `cancelled_late` 实况。
+- **幂等 / 鉴权**：重复 cancel 恒 true；未知 ticket 恒 false（不建条目）；跨 owner/tenant
+  取消抛 `OJ_PREDICT_FORBIDDEN`（复用 owner/tenant 门），不置位他人票据。
 
 ## 合规边界（红线）
 
@@ -102,6 +124,6 @@ error 中契约违例另带 reason），零凭据，PQL 原文不出审计（只
 
 - 审计走进程内有界环形（`audit:` 段 `max_entries`/`retention_secs`），不落库——
   长期留存由部署侧按既有日志管道处理。
-- 引擎超时后底层引擎侧计算可能仍在跑（网关放弃等待，非取消语义）——外部引擎适配器
-  应自带服务端超时。
+- 引擎超时后宿主放弃等待，但有界下发 cancel（≤1s）+ `deadlineMs` 透传自中断兜底；
+  外部引擎仍须实现 `cancel` op 并遵守 `deadlineMs`——宿主 cancel 不保证强杀外部进程。
 - 同一 oj 进程一个预测引擎（单轴单提供者）；多引擎按 `predict.axis` 区分需多实例部署。

@@ -98,7 +98,7 @@ pub async fn run(a: &BuildArgs) -> Result<(), String> {
             return Err(format!("version dir collision: {vd}"));
         }
     }
-    // 检查体系（§5.2）：构建即检查，S001–S008 违规 fail build；--check 只校验不落盘。
+    // 检查体系（§5.2）：构建即检查，S001–S009 违规 fail build；--check 只校验不落盘。
     // sql_guard 活跃时追加 tenant 声明校验（schema.yaml 缺 tenant_id 列 fail build）。
     crate::checks::run(
         &src,
@@ -486,18 +486,9 @@ async fn build_one(
     }
     std::fs::create_dir_all(&vdir).map_err(|e| format!("mkdir {}: {e}", vdir.display()))?;
 
-    // 1. 收集 + api.ts 不可被 import 守卫
+    // 1. 收集（api.ts 不可被 import 守卫已前移至 checks::run 的 S009——
+    //    run() 总先跑 checks::run，此处不再重复扫描，单一真源）
     let files = collect_module(&mdir)?;
-    let sources: Vec<(String, String)> = files
-        .iter()
-        .filter(|(rel, _)| rel.extension().is_some_and(|e| e == "ts"))
-        .map(|(rel, _)| {
-            let text = std::fs::read_to_string(mdir.join(rel))
-                .map_err(|e| format!("read {}: {e}", rel.display()))?;
-            Ok((rel.to_string_lossy().into_owned(), text))
-        })
-        .collect::<Result<_, String>>()?;
-    guard_no_api_imports(&sources)?;
 
     // 2. 落盘：全部 .ts 原路径换 .js 扩展（api.ts 同名 api.js，仅多一步剥 .route）；
     //    补相对 import 后缀后按需 minify；manifest.yaml 原样复制。
@@ -964,25 +955,17 @@ fn rel_pattern(prefix: &str, rel_dir: &str, route: Option<&str>) -> String {
 
 /// api.ts 只许作路由入口（spec §2.5）：它是 routes.js 的聚合单元而非可复用模块，
 /// 被导入会把路由副作用（.route 声明、默认导出的 handler 表）拖进普通模块。
-/// 目标 basename（剥扩展）== "api" 即拒绝——宁枉勿纵，报错给全部违规。
-/// 扫描面 = 全部**本地** specifier（相对 + 别名）：`#user/item/api`、`#/user/item/api`
-/// 与相对写法同等拦截（此前只看相对写法，换个前缀即可绕过）。
-/// npm 裸包名不在守卫面（`import x from "pkg/api"` 是包内子路径，不是本项目的 api.ts）。
+/// 检测口径与 checks::run 的 S009 共用 [`crate::checks::is_api_import`]（DRY 单一真源）。
+/// 保留本函数供直接调用（单测）；主建路径由 checks::run 前置拦截，不再重复扫描。
+#[cfg(test)]
 fn guard_no_api_imports(files: &[(String, String)]) -> Result<(), String> {
     let mut bad = Vec::new();
     for (rel, src) in files {
         for (_, _, spec) in specifier_spans(src) {
-            if !is_local(&spec) {
-                continue;
-            }
-            let target = spec.rsplit('/').next().unwrap_or("");
-            let stem = target
-                .strip_suffix(".ts")
-                .or_else(|| target.strip_suffix(".js"))
-                .unwrap_or(target);
-            if stem == "api" {
+            if crate::checks::is_api_import(&spec) {
                 bad.push(format!(
-                    "  {rel} imports {spec:?} (api.ts 是路由入口，不可被 import)"
+                    "  {rel} imports {spec:?} (api.ts 是路由入口，不可被 import)\n    \
+                     下一步：共享逻辑下沉至 src/<module>/api/_shared/*.ts，路由入口只导出 handler"
                 ));
             }
         }

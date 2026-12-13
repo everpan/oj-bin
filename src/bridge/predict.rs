@@ -27,9 +27,14 @@ pub struct PredictSection {
     /// 收编的引擎泛型轴名（不进 `axis()` 公开面）。默认 "predict"。
     #[serde(default = "default_axis")]
     pub axis: String,
-    /// 引擎调用上界（毫秒）。默认 15000。
+    /// 宿主侧等待引擎的上界（毫秒）。默认 15000；装配期 0 拒启。
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
+    /// 引擎侧自中断 deadline（毫秒，透传 `run` 入参 `deadlineMs`）。
+    /// None = 回落 `timeout_ms`。第三方引擎可据此自行释放资源（B 兜底）——
+    /// 宿主 cancel 无法单方面保证外部进程回收，此旋钮是契约的一部分。
+    #[serde(default, alias = "server_timeout_ms")]
+    pub server_timeout_ms: Option<u64>,
     #[serde(default)]
     pub policy: PredictPolicy,
 }
@@ -39,8 +44,17 @@ impl Default for PredictSection {
         Self {
             axis: default_axis(),
             timeout_ms: default_timeout_ms(),
+            server_timeout_ms: None,
             policy: PredictPolicy::default(),
         }
+    }
+}
+
+impl PredictSection {
+    /// 透传给引擎 `run.deadlineMs` 的自中断预算：显式 `serverTimeoutMs` 优先，
+    /// 否则回落宿主 `timeout_ms`（同值 = 引擎与宿主同步到期）。
+    pub fn engine_deadline_ms(&self) -> u64 {
+        self.server_timeout_ms.unwrap_or(self.timeout_ms)
     }
 }
 
@@ -146,15 +160,160 @@ pub fn validate_consent<'a>(
 // ---------------------------------------------------------------------------
 
 use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use deno_core::{OpState, op2};
 use deno_error::JsErrorBox;
 use serde_json::Value;
 
 use super::StableState;
+use super::handle_core::Owner;
+
+// ---------------------------------------------------------------------------
+// 取消票据注册表（REQ-PREDICT 阶段 3）：装配期随 StableState 冻结（壳 Arc 不可变、
+// 内部 Mutex 可变，避免 Arc::get_mut panic）。有界 FIFO 防 cancel 洪泛无界增长。
+// ---------------------------------------------------------------------------
+
+/// cancel 判定结果（区分幂等重复 / 跨主体 / 未知票，供 op 层映射文案与审计）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelOutcome {
+    /// 首次取消成功。
+    Cancelled,
+    /// 已取消（重复 cancel 幂等，对外仍 true）。
+    AlreadyCancelled,
+    /// ticket 未登记（run 未发起或已被 FIFO 淘汰）。
+    Unknown,
+    /// 主体不符（跨 owner 取消被拒）。
+    Forbidden,
+}
+
+impl CancelOutcome {
+    /// 对外 `cancelled` 布尔：`Cancelled` / `AlreadyCancelled` 均为 true（幂等）。
+    pub fn is_cancelled(self) -> bool {
+        matches!(self, Self::Cancelled | Self::AlreadyCancelled)
+    }
+}
+
+#[derive(Default)]
+struct CancelledInner {
+    /// ticket → 归属 + 取消态 + 零凭据审计元数据。
+    entries: HashMap<String, TicketEntry>,
+    /// 插入顺序（FIFO 淘汰用，容量见 [`MAX_TRACKED_TICKETS`]）。
+    order: VecDeque<String>,
+}
+
+struct TicketEntry {
+    owner: Owner,
+    cancelled: bool,
+    /// PQL sha256 前 12 hex（审计指纹；原文不入库）。
+    fp: String,
+    /// dataScope 声明源（审计用，零凭据）。
+    sources: Vec<String>,
+    /// consent grant id（审计用，非凭据）。
+    grant_id: String,
+}
+
+/// 票据快照（供 `predict.cancel` 审计复用 run 侧的零凭据元数据）。
+#[derive(Debug, Clone)]
+pub struct TicketSnapshot {
+    pub owner: Owner,
+    pub cancelled: bool,
+    pub fp: String,
+    pub sources: Vec<String>,
+    pub grant_id: String,
+}
+
+/// 注册表容量上界：超出淘汰最老的 ticket（随机 u64，碰撞概率可忽略）。
+pub(crate) const MAX_TRACKED_TICKETS: usize = 4096;
+
+/// 有界取消票据注册表：run 时登记归属，cancel 时校验主体并置位，
+/// 引擎结果回来时查 `is_cancelled` 命中即丢弃（审计 `cancelled_late`）。
+#[derive(Default)]
+pub struct CancelledTicketRegistry {
+    inner: Mutex<CancelledInner>,
+}
+
+impl CancelledTicketRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// run 发起时登记 ticket 归属与零凭据审计元数据（同主体才能 cancel）。
+    pub fn track(&self, ticket: &str, owner: &Owner, fp: &str, sources: &[String], grant_id: &str) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.entries.contains_key(ticket) {
+            return;
+        }
+        if g.order.len() >= MAX_TRACKED_TICKETS
+            && let Some(old) = g.order.pop_front()
+        {
+            g.entries.remove(&old);
+        }
+        g.entries.insert(
+            ticket.to_string(),
+            TicketEntry {
+                owner: owner.clone(),
+                cancelled: false,
+                fp: fp.to_string(),
+                sources: sources.to_vec(),
+                grant_id: grant_id.to_string(),
+            },
+        );
+        g.order.push_back(ticket.to_string());
+    }
+
+    /// 取票据快照（cancel 审计复用 run 侧元数据；未知票返回 None）。
+    pub fn snapshot(&self, ticket: &str) -> Option<TicketSnapshot> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .get(ticket)
+            .map(|e| TicketSnapshot {
+                owner: e.owner.clone(),
+                cancelled: e.cancelled,
+                fp: e.fp.clone(),
+                sources: e.sources.clone(),
+                grant_id: e.grant_id.clone(),
+            })
+    }
+
+    /// cancel 时校验主体并置位（幂等）。
+    pub fn mark_cancelled(&self, ticket: &str, owner: &Owner) -> CancelOutcome {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match g.entries.get_mut(ticket) {
+            None => CancelOutcome::Unknown,
+            Some(e) if !e.owner.same_subject(owner) => CancelOutcome::Forbidden,
+            Some(e) if e.cancelled => CancelOutcome::AlreadyCancelled,
+            Some(e) => {
+                e.cancelled = true;
+                CancelOutcome::Cancelled
+            }
+        }
+    }
+
+    /// 引擎结果回来时查：该 ticket 是否已被取消（命中即须丢弃结果）。
+    pub fn is_cancelled(&self, ticket: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .get(ticket)
+            .is_some_and(|e| e.cancelled)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .len()
+    }
+}
 
 /// JS 入参（`predict.run({pql, dataScope, consent})`）。
 #[derive(Debug, Deserialize)]
@@ -188,9 +347,87 @@ struct ConsentReq {
 const CODE_SCOPE: &str = "OJ_PREDICT_SCOPE";
 const CODE_CONSENT: &str = "OJ_PREDICT_CONSENT";
 const CODE_ENGINE: &str = "OJ_PREDICT_ENGINE";
+const CODE_FORBIDDEN: &str = "OJ_PREDICT_FORBIDDEN";
+
+/// 引擎 cancel 有界 await 预算（设计 §4.3：≤1s）。独立预算——不叠加到 run 主响应超时。
+const CANCEL_AWAIT: std::time::Duration = std::time::Duration::from_millis(1000);
+
+/// cancel 分发结果（DRY：run 超时分支与 op_predict_cancel 共用返回形态）。
+/// 所有失败形态收敛进本结构，由调用方写审计——op 不因引擎缺失/超时而抛错。
+#[derive(Debug, Default)]
+pub(crate) struct CancelDispatch {
+    /// 引擎确认取消（响应 `cancelled: true`）。
+    pub(crate) acknowledged: bool,
+    /// 引擎未实现 `cancel` op（capabilityMissing——不回归，依赖 deadlineMs 兜底）。
+    pub(crate) capability_missing: bool,
+    /// 有界 await 超时（引擎未在 1s 内确认）。
+    pub(crate) timed_out: bool,
+}
+
+/// 引擎错误是否「未实现 cancel op」（capabilityMissing 判据，契约：generic axis
+/// 未知 op 统一报 `unknown op '<op>'`）。
+fn is_capability_missing(e: &JsErrorBox) -> bool {
+    let m = e.to_string();
+    m.contains("unknown op") && m.contains("cancel")
+}
+
+/// 有界 cancel 分发：收编轴 `cancel({ticket})` → `CancelDispatch`。
+pub(crate) async fn dispatch_cancel(
+    vt: &'static oj_plugin_ffi::GenericVtable,
+    ticket: &str,
+) -> CancelDispatch {
+    let args = serde_json::json!({ "ticket": ticket });
+    match tokio::time::timeout(
+        CANCEL_AWAIT,
+        super::generic_axis::call_axis(vt, "cancel", &args.to_string()),
+    )
+    .await
+    {
+        Ok(Ok(v)) => CancelDispatch {
+            acknowledged: v
+                .get("cancelled")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            ..Default::default()
+        },
+        Ok(Err(e)) => CancelDispatch {
+            capability_missing: is_capability_missing(&e),
+            ..Default::default()
+        },
+        Err(_) => CancelDispatch {
+            timed_out: true,
+            ..Default::default()
+        },
+    }
+}
+
+/// cancel 审计 detail（零凭据：票据快照元数据 + 分发实况，PQL 原文永不入库）。
+fn cancel_detail(
+    status: &str,
+    ticket: &str,
+    snap: Option<&TicketSnapshot>,
+    d: &CancelDispatch,
+) -> Value {
+    serde_json::json!({
+        "status": status,
+        "ticket": ticket,
+        "cancelled": d.acknowledged || snap.is_some_and(|s| s.cancelled),
+        "capabilityMissing": d.capability_missing,
+        "cancelTimedOut": d.timed_out,
+        "pqlSha256": snap.map(|s| s.fp.as_str()).unwrap_or(""),
+        "sources": snap.map(|s| s.sources.as_slice()).unwrap_or(&[]),
+        "grantId": snap.map(|s| s.grant_id.as_str()).unwrap_or(""),
+    })
+}
+
+/// JS 入参（`predict.cancel({ticket})`）。
+#[derive(Debug, Deserialize)]
+struct CancelArgs {
+    ticket: String,
+}
 
 /// 每调用随机 u64（SipHash 随机键，无 rng 依赖）——ticket 与 trace id 的熵源。
-fn random_u64() -> u64 {
+pub(crate) fn random_u64() -> u64 {
     std::collections::hash_map::RandomState::new()
         .build_hasher()
         .finish()
@@ -304,6 +541,7 @@ pub async fn op_predict_run(
             "grantId": grant_id,
             "sources": sources,
             "ticket": "",
+            "cancelled": false,
             "violations": violations,
         })
     };
@@ -357,11 +595,15 @@ pub async fn op_predict_run(
     }
 
     // dispatch：收编引擎轴，有界超时。ticket 随调用下发、插件契约要求回显。
+    // 登记归属 + 零凭据元数据：并发 cancel 可置位，迟到结果据此丢弃；超时分支同用。
     let ticket = format!("gt-{:016x}", random_u64());
+    st.predict_cancelled
+        .track(&ticket, &owner, &fp, &sources, &grant_id);
     let engine_args = serde_json::json!({
         "pql": args.pql,
         "dataScope": { "sources": sources, "maxRows": args.data_scope.max_rows },
         "ticket": ticket,
+        "deadlineMs": st.predict_section.engine_deadline_ms(),
     });
     let budget = std::time::Duration::from_millis(st.predict_section.timeout_ms);
     let dispatched = tokio::time::timeout(
@@ -372,22 +614,26 @@ pub async fn op_predict_run(
     let engine_ms = started.elapsed().as_millis();
     let out = match dispatched {
         Err(_elapsed) => {
-            emit(
-                &st,
-                &owner,
-                "PREDICT_AUDIT",
-                &serde_json::json!({
-                    "status": "timeout", "pqlSha256": fp, "sources": sources,
-                    "grantId": grant_id, "ms": engine_ms, "timeoutMs": st.predict_section.timeout_ms,
-                }),
-            );
+            // 宿主放弃等待：置位注册表（迟到结果丢弃）+ 有界 await 引擎 cancel（≤1s）。
+            // 引擎未实现 cancel 不回归——记 capabilityMissing，依赖 deadlineMs 自中断兜底。
+            let _ = st.predict_cancelled.mark_cancelled(&ticket, &owner);
+            let dispatch = dispatch_cancel(engine, &ticket).await;
+            let snap = st.predict_cancelled.snapshot(&ticket);
+            let mut detail = cancel_detail("timeout", &ticket, snap.as_ref(), &dispatch);
+            detail["ms"] = serde_json::json!(engine_ms);
+            detail["timeoutMs"] = serde_json::json!(st.predict_section.timeout_ms);
+            emit(&st, &owner, "PREDICT_AUDIT", &detail);
             return Err(super::db_error::structured_js_error(
                 CODE_ENGINE,
                 format!(
-                    "predict.run: engine timed out after {} ms (observable via audit PREDICT_AUDIT status=timeout)",
+                    "predict.run: engine timed out after {} ms (cancel dispatched within 1s; observable via audit PREDICT_AUDIT status=timeout)",
                     st.predict_section.timeout_ms
                 ),
-                serde_json::json!({ "timeoutMs": st.predict_section.timeout_ms }),
+                serde_json::json!({
+                    "timeoutMs": st.predict_section.timeout_ms, "ticket": ticket,
+                    "cancelAcknowledged": dispatch.acknowledged,
+                    "capabilityMissing": dispatch.capability_missing,
+                }),
             ));
         }
         Ok(Err(e)) => {
@@ -444,6 +690,24 @@ pub async fn op_predict_run(
         ));
     };
 
+    // 迟到结果丢弃：run 在途期间若并发 cancel(ticket) 已置位，引擎结果不得回传。
+    if st.predict_cancelled.is_cancelled(&ticket) {
+        emit(
+            &st,
+            &owner,
+            "PREDICT_AUDIT",
+            &serde_json::json!({
+                "status": "cancelled_late", "pqlSha256": fp, "sources": sources,
+                "grantId": grant_id, "ms": engine_ms, "ticket": ticket,
+            }),
+        );
+        return Err(super::db_error::structured_js_error(
+            CODE_ENGINE,
+            "predict.run: result discarded — ticket was cancelled before the engine returned (audit status=cancelled_late)".to_string(),
+            serde_json::json!({ "ticket": ticket, "status": "cancelled_late" }),
+        ));
+    }
+
     emit(
         &st,
         &owner,
@@ -456,4 +720,87 @@ pub async fn op_predict_run(
     let mut trace = finish_trace("ok", engine_ms, vec![]);
     trace["ticket"] = serde_json::Value::String(ticket);
     Ok(serde_json::json!({ "result": result, "trace": trace }))
+}
+
+/// JS `predict.cancel({ticket})`：owner/tenant 门鉴权 → 置位注册表（迟到结果丢弃）
+/// → 有界 await 引擎 cancel（≤1s）→ 零凭据审计。未知票幂等返回 false；跨主体拒绝。
+#[op2]
+#[serde]
+pub async fn op_predict_cancel(
+    state: Rc<RefCell<OpState>>,
+    #[string] payload: String,
+) -> Result<serde_json::Value, JsErrorBox> {
+    let st = {
+        let s = state.borrow();
+        s.borrow::<Arc<StableState>>().clone()
+    };
+    let owner = super::db_session::owner_of(&state.borrow());
+    let args: CancelArgs = serde_json::from_str(&payload).map_err(|e| {
+        emit(
+            &st,
+            &owner,
+            "PREDICT_DENY",
+            &serde_json::json!({ "status": "denied", "reason": "bad_cancel_payload" }),
+        );
+        super::db_error::structured_js_error(
+            CODE_ENGINE,
+            format!("predict.cancel: payload must be {{ticket}} ({e})"),
+            serde_json::json!({}),
+        )
+    })?;
+    if args.ticket.trim().is_empty() {
+        return Err(super::db_error::structured_js_error(
+            CODE_ENGINE,
+            "predict.cancel: ticket must be a non-empty string".to_string(),
+            serde_json::json!({}),
+        ));
+    }
+
+    // owner/tenant 门：跨主体 cancel 拒（审计 PREDICT_DENY，不置位他人票）。
+    let outcome = st.predict_cancelled.mark_cancelled(&args.ticket, &owner);
+    if outcome == CancelOutcome::Forbidden {
+        emit(
+            &st,
+            &owner,
+            "PREDICT_DENY",
+            &serde_json::json!({
+                "status": "denied", "reason": "cancel_forbidden", "ticket": args.ticket,
+            }),
+        );
+        return Err(super::db_error::structured_js_error(
+            CODE_FORBIDDEN,
+            "predict.cancel: ticket belongs to another subject (owner/tenant gate)".to_string(),
+            serde_json::json!({ "ticket": args.ticket }),
+        ));
+    }
+    if outcome == CancelOutcome::Unknown {
+        // 引擎契约：未知 ticket 幂等返回 false（不创建条目、不误置位）。
+        emit(
+            &st,
+            &owner,
+            "PREDICT_AUDIT",
+            &serde_json::json!({
+                "status": "cancel_unknown", "ticket": args.ticket, "cancelled": false,
+            }),
+        );
+        return Ok(serde_json::json!({ "cancelled": false }));
+    }
+
+    // 已登记且主体匹配（首次或幂等重复）：有界分发引擎 cancel。
+    let snap = st.predict_cancelled.snapshot(&args.ticket);
+    let dispatch = match st.predict_axes.get(&st.predict_section.axis).map(|h| h.vt) {
+        Some(vt) => dispatch_cancel(vt, &args.ticket).await,
+        // 引擎未装配 → 注册表已置位（迟到结果仍丢弃），记 capabilityMissing 兜底。
+        None => CancelDispatch {
+            capability_missing: true,
+            ..Default::default()
+        },
+    };
+    emit(
+        &st,
+        &owner,
+        "PREDICT_AUDIT",
+        &cancel_detail("cancelled", &args.ticket, snap.as_ref(), &dispatch),
+    );
+    Ok(serde_json::json!({ "cancelled": outcome.is_cancelled() }))
 }

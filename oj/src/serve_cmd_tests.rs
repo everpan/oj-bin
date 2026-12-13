@@ -787,15 +787,15 @@ fn banner_line_shows_abi_fingerprint_and_db_caps() {
 
     let db = plugin(
         "oj-db-postgres",
-        Some(DialectInfo {
-            name: "postgres".into(),
-            caps: DialectCaps {
+        Some(DialectInfo::new(
+            "postgres",
+            DialectCaps {
                 placeholder: PlaceholderStyle::Dollar,
                 id: IdStrategy::Returning,
                 stream: true,
                 cancel: true,
             },
-        }),
+        )),
     );
     let line = plugin_banner_line(&db);
     assert!(line.contains("oj-db-postgres"), "{line}");

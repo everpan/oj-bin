@@ -40,6 +40,32 @@ fn names(src: &Path) -> Vec<String> {
         .collect()
 }
 
+/// BDD: 跨路由 api.ts import 在结构检查阶段即被 S009 拒绝。
+/// Given 模块 order 的 _shared/x.ts import 另一个模块的 api.ts
+/// When  运行结构检查（oj build --check 同款入口）
+/// Then  返回 S009 错误且带 _shared 下沉指引与 query 绕过写法同时拦下
+#[test]
+fn given_api_import_when_check_then_s009_with_guidance() {
+    let t = fixture("s009");
+    write(
+        &t.join("src/order/_shared/x.ts"),
+        "import { g } from \"../user/api\";\n",
+    );
+    let view = BTreeMap::new();
+    let e = run(
+        &t.join("src"),
+        &names(&t.join("src")),
+        &view,
+        only_js::bridge::SqlGuard::Off,
+        None,
+    )
+    .unwrap_err();
+    assert!(e.contains("S009"), "缺 S009 规则 ID: {e}");
+    assert!(e.contains("../user/api"), "未点名违规 specifier: {e}");
+    assert!(e.contains("_shared"), "缺 _shared 下沉指引: {e}");
+    let _ = std::fs::remove_dir_all(&t);
+}
+
 #[test]
 fn clean_project_passes() {
     let t = fixture("ok");
@@ -733,4 +759,67 @@ fn seed_stmt_allowed_is_fail_closed_and_dialect_aware() {
     assert!(seed_stmt_allowed("INSERT IGNORE INTO t VALUES (1)", Dialect::MySql).is_ok());
     // 纯注释 chunk：无可执行的词，放行（不该把注释当危险语句）。
     assert!(seed_stmt_allowed("-- just a note", Dialect::Sqlite).is_ok());
+}
+
+/// BDD（REQ-CQ-01 / S010）：合法 jobs 声明（5 段 cron + 存在的 handler + overlap
+/// 枚举 + 默认 scope/timeout）须通过结构检查——不声明/合法声明都零改动。
+#[test]
+fn given_valid_module_jobs_when_check_then_s010_passes() {
+    let t = fixture("s010-ok");
+    write(
+        &t.join("src/user/manifest.yaml"),
+        &manifest(
+            "user",
+            "tables: [account]\njobs:\n  nightly:\n    cron: \"0 2 * * *\"\n    handler: \"jobs/nightly.ts\"\n    overlap: skip\n",
+        ),
+    );
+    write(&t.join("src/user/jobs/nightly.ts"), "export {};\n");
+    let view = BTreeMap::new();
+    let r = run(
+        &t.join("src"),
+        &names(&t.join("src")),
+        &view,
+        only_js::bridge::SqlGuard::Off,
+        None,
+    );
+    assert!(r.is_ok(), "合法 jobs 须过 S010：{r:?}");
+    let _ = std::fs::remove_dir_all(&t);
+}
+
+/// BDD（S010）：非法 cron / 缺失 handler / overlap 越界 / handler 越界各报一条 S010
+/// 并点名问题字段——一次给全，不逐条 fail-fast（CI 修复体验）。
+#[test]
+fn given_illegal_module_jobs_when_check_then_s010_reports_each() {
+    let t = fixture("s010-bad");
+    write(
+        &t.join("src/user/manifest.yaml"),
+        &manifest(
+            "user",
+            "tables: [account]\njobs:\n  badcron:\n    cron: \"@daily\"\n    handler: \"jobs/x.ts\"\n  nohandler:\n    cron: \"* * * * *\"\n    handler: \"jobs/missing.ts\"\n  badoverlap:\n    cron: \"* * * * *\"\n    handler: \"jobs/x.ts\"\n    overlap: parallel\n  escape:\n    cron: \"* * * * *\"\n    handler: \"../../etc/passwd\"\n",
+        ),
+    );
+    write(&t.join("src/user/jobs/x.ts"), "export {};\n");
+    let view = BTreeMap::new();
+    let e = run(
+        &t.join("src"),
+        &names(&t.join("src")),
+        &view,
+        only_js::bridge::SqlGuard::Off,
+        None,
+    )
+    .unwrap_err();
+    for frag in [
+        "S010:",
+        "jobs.badcron.cron",
+        "expected 5 fields",
+        "jobs.nohandler.handler",
+        "文件不存在",
+        "jobs.badoverlap.overlap",
+        "skip | queue",
+        "jobs.escape.handler",
+        "越出模块根",
+    ] {
+        assert!(e.contains(frag), "S010 须点名 {frag:?}：\n{e}");
+    }
+    let _ = std::fs::remove_dir_all(&t);
 }

@@ -207,15 +207,15 @@ impl JdbcLikeAccessor {
         use crate::bridge::dialect_caps::{DialectCaps, IdStrategy, PlaceholderStyle};
         Self {
             inner: Arc::new(InMemoryAccessor::new()),
-            info: crate::bridge::dialect_caps::DialectInfo {
-                name: "jdbc".to_string(),
-                caps: DialectCaps {
+            info: crate::bridge::dialect_caps::DialectInfo::new(
+                "jdbc",
+                DialectCaps {
                     placeholder: PlaceholderStyle::Q,
                     id: IdStrategy::None,
                     stream: true,
                     cancel: false,
                 },
-            },
+            ),
             dialect_calls: std::sync::atomic::AtomicUsize::new(0),
         }
     }

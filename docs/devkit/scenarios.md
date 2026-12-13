@@ -5415,11 +5415,12 @@ e2e_driver_smoke 腿真 JVM 实证（三驱动同目录共处注册）。
 
 ---
 
-## 场景 85：预测执行合规网关——`predict.run` + 内置 mock 引擎离线全链（v0.1.145）
+## 场景 85：预测执行合规网关——`predict.run` / `predict.cancel` + 内置 mock 引擎离线全链（v0.1.145；取消语义 v0.1.159）
 
 要给 agent（ReAct）一个「预测」工具，但预测要吃租户数据——出境必须走受控面：
 `predict.run` 宿主网关三闸（dataScope 白名单 fail-closed / consent 授权表 / 引擎在位
-+ 超时 + ticket 契约）+ PREDICT_AUDIT/PREDICT_DENY 全程审计。内置 oj-predict mock
++ 超时 + ticket 契约）+ PREDICT_AUDIT/PREDICT_DENY 全程审计；阶段 3 追加
+`predict.cancel(ticket)` 取消在途预测 + 引擎迟到结果丢弃（`cancelled_late`）。内置 oj-predict mock
 引擎确定性、无外呼、不触租户数据——本场景零外部依赖可照抄；真实引擎（KumoRFM 等）
 由部署侧按同一契约自备插件（见 `docs/plugins/predict.md` 引擎契约节）。
 
@@ -5429,6 +5430,7 @@ e2e_driver_smoke 腿真 JVM 实证（三驱动同目录共处注册）。
 plugins_dir: bin/plugins        # oj-predict 在 bin/plugins/<host-triple>/
 predict:
   timeout_ms: 15000
+  serverTimeoutMs: 15000         # 阶段3：下发 run.deadlineMs，引擎据此自中断兜底
   policy:
     allowed_sources:
       - "db:crm.*"              # 精确串或 db:<库名>.* 尾通配
@@ -5448,9 +5450,25 @@ export async function post() {
     consent: { grantId: "g-forecast-2026", scopes: ["forecast.monthly"] },
   });
   // out.result：mock 引擎 {engine:"mock", deterministic:true, rows:[{period,value}…]}
-  // out.trace ：{id:"pt-…", status:"ok", engineMs, grantId, sources, ticket:"gt-…"}
+  // out.trace ：{id, status:"ok", engineMs, grantId, sources, ticket:"gt-…", cancelled:false}
   return json.ok({ rows: out.result.rows, trace: out.trace });
 }
+```
+
+取消在途预测（阶段 3）——handler 存下 ticket，另一 handler 同 owner/tenant 主动取消：
+
+```ts
+// 发起方：保存 ticket 供后续取消/检索
+const out = await predict.run({ /* 同上三闸参数 */ });
+await kv.set(`forecast:${id}:ticket`, out.trace.ticket);
+
+// 取消方（同 tenant + user）：owner 门控，跨租户/跨用户取消抛 OJ_PREDICT_FORBIDDEN
+const ticket = await kv.get(`forecast:${id}:ticket`);
+const { cancelled } = await predict.cancel(ticket!);   // 也接受 predict.cancel({ ticket })
+// cancelled=true 表示本次取消生效（重复取消仍 true = 幂等）；未知 ticket → false
+// 取消后引擎迟到结果被宿主丢弃并审计 status=cancelled_late
+const events = await audit.query({ kind: "PREDICT_AUDIT", limit: 10 });
+// events[].detail 可按 ticket 检索 cancelled / cancelled_late / cancel_unknown
 ```
 
 三闸的失败形态（每条都有审计，先拒后审、绝不裁剪放行）：
@@ -5489,8 +5507,60 @@ const denies = await audit.query({ kind: "PREDICT_DENY", limit: 10 });
 | 报 `predict engine plugin not assembled` | 引擎插件没装配：装 oj-predict（或契约兼容引擎）并确认 `predict.axis` 与插件轴名一致；跨插件同名轴是装配冲突 fail-fast |
 | `OJ_PREDICT_CONSENT` reason=expired | `not_after_ms` 是 unix **毫秒**；`now >= not_after_ms` 即过期（fail-closed）。改授权表改 config 后重启（静态治理，非交互式 consent） |
 | 引擎错误消息里看不到我的 PQL | 有意脱敏：网关剥 PQL 原文 + 300 字符截断——引擎把请求内容回显进错误文案也不会泄漏租户数据；审计里 PQL 只出 sha256 前 12 hex |
-| 超时后引擎侧还在算 | 网关超时是**放弃等待非取消**——外部引擎适配器自备服务端超时；mock/联调无此问题 |
+| 超时后引擎侧还在算 | 阶段 3 起宿主超时先审计 timeout 再**有界 await 引擎 cancel（≤1s）**，并把 `run.deadlineMs` 下发给引擎自中断；引擎不实现 cancel 记 `capabilityMissing`、靠 `serverTimeoutMs` 兜底不回归——资源回收第一责任方仍是引擎 |
+| 想主动取消在途预测 / 怕迟到结果被当成成功 | 存 `trace.ticket` 调 `predict.cancel(ticket)`（owner 门控、幂等）；取消后迟到结果丢弃并审计 `cancelled_late`，`trace.cancelled` / audit 可按 ticket 检索 |
 | 想绕过网关自建 `fetch` 外呼预测服务 | 红线：= 绕过合规治理（租户数据出境无审计痕迹）；出境走 predict.run 三闸。平台 fetch 无出站白名单是既有事实（独立需求） |
+
+## 场景 86：DuckDB 查询历史解析 + 递归血缘穿透（v0.1.159）
+
+要摄入查询历史做血缘图谱，历史里既有普通方言也有 DuckDB，且链式 CTE 要穿透到基表
+——`sql.parse` 单方言面 + `sourcesRecursive` 递归字段一招覆盖，纯同步无 I/O。
+
+### ① DuckDB SQL 解析（兼容子集）
+
+```ts
+const r = sql.parse(
+  "WITH recent AS (SELECT order_id FROM orders) SELECT order_id FROM recent",
+  { dialect: "duckdb" },
+);
+// r.dialect === "duckdb"（转写 pg 再解析，回显调用方方言）
+// r.tables  = [{name:"orders", schema:null, alias:null}]
+// r.lineage[0].sources = [{table:"recent", column:"order_id"}]（单层，口径不变）
+```
+
+子集外构造显式失败，绝不静默产出误导 AST：
+
+```ts
+try {
+  sql.parse("SELECT id FROM t QUALIFY row_number() OVER () = 1", { dialect: "duckdb" });
+} catch (e) {
+  // e.code === "OJ_SQL_PARSE", e.reason === "unsupported_duckdb_syntax"
+  // e.construct === "QUALIFY"（另有 snippet / offset 定位片段）
+}
+```
+
+### ② 递归血缘：链式 CTE 穿透到基表
+
+```ts
+const r = sql.parse(
+  "WITH a AS (SELECT id FROM t1), b AS (SELECT id FROM a), c AS (SELECT id FROM a) SELECT b.id + c.id AS total FROM b, c",
+  { dialect: "postgresql" },
+);
+// r.lineage[0].sources = [{table:"b",column:"id"},{table:"c",column:"id"}]（单层边界，不变）
+// r.sourcesRecursive[0].sources = [
+//   {table:"t1", column:"id", path:["b","a"]},
+//   {table:"t1", column:"id", path:["c","a"]},   // DAG 两路都保留，不误判环
+// ]
+```
+
+### ③ 常见坑
+
+| 坑 | 解 |
+|---|---|
+| 想把 `lineage.sources` 递归展开到基表 | 别自己展开：`lineage.sources` 是单层冻结口径；直接读平行字段 `sourcesRecursive`（`sources[].path` 给别名链） |
+| 链式 CTE 递归血缘只拿到边界名 | `lineage.sources` 停在边界是预期；递归结果在 `sourcesRecursive`，`path` 完整（如 `["b","a"]`） |
+| 自引用 CTE / 超长链把服务打挂 | v0.1.159 有守卫：自引用抛 `lineage_cycle`、深度 >32 抛 `lineage_depth`，结构化失败不栈溢出；DAG 重复引用不误判环 |
+| DuckDB 的 QUALIFY / read_parquet 解析报错或结果可疑 | 子集外构造 fail-loud（`unsupported_duckdb_syntax` + construct），不静默降级；标准 SELECT/CTE/JOIN/`::`/`ILIKE`/反引号在兼容子集内 |
 
 ## 场景：对象存储浏览 / 大文件分片直传 / 用户自登记连接（v0.1.147）
 
@@ -6023,3 +6093,147 @@ export async function put() {
    256KiB 原始字节必然超限；大件按约定走 blob 键（`blob.writeChunks`），不内联。
 4. **typed 槽与泛型声明互斥**。typed SheetVtable 插件与 `generic(sheet)` 插件同现 →
    装配期整包拒载（JS 分发权威通道是泛型轴）；两个 generic sheet 提供者同现同拒。
+
+## 场景 93：向量检索 + 维度迁移重建——`vector.*` 合规网关（v0.1.159，REQ-HNSW）
+
+集合级向量检索原语：建集合/写入/相似度检索/维度迁移/重建索引/进度观测。核心不内嵌 HNSW，
+后端接 pgvector / 外部服务 / 内存（泛型轴插件经 `vector.axis` 收编，只可经网关触达）。
+config 段（`vector.collections` 白名单为空 = 一切被拒）：
+
+```yaml
+vector:
+  axis: vector
+  collections: ["docs"]    # 白名单；名只做匹配，绝不拼进 SQL
+  max_dimension: 768
+  max_vectors: 200000
+```
+
+### ① 建集合 + 写入 + 检索
+
+```ts
+export async function post() {
+  await vector.createCollection({ name: "docs", dimension: 3, metric: "cosine" });
+  await vector.upsert({ collection: "docs", vectors: [
+    { id: "d1", vector: [0.1, 0.2, 0.3], metadata: { title: "hello" } },
+    { id: "d2", vector: [0.9, 0.1, 0.0], metadata: { title: "world" } },
+  ]});
+  const hits = await vector.search({
+    collection: "docs", vector: [0.1, 0.2, 0.3], topK: 5, includeMetadata: true,
+  });
+  return json.ok(hits);
+}
+```
+
+### ② 维度迁移 / 重建索引 + 进度观测 + JS 侧重嵌入
+
+```ts
+export async function post() {
+  // migrate 立即返回 ticket，不占宿主超时窗口（长任务在插件异步跑）。
+  const { ticket } = await vector.migrate({
+    collection: "docs", dimension: 768, rebuildIndex: true,
+  });
+
+  // 轮询到终态（有界轮询，勿固定 sleep 当同步）。
+  let p;
+  const deadline = Date.now() + 60_000;
+  do {
+    p = await vector.progress(ticket);   // {state, processed, total}
+    if (p.state === "done" || p.state === "failed") break;
+    await new Promise(r => setTimeout(r, 200));
+  } while (Date.now() < deadline);
+  if (p.state !== "done") return json.fail("migrate " + p.state);
+
+  // reembed（跨数据重嵌入）在 JS 侧编排：search 旧向量 → 调嵌入 → upsert 新维度向量。
+  // 原生 reembed 需 FFI 回调（GenericVtable 单向 call），本期不做——见 api-manual §6。
+  return json.ok({ migrated: p.processed, total: p.total });
+}
+```
+
+**陷阱**：
+1. **collection 名不在白名单** → `OJ_VECTOR_SCOPE` + `e.data.violations` 点名；空白名单
+   一切被拒（fail-closed）。名只做精确串匹配，**绝不拼进 SQL 标识符**。
+2. **维度/数量/metric 越界** → `OJ_VECTOR_DIM`（dimension ∈ [1, maxDimension]、
+   upsert 数量 ∈ [1, maxVectors]、metric ∈ cosine|l2|ip）；写入/检索向量维度须等于
+   建集合维度（后端校验），不静默补齐。
+3. **别用 `axis("vector")` 直连后端**：已收编，`axis("vector")` 报 unknown generic axis，
+   `ojInfo().generic_axes` 不含；后端缺席报 `OJ_VECTOR`（能力缺席不静默降级）。
+4. **`migrate` 不等同重建完成**：拿到 ticket 后必须 `await vector.progress(ticket)`
+   轮询到 `state:"done"`；未知票 fail-closed。进度是进程级注册表跨 bridge 共享。
+
+## 场景 94：模块 jobs 多实例每租户至多一次——`jobs.*` DB 租约 + fencing（v0.1.159，REQ-CQ-01）
+
+模块 `manifest.yaml` 声明 `jobs:`（每实例均投递、DB 租约去重），config 须配 `default` 库
+（DB 是信任根；无库/DB 故障 `OJ_JOB_DB` fail-fast）：
+
+```yaml
+# src/billing/manifest.yaml
+name: billing
+version: 0.1.0
+jobs:
+  nightly:
+    cron: "0 2 * * *"
+    handler: "./jobs/nightly.ts"
+    tenantScope: per-tenant
+    overlap: skip
+    timeoutMs: 600000
+```
+
+```yaml
+# config.yaml（片段）
+db:
+  default: "ENC[...]"   # 凭据密封；jobs 网关的租约/审计信任根
+```
+
+### ① handler：抢约 → fencing 校验 → 副作用 → 释放（overlap=skip）
+
+```ts
+// src/billing/jobs/nightly.ts
+export async function run(ctx: { tenant: string }) {
+  const key = { job: "nightly", tenant: ctx.tenant, slot: "r1" };
+  const a = await jobs.acquire({ ...key, owner: "inst-A", overlap: "skip" });
+  if (!a.acquired) return json.ok({ skipped: true }); // 别的实例已在跑这一轮
+
+  try {
+    // 每次副作用前比对 fence——租约过期被接管则旧实例不得再写。
+    if (!(await jobs.check({ ...key, fence: a.fence })).valid) {
+      return json.ok({ fenced: true });
+    }
+    const rows = await db.query("select ...", []); // 业务副作用（须幂等）
+    await jobs.audit({ ...key, event: "JOB_STEP", detail: { rows: rows.length } });
+    return json.ok({ rows: rows.length });
+  } finally {
+    // 长任务可先周期性 jobs.renew({ ...key, fence: a.fence }) 续期。
+    await jobs.release({ ...key, fence: a.fence }); // {released:true, promoted:null}
+  }
+}
+```
+
+### ② overlap=queue：第二轮入队，首轮 release 提升（串行化）
+
+```ts
+// 第二个触发实例（首轮未完）：acquire 返回 {acquired:false, queued:true, depth:1}
+// 首轮 release 时自动把最老排队项提升为新持有人：
+//   {released:true, promoted:{owner:"inst-B", fence:<更大的单调号>}}
+// 被提升方用自己的新 fence 继续 check → 执行 → release，实现串行消费。
+const a2 = await jobs.acquire({ ...key, owner: "inst-B", overlap: "queue" });
+// a2.queued === true → 本轮不执行，等待被提升后再跑。
+```
+
+### ③ 审计检索（DB 持久化，重启后仍可按 job/tenant 定位）
+
+```ts
+const { events } = await jobs.auditQuery({ job: "nightly", tenant: ctx.tenant, limit: 100 });
+// 自动落盘：JOB_SKIPPED（skip 命中）/ JOB_QUEUED / JOB_DONE（release）/ JOB_FENCED_REJECT（check 失败）
+// 显式落盘：业务 self jobs.audit({ event: "JOB_STEP", ... })
+```
+
+**陷阱**：
+1. **无 `default` 库 / DB 故障** → `OJ_JOB_DB` fail-fast；KV CAS 仅单机/无 DB 降级快路径，
+   多实例不可用（内存互斥各自成功 = 数据损坏级错误）。
+2. **副作用前不做 `jobs.check`** → 租约过期被接管的旧实例仍会写；fencing 是
+   「至多一次 + 可恢复」而非恰好一次，业务须配幂等键。长任务周期 `jobs.renew` 续期。
+3. **`overlap` 不是并发开关**：`skip` 跳过（记 `JOB_SKIPPED`）、`queue` 排队
+   （入 `oj_job_queue`，满 10000 报 `OJ_JOB_CAPACITY`）；别期望 `released:true` 等于
+   全局只跑一次。
+4. **同名冲突**：站点 `crontab.yaml` 与模块 `jobs:` 同名 → 启动拒启；模块 `jobs:` 由
+   S010 静态校验（cron 5 段 / handler 模块内存在 / overlap·tenantScope 枚举 / timeoutMs>0）。

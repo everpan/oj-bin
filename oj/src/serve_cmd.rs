@@ -705,7 +705,7 @@ fn diff_configs(
             // U-1 v0.1.93：访问控制策略段（`db_access:` / `db_client:`）改动**不强行热生效**
             // —— StableState 不可变，强行热改会破坏红线。纳入已知键并标 restart_pending，
             // 让运维明确知道「改了这两段必须重启」，消除旧授权静默盲区的误标 `applied`。
-            "db_access" | "db_client" | "db_session" | "audit" | "mgmt" | "predict" => {
+            "db_access" | "db_client" | "db_session" | "audit" | "mgmt" | "predict" | "vector" => {
                 restart_pending.push((*key).to_string())
             }
             // 冻结段（v0.1.122 D4）：vars（部署期常量）/ oidc / db_query / db_trace / ws
@@ -1654,6 +1654,9 @@ pub struct Registries {
     /// REQ-PREDICT（v0.1.145）：`predict.axis`（默认 "predict"）收编的预测引擎轴
     /// （**不进**公开 `generic`——`axis()` 不可达，只可经 `predict.run` 网关触达）。
     pub predict_generic: Vec<(String, String, &'static oj_plugin_ffi::GenericVtable)>,
+    /// REQ-HNSW（v0.1.159）：`vector.axis`（默认 "vector"）收编的向量后端轴
+    /// （**不进**公开 `generic`——`axis()` 不可达，只可经 `vector.*` 网关触达）。
+    pub vector_generic: Vec<(String, String, &'static oj_plugin_ffi::GenericVtable)>,
 }
 
 /// 装配层把宿主侧解析出的跨后端参数经 cfg JSON 注入插件（spec §3 有意的边界；
@@ -1905,6 +1908,8 @@ fn build_registries(cfg: &Config, loaded: &[LoadedPlugin]) -> Result<Registries,
     let mgmt_claimed = &cfg.mgmt.axes;
     // REQ-PREDICT（v0.1.145）：`predict.axis` 单值收编（预测引擎轴；不进公开面）。
     let predict_claimed = cfg.predict.axis.as_str();
+    // REQ-HNSW（v0.1.159）：`vector.axis` 单值收编（向量后端轴；不进公开面）。
+    let vector_claimed = cfg.vector.axis.as_str();
     // G2 评审必修（v0.1.145 收口）：重叠声明会让引擎轴静默归 mgmt——predict 网关
     // 反报 no_engine，而 mgmt.call 可零三闸（dataScope/consent/PREDICT 审计）触达
     // 引擎 = 合规旁路。装配期 fail-fast，与跨插件同名冲突同口径。
@@ -1913,6 +1918,17 @@ fn build_registries(cfg: &Config, loaded: &[LoadedPlugin]) -> Result<Registries,
             "plugins conflict: predict.axis '{predict_claimed}' is also claimed by mgmt.axes — \
              the overlap would route the engine past the predict gateway (mgmt.call bypasses \
              the dataScope/consent/audit gates); remove it from one of the two"
+        ));
+    }
+    // REQ-HNSW：vector.axis 与 mgmt.axes / predict.axis 重叠会让后端绕过 vector 网关
+    // （collection 白名单 / 维度上限 / 进度审计）→ 装配期 fail-fast，同 predict 口径。
+    if mgmt_claimed.iter().any(|a| a.as_str() == vector_claimed)
+        || vector_claimed == predict_claimed
+    {
+        return Err(format!(
+            "plugins conflict: vector.axis '{vector_claimed}' overlaps mgmt.axes or predict.axis — \
+             the overlap would route the vector backend past the vector gateway (collection \
+             whitelist / dimension caps / progress); remove it from one of the declarations"
         ));
     }
     if cfg.predict.timeout_ms == 0 {
@@ -1938,6 +1954,7 @@ fn build_registries(cfg: &Config, loaded: &[LoadedPlugin]) -> Result<Registries,
     let mut generic = Vec::new();
     let mut mgmt_generic = Vec::new();
     let mut predict_generic = Vec::new();
+    let mut vector_generic = Vec::new();
     // docs/19 S1（v0.1.156）：sheet 分发管道按泛型轴通道落地（globalThis.sheet →
     // op_axis_call("sheet") + 信封解包），generic 声明 sheet 不再是保留名拒载；改为
     // typed 槽与 generic 声明**互斥**——两者同现 = sheet 表面出现两个提供者（typed
@@ -1972,6 +1989,8 @@ fn build_registries(cfg: &Config, loaded: &[LoadedPlugin]) -> Result<Registries,
                 mgmt_generic.push((axis.clone(), p.descriptor.name[..].to_string(), *vt));
             } else if axis == predict_claimed {
                 predict_generic.push((axis.clone(), p.descriptor.name[..].to_string(), *vt));
+            } else if axis == vector_claimed {
+                vector_generic.push((axis.clone(), p.descriptor.name[..].to_string(), *vt));
             } else {
                 // 大小写不敏感撞 predict 轴名（如 "Predict"）：精确匹配不命中收编，
                 // 该轴会落公开面 axis()——提示而非拦截（契约要求轴名 = predict.axis）。
@@ -2009,6 +2028,7 @@ fn build_registries(cfg: &Config, loaded: &[LoadedPlugin]) -> Result<Registries,
         generic,
         mgmt_generic,
         predict_generic,
+        vector_generic,
     })
 }
 

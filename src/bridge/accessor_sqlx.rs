@@ -64,15 +64,15 @@ impl SqlxAccessor {
             Dialect::Postgres => (PlaceholderStyle::Dollar, IdStrategy::Returning),
             _ => (PlaceholderStyle::Q, IdStrategy::TwoStep),
         };
-        DialectInfo {
-            name: d.as_str().to_string(),
-            caps: DialectCaps {
+        DialectInfo::new(
+            d.as_str(),
+            DialectCaps {
                 placeholder,
                 id,
                 stream: true,
                 cancel: false,
             },
-        }
+        )
     }
 }
 

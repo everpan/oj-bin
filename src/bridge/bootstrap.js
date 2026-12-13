@@ -65,6 +65,7 @@ import {
   op_db_query_sql,
   op_db_explain,
   op_db_dialect,
+  op_db_describe,
   op_db_list_tables,
   op_db_list_columns,
   op_db_list_indexes,
@@ -80,6 +81,18 @@ import {
   op_db_epoch,
   op_audit_query,
   op_predict_run,
+  op_predict_cancel,
+  op_vector_create_collection,
+  op_vector_upsert,
+  op_vector_search,
+  op_vector_migrate,
+  op_vector_progress,
+  op_jobs_acquire,
+  op_jobs_check,
+  op_jobs_renew,
+  op_jobs_release,
+  op_jobs_audit,
+  op_jobs_audit_query,
   op_db_session_begin,
   op_db_session_attach,
   op_db_session_detach,
@@ -1267,6 +1280,38 @@ globalThis.axis = (name) => new Proxy({}, {
 // no silent fallback).
 globalThis.predict = {
   run: (opts) => op_predict_run(ojStringify(opts ?? {})),
+  // Bounded, owner-gated cancel of an in-flight ticket. Returns { cancelled: boolean };
+  // unknown tickets return false, foreign-owner cancels throw OJ_PREDICT_FORBIDDEN.
+  // Late engine results for a cancelled ticket are discarded by the gateway.
+  cancel: (opts) => {
+    const t = opts && typeof opts === "object" && "ticket" in opts ? opts.ticket : opts;
+    return op_predict_cancel(ojStringify({ ticket: t }));
+  },
+};
+
+// REQ-HNSW (v0.1.159): the ONLY sanctioned path to a vector backend. The engine
+// axis is gateway-reserved (direct axis() access is blocked at assembly), and the
+// gateway enforces collection whitelist + dimension/count caps. migrate returns a
+// ticket immediately (no host timeout window); progress(ticket) polls status.
+globalThis.vector = {
+  createCollection: (opts) => op_vector_create_collection(ojStringify(opts ?? {})),
+  upsert: (opts) => op_vector_upsert(ojStringify(opts ?? {})),
+  search: (opts) => op_vector_search(ojStringify(opts ?? {})),
+  migrate: (opts) => op_vector_migrate(ojStringify(opts ?? {})),
+  progress: (ticket) => op_vector_progress(String(ticket)),
+};
+
+// REQ-CQ-01 (v0.1.159): module jobs use a DB lease + fencing token for at-most-once
+// per (job, tenant, slot) across instances. acquire -> check before every side effect
+// -> renew while running -> release (promotes the oldest queued trigger for queue mode).
+// No default db => OJ_JOB_DB fail-fast; never a fake single-instance-only lease.
+globalThis.jobs = {
+  acquire: (opts) => op_jobs_acquire(opts ?? {}),
+  check: (opts) => op_jobs_check(opts ?? {}),
+  renew: (opts) => op_jobs_renew(opts ?? {}),
+  release: (opts) => op_jobs_release(opts ?? {}),
+  audit: (opts) => op_jobs_audit(opts ?? {}),
+  auditQuery: (opts) => op_jobs_audit_query(opts ?? {}),
 };
 
 // ----- sheet: spreadsheet axis (docs/19 S1/S2; rides the generic axis channel) -----
@@ -1544,6 +1589,10 @@ globalThis.DB = function (name) {
       // `_oj_sequences` is created on first use (see docs/db-guide.md).
       nextSeq: (n) => dbOpWrap(op_db_next_seq(name, String(n))),
       dialect: () => { try { return op_db_dialect(name); } catch (e) { throw normDbErr(e); } },
+      // REQ-A4 (v0.1.159): frozen dialect descriptor -- {dialect, capabilities, idQuoting,
+      // vendorDialect?, vendorCapabilities?}. Vendor fields exist only for upgraded plugins.
+      // Vendor values are routing hints only; never splice them into SQL identifiers.
+      describe: () => { try { return op_db_describe(name); } catch (e) { throw normDbErr(e); } },
       // Dialect-agnostic catalog introspection (v0.1.82): names of all business-visible
       // tables in the current database, INCLUDING tables unknown to the schema registry
       // (api-only plans / legacy tables). Optional prefix filter (escaped, bound param).
@@ -1711,6 +1760,7 @@ globalThis.DB = function (name) {
             // Engine name for dialect-aware SQL in shared libs; isTx marks the tx-scoped
             // handle (DDL must never run inside db.tx -- MySQL implicit commit).
             dialect: () => { try { return op_db_dialect(name); } catch (e) { throw normDbErr(e); } },
+            describe: () => { try { return op_db_describe(name); } catch (e) { throw normDbErr(e); } },
             // Catalog introspection rides the active tx session (same connection).
             listTables: (prefix) => dbOpWrap(op_db_list_tables(name, prefix === undefined || prefix === null ? null : String(prefix), null)),
       listColumns: (table) => dbOpWrap(op_db_list_columns(name, String(table), null)),

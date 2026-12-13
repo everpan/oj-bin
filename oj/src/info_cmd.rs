@@ -57,15 +57,15 @@ mod tests {
         info.plugins = vec![
             mk(
                 "oj-db-postgres",
-                Some(DialectInfo {
-                    name: "postgres".to_string(),
-                    caps: DialectCaps {
+                Some(DialectInfo::new(
+                    "postgres",
+                    DialectCaps {
                         placeholder: PlaceholderStyle::Dollar,
                         id: IdStrategy::Returning,
                         stream: true,
                         cancel: false,
                     },
-                }),
+                )),
             ),
             mk("oj-kv-redis", None),
         ];

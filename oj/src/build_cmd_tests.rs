@@ -330,6 +330,26 @@ fn residual_alias_fails_the_build() {
     assert!(assert_no_aliases("// import x from \"#a\"\n", "m/api.js").is_ok());
 }
 
+/// BDD: query/hash 后缀不得绕过 api.ts 守卫。
+/// Given specifier 指向 api.ts?x=1 / api.ts#frag / api.js?v=1
+/// When  守卫扫描
+/// Then  三种写法均被拒（剥离 ?、# 后 basename 仍是 api）
+#[test]
+fn guard_rejects_api_imports_with_query_or_hash_suffix() {
+    for spec in [
+        "../account/api.ts?x=1",
+        "../account/api.ts#frag",
+        "../account/api.js?v=1",
+    ] {
+        let files = vec![(
+            "_shared/util.ts".into(),
+            format!("import {{ g }} from \"{spec}\";\n"),
+        )];
+        let e = guard_no_api_imports(&files).unwrap_err();
+        assert!(e.contains("api"), "spec={spec} 未被拦: {e}");
+    }
+}
+
 #[test]
 fn guard_rejects_api_imports() {
     let files = vec![

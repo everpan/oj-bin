@@ -626,3 +626,170 @@ async fn sql_parse_write_targets_in_tables() {
         "UPDATE target lands in tables: {v}"
     );
 }
+
+// ===========================================================================
+// 阶段 4（REQ-PARSE）：递归血缘 + duckdb 转写（BDD 红灯先行）
+// ===========================================================================
+
+/// 阶段 4 / Task 4.1：链式 CTE 递归穿到基表——`sources` 保持单层边界
+/// （上方 golden 已钉死），递归结果走顶层 `sourcesRecursive`，每条带 path 链。
+#[tokio::test(flavor = "current_thread")]
+async fn sql_parse_recursive_lineage_reaches_base() {
+    let (b, _) = new_bridge();
+    let cap = b
+        .run_with(
+            r#"const r = sql.parse("WITH a AS (SELECT id FROM t1), b AS (SELECT id FROM a) SELECT b.id FROM b", { dialect: "postgresql" });
+               json.ok({ lineage: r.lineage, rec: r.sourcesRecursive });"#,
+            RequestInfo::default(),
+        )
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_slice(&cap.body).unwrap();
+    assert_eq!(
+        v["data"]["lineage"][0]["sources"],
+        json!([{"table":"a","column":"id"}]),
+        "sources 保持单层边界不变: {v}"
+    );
+    assert_eq!(
+        v["data"]["rec"][0]["sources"],
+        json!([{"table":"t1","column":"id","path":["b","a"]}]),
+        "sourcesRecursive 穿透到基表且 path 链完整: {v}"
+    );
+}
+
+/// Task 4.1：DAG 两处引用同一 CTE 不误判环；去重键含 path（两条都保留）。
+#[tokio::test(flavor = "current_thread")]
+async fn sql_parse_recursive_lineage_dag_repeated_cte_not_cycle() {
+    let (b, _) = new_bridge();
+    let cap = b
+        .run_with(
+            r#"const r = sql.parse("WITH a AS (SELECT id FROM t1), b AS (SELECT id FROM a), c AS (SELECT id FROM a) SELECT b.id + c.id AS total FROM b, c", { dialect: "postgresql" });
+               json.ok({ rec: r.sourcesRecursive });"#,
+            RequestInfo::default(),
+        )
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_slice(&cap.body).unwrap();
+    let sources = v["data"]["rec"][0]["sources"].as_array().unwrap();
+    assert_eq!(sources.len(), 2, "DAG 两路都保留（去重键含 path）: {v}");
+    assert!(
+        sources
+            .iter()
+            .any(|s| s["table"] == "t1" && s["path"] == json!(["b", "a"])),
+        "b 路 path: {v}"
+    );
+    assert!(
+        sources
+            .iter()
+            .any(|s| s["table"] == "t1" && s["path"] == json!(["c", "a"])),
+        "c 路 path: {v}"
+    );
+}
+
+/// Task 4.1：自引用 CTE = 真环 → 结构化失败（reason=lineage_cycle），不栈溢出。
+#[tokio::test(flavor = "current_thread")]
+async fn sql_parse_recursive_lineage_cycle_fails_loud() {
+    let (b, _) = new_bridge();
+    let cap = b
+        .run_with(
+            r#"let e = null;
+               try { sql.parse("WITH a AS (SELECT id FROM a) SELECT id FROM a", { dialect: "postgresql" }); } catch (x) { e = x; }
+               json.ok({ code: e && e.code, reason: e && e.reason });"#,
+            RequestInfo::default(),
+        )
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_slice(&cap.body).unwrap();
+    assert_eq!(v["data"]["code"], "OJ_SQL_PARSE", "结构错误 code: {v}");
+    assert_eq!(v["data"]["reason"], "lineage_cycle", "环检测 reason: {v}");
+}
+
+/// Task 4.1：深度 > MAX_DEPTH 击穿 → 结构化预算失败，不栈溢出。
+#[tokio::test(flavor = "current_thread")]
+async fn sql_parse_recursive_lineage_depth_budget_fails_loud() {
+    let (b, _) = new_bridge();
+    let cap = b
+        .run_with(
+            r#"let q = "WITH c0 AS (SELECT id FROM t0)";
+               for (let i = 1; i < 40; i++) q += ", c" + i + " AS (SELECT id FROM c" + (i - 1) + ")";
+               q += " SELECT id FROM c39";
+               let e = null;
+               try { sql.parse(q, { dialect: "postgresql" }); } catch (x) { e = x; }
+               json.ok({ code: e && e.code, reason: e && e.reason });"#,
+            RequestInfo::default(),
+        )
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_slice(&cap.body).unwrap();
+    assert_eq!(v["data"]["code"], "OJ_SQL_PARSE", "结构错误 code: {v}");
+    assert_eq!(v["data"]["reason"], "lineage_depth", "深度预算 reason: {v}");
+}
+
+/// Task 4.2：duckdb 兼容子集（标准 SELECT）按 postgresql 解析，dialect 回显 duckdb。
+#[tokio::test(flavor = "current_thread")]
+async fn sql_parse_duckdb_compatible_select() {
+    let (b, _) = new_bridge();
+    let cap = b
+        .run_with(
+            r#"const r = sql.parse("SELECT order_id FROM orders WHERE amount > 100", { dialect: "duckdb" });
+               json.ok({ dialect: r.dialect, tables: r.tables, lineage: r.lineage });"#,
+            RequestInfo::default(),
+        )
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_slice(&cap.body).unwrap();
+    assert_eq!(v["data"]["dialect"], "duckdb", "dialect 回显: {v}");
+    assert_eq!(
+        v["data"]["tables"],
+        json!([{"name":"orders","schema":null,"alias":null}]),
+        "duckdb SELECT 解析出基表: {v}"
+    );
+    assert_eq!(
+        v["data"]["lineage"][0]["sources"],
+        json!([{"table":"orders","column":"order_id"}]),
+        "duckdb lineage: {v}"
+    );
+}
+
+/// Task 4.2：duckdb 反引号标识符转写为 pg 双引号（跳过单引号字符串）。
+#[tokio::test(flavor = "current_thread")]
+async fn sql_parse_duckdb_backtick_identifiers_rewritten() {
+    let (b, _) = new_bridge();
+    let cap = b
+        .run_with(
+            r#"const r = sql.parse("SELECT `order_id` FROM `orders` WHERE label = 'it`s fine'", { dialect: "duckdb" });
+               json.ok({ tables: r.tables, columns: r.columns });"#,
+            RequestInfo::default(),
+        )
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_slice(&cap.body).unwrap();
+    assert_eq!(
+        v["data"]["tables"],
+        json!([{"name":"orders","schema":null,"alias":null}]),
+        "反引号标识符转写后解析出表名: {v}"
+    );
+}
+
+/// Task 4.2：duckdb 未覆盖构造（QUALIFY）→ 结构化失败 fail-loud，绝不静默降级。
+#[tokio::test(flavor = "current_thread")]
+async fn sql_parse_duckdb_unsupported_construct_fails_loud() {
+    let (b, _) = new_bridge();
+    let cap = b
+        .run_with(
+            r#"let e = null;
+               try { sql.parse("SELECT id FROM t QUALIFY row_number() OVER () = 1", { dialect: "duckdb" }); } catch (x) { e = x; }
+               json.ok({ code: e && e.code, reason: e && e.reason, dialect: e && e.dialect, construct: e && e.construct });"#,
+            RequestInfo::default(),
+        )
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_slice(&cap.body).unwrap();
+    assert_eq!(v["data"]["code"], "OJ_SQL_PARSE", "结构错误 code: {v}");
+    assert_eq!(
+        v["data"]["reason"], "unsupported_duckdb_syntax",
+        "未覆盖构造 reason: {v}"
+    );
+    assert_eq!(v["data"]["dialect"], "duckdb", "错误带 dialect: {v}");
+    assert_eq!(v["data"]["construct"], "QUALIFY", "错误点名构造: {v}");
+}

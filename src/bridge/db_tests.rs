@@ -30,12 +30,14 @@ use std::sync::Arc;
 /// normalize_and_trace——登记为已知非裸 SQL 出口。
 #[test]
 fn raw_sql_op_exits_are_pinned() {
-    const WHITELIST: [&str; 32] = [
+    const WHITELIST: [&str; 33] = [
         "op_db_allowed",
         "op_db_as_system",
         "op_db_as_tenant",
         "op_db_call_poll",
         "op_db_catalog",
+        // REQ-A4（v0.1.159）：冻结方言描述符自省，不执行 SQL（同 op_db_dialect 口径）。
+        "op_db_describe",
         "op_db_dialect",
         "op_db_exec",
         // REQ-11（v0.1.114）：回调面 begin/take——经 call_prelude 插桩
@@ -130,6 +132,148 @@ async fn db_dialect_reports_engine_name() {
     assert_eq!(v["code"], 0, "{v}");
     assert_eq!(v["data"]["d"], "sqlite", "{v}");
     assert_eq!(v["data"]["inTx"], "sqlite", "tx 对象同样暴露 dialect：{v}");
+}
+
+/// 测试用 vendor accessor：工厂 describe 冻结 `jdbc` + 七方言矩阵（REQ-A4）。
+struct VendorAccessor;
+#[async_trait]
+impl DataAccessor for VendorAccessor {
+    async fn query_with_params(&self, _s: &str, _p: &[Value]) -> BridgeResult<Vec<Row>> {
+        Ok(vec![])
+    }
+    async fn exec_with_params(&self, _s: &str, _p: &[Value]) -> BridgeResult<i64> {
+        Ok(0)
+    }
+    fn dialect_info(&self) -> &DialectInfo {
+        static INFO: std::sync::OnceLock<DialectInfo> = std::sync::OnceLock::new();
+        INFO.get_or_init(|| {
+            DialectInfo::new(
+                "jdbc",
+                DialectCaps {
+                    placeholder: PlaceholderStyle::Q,
+                    id: IdStrategy::TwoStep,
+                    stream: true,
+                    cancel: false,
+                },
+            )
+            .with_vendor(
+                None,
+                std::collections::BTreeMap::from([(
+                    "duckdb".to_string(),
+                    vec!["catalog".to_string(), "list_tables".to_string()],
+                )]),
+            )
+        })
+    }
+}
+
+fn bridge_with(accessor: Arc<dyn DataAccessor>) -> Bridge {
+    Bridge::with_dbs_and_loader(
+        std::collections::HashMap::from([("default".to_string(), accessor)]),
+        Arc::new(InMemoryKV::new()),
+        SchemaRegistry::new(),
+        false,
+        None,
+        Default::default(),
+    )
+}
+
+/// BDD: db.describe() 透出冻结的 vendor 能力矩阵。
+/// Given 插件工厂 describe 冻结 jdbc + vendorCapabilities 矩阵
+/// When JS 调 db.describe()
+/// Then 返回 {dialect, capabilities, idQuoting, vendorCapabilities}
+#[tokio::test(flavor = "current_thread")]
+async fn db_describe_reports_frozen_vendor_matrix() {
+    let b = bridge_with(Arc::new(VendorAccessor));
+    let cap = b
+        .run_with(
+            r#"json.ok(db.describe());"#,
+            crate::bridge::RequestInfo::default(),
+        )
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_slice(&cap.body).unwrap();
+    assert_eq!(v["code"], 0, "{v}");
+    let d = &v["data"];
+    assert_eq!(d["dialect"], "jdbc", "{v}");
+    assert_eq!(d["idQuoting"], "two_step", "{v}");
+    let caps = d["capabilities"].as_array().unwrap();
+    assert!(caps.iter().any(|c| c == "placeholder_q"), "{v}");
+    assert_eq!(d["vendorCapabilities"]["duckdb"][0], "catalog", "{v}");
+}
+
+/// BDD: 旧插件/内置库无 vendor 字段时 db.describe() 零新增键（LSP 兼容）。
+/// Given 内置 sqlite（无 vendor 信息）
+/// When JS 调 db.describe()
+/// Then 返回体不含 vendorDialect/vendorCapabilities 键
+#[tokio::test(flavor = "current_thread")]
+async fn db_describe_legacy_has_no_vendor_keys() {
+    let db = crate::bridge::SqlxAccessor::arc("sqlite::memory:")
+        .await
+        .unwrap();
+    let b = bridge_with(db as _);
+    let cap = b
+        .run_with(
+            r#"(async () => {
+                     const inTx = await db.tx(async (tx) => tx.describe());
+                     json.ok({ d: db.describe(), inTx });
+                   })().catch(e => json.fail(500, String(e)));"#,
+            crate::bridge::RequestInfo::default(),
+        )
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_slice(&cap.body).unwrap();
+    assert_eq!(v["code"], 0, "{v}");
+    for key in ["d", "inTx"] {
+        let d = &v["data"][key];
+        assert_eq!(d["dialect"], "sqlite", "{key} {v}");
+        assert!(
+            d.get("vendorDialect").is_none(),
+            "{key} 不应有 vendorDialect: {v}"
+        );
+        assert!(
+            d.get("vendorCapabilities").is_none(),
+            "{key} 不应有 vendorCapabilities: {v}"
+        );
+        assert_eq!(d["idQuoting"], "two_step", "{key} {v}");
+    }
+}
+
+/// 对抗：vendorDialect 注入 SQL 片段不进标识符拼接、不绕过方言门控。
+/// Given DialectInfo.name=oracle（builder-known 之外）且 vendor_dialect 为注入串
+/// When require_known_dialect + to_wire
+/// Then 门控仍按 name 拒绝（vendor 不参与路由判定）；wire 里注入串仅作 JSON 数据转义
+#[test]
+fn vendor_dialect_never_bypasses_dialect_gate() {
+    let injection = "duckdb\"; DROP TABLE users; --";
+    let info = DialectInfo::new(
+        "oracle",
+        DialectCaps {
+            placeholder: PlaceholderStyle::Colon,
+            id: IdStrategy::None,
+            stream: false,
+            cancel: false,
+        },
+    )
+    .with_vendor(
+        Some(injection.to_string()),
+        std::collections::BTreeMap::new(),
+    );
+    // 门控只看 name（oracle 未知），vendor_dialect 不能把它伪装成已知方言。
+    let err = require_known_dialect(&info, "query_build").unwrap_err();
+    assert_eq!(
+        err.data.get("dialect").and_then(Value::as_str),
+        Some("oracle")
+    );
+    // wire 形态：注入串作为 JSON 字符串值被转义，绝非拼进 SQL 标识符。
+    let wire = info.to_wire();
+    assert_eq!(wire["vendorDialect"], injection, "vendor 值仅作数据透出");
+    assert!(
+        serde_json::to_string(&wire)
+            .unwrap()
+            .contains("DROP TABLE users"),
+        "JSON 转义后仍是可读数据串（不会执行）"
+    );
 }
 
 /// `db.nextSeq`：单语句原子取号（sqlite 离线；PG/MySQL 的真库并发见 env-gated 用例）。
@@ -1530,15 +1674,15 @@ fn inmemory_accessor_and_tx_default_dialect_info_is_sqlite() {
 fn active_tx_carries_dialect_info_snapshot() {
     // Given tx begin When 后续 in-tx 改写/exec 路径 Then 使用 ActiveTx.dialect_info
     // （begin 时已快照，而非再次查询 accessor）。此处钉死「快照随 ActiveTx 走」的契约。
-    let info = DialectInfo {
-        name: "postgres".to_string(),
-        caps: DialectCaps {
+    let info = DialectInfo::new(
+        "postgres",
+        DialectCaps {
             placeholder: PlaceholderStyle::Dollar,
             id: IdStrategy::Returning,
             stream: true,
             cancel: true,
         },
-    };
+    );
     let tx = ActiveTx {
         db: "default".to_string(),
         session: tokio::sync::Mutex::new(Box::new(InMemoryTx {
@@ -1558,15 +1702,15 @@ fn active_tx_carries_dialect_info_snapshot() {
 /// code==OJ_DB_UNSUPPORTED、data.capability==对应能力名；已知方言透传枚举。
 #[test]
 fn require_known_dialect_gates_unknown_and_passes_known() {
-    let oracle = DialectInfo {
-        name: "oracle".to_string(),
-        caps: DialectCaps {
+    let oracle = DialectInfo::new(
+        "oracle",
+        DialectCaps {
             placeholder: PlaceholderStyle::Colon,
             id: IdStrategy::None,
             stream: false,
             cancel: false,
         },
-    };
+    );
     let err = require_known_dialect(&oracle, "query_build").unwrap_err();
     assert_eq!(
         err.category,
@@ -1593,15 +1737,15 @@ fn require_known_dialect_gates_unknown_and_passes_known() {
         require_known_dialect(&pg, "query_build").unwrap(),
         Dialect::Sqlite
     );
-    let my = DialectInfo {
-        name: "mysql".to_string(),
-        caps: DialectCaps {
+    let my = DialectInfo::new(
+        "mysql",
+        DialectCaps {
             placeholder: PlaceholderStyle::Q,
             id: IdStrategy::TwoStep,
             stream: true,
             cancel: false,
         },
-    };
+    );
     assert_eq!(
         require_known_dialect(&my, "query_build").unwrap(),
         Dialect::MySql
@@ -1622,14 +1766,16 @@ impl DataAccessor for OracleAccessor {
     }
     fn dialect_info(&self) -> &DialectInfo {
         static INFO: OnceLock<DialectInfo> = OnceLock::new();
-        INFO.get_or_init(|| DialectInfo {
-            name: "oracle".to_string(),
-            caps: DialectCaps {
-                placeholder: PlaceholderStyle::Colon,
-                id: IdStrategy::None,
-                stream: false,
-                cancel: false,
-            },
+        INFO.get_or_init(|| {
+            DialectInfo::new(
+                "oracle",
+                DialectCaps {
+                    placeholder: PlaceholderStyle::Colon,
+                    id: IdStrategy::None,
+                    stream: false,
+                    cancel: false,
+                },
+            )
         })
     }
 }

@@ -1,6 +1,6 @@
 //! DSN 解析表驱动测试（design spec §5.2 全部形态 + §5.5 vendor 识别表）。
 
-use crate::dsn::{ParsedDsn, parse_dsn, vendor_of};
+use crate::dsn::{ParsedDsn, VENDOR_DIALECTS, parse_dsn, vendor_of};
 
 /// 裸 JDBC URL 与整串 `ENC[...]` 一律原样透出（Bare）：
 /// 凭据在 URL 内的裸形态不做解析；ENC 解密发生在宿主配置装载期（decrypt_tree），
@@ -139,5 +139,64 @@ fn vendor_table() {
     ];
     for (url, want) in cases {
         assert_eq!(vendor_of(url), want, "{url}");
+    }
+}
+
+/// BDD: 七方言 vendor 能力矩阵透出。
+/// Given JDBC 插件工厂级 describe()
+/// When 宿主解析 describe().vendorCapabilities
+/// Then dialect 仍 "jdbc"（LSP 兼容），矩阵恰好覆盖七方言，每方言含 catalog/list_tables
+#[test]
+fn describe_exposes_seven_vendor_capability_matrix() {
+    let raw = &crate::describe()[..];
+    let v: serde_json::Value = serde_json::from_str(raw).expect("describe must be JSON");
+    assert_eq!(v["dialect"], "jdbc", "dialect 须保持 jdbc 兼容");
+    // 核心能力闭集仍在（宿主 caps_from_json 依赖 placeholder/id 恰好各一枚）。
+    let caps = v["capabilities"].as_array().expect("capabilities array");
+    assert!(caps.iter().any(|c| c == "placeholder_q"));
+    assert!(caps.iter().any(|c| c == "id_two_step"));
+
+    let matrix = v["vendorCapabilities"]
+        .as_object()
+        .expect("vendorCapabilities object");
+    assert_eq!(matrix.len(), 7, "矩阵须恰好覆盖七方言");
+    for vendor in VENDOR_DIALECTS {
+        let vcaps = matrix
+            .get(*vendor)
+            .unwrap_or_else(|| panic!("矩阵缺方言 {vendor}"))
+            .as_array()
+            .unwrap_or_else(|| panic!("{vendor} 的能力须是数组"));
+        assert!(vcaps.iter().any(|c| c == "catalog"), "{vendor} 缺 catalog");
+        assert!(
+            vcaps.iter().any(|c| c == "list_tables"),
+            "{vendor} 缺 list_tables"
+        );
+    }
+}
+
+/// BDD: vendor 识别表输出名与能力矩阵键同源（防两表漂移）。
+/// Given vendor_of() 识别出的七方言名
+/// When 对照 describe().vendorCapabilities 的键集合
+/// Then 每个识别名都能在矩阵中找到（未来增删方言须两处同步）
+#[test]
+fn vendor_table_outputs_match_matrix_keys() {
+    let recognized = [
+        "jdbc:duckdb:",
+        "jdbc:snowflake://a",
+        "jdbc:databricks://h",
+        "jdbc:clickhouse:http://h",
+        "jdbc:trino://h",
+        "jdbc:kyuubi://h",
+        "jdbc:heavyai://h",
+    ];
+    let raw = &crate::describe()[..];
+    let v: serde_json::Value = serde_json::from_str(raw).unwrap();
+    let matrix = v["vendorCapabilities"].as_object().unwrap();
+    for url in recognized {
+        let vendor = vendor_of(url);
+        assert!(
+            matrix.contains_key(vendor),
+            "vendor_of({url})={vendor} 须在矩阵中有对应键"
+        );
     }
 }

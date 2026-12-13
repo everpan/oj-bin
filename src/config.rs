@@ -1674,6 +1674,11 @@ pub struct Config {
     /// fail-closed），见 `bridge::predict::PredictSection`。
     #[serde(default, deserialize_with = "null_as_default")]
     pub predict: crate::bridge::predict::PredictSection,
+    /// 向量网关（REQ-HNSW，v0.1.159，`vector:` 段）：collection 白名单 + 维度/数量上限 +
+    /// 后端轴收编名。段缺席 = 网关存在但白名单空（一切 collection 被拒，fail-closed），
+    /// 见 `bridge::vector::VectorSection`。
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub vector: crate::bridge::vector::VectorSection,
     /// SQL 执行追踪（v0.1.51）：`enabled` 缺省时 dev 自动开、release 自动关；其余字段见 `SqlTraceCfg`。
     #[serde(default, deserialize_with = "null_as_default")]
     pub db_trace: SqlTraceCfg,
@@ -1729,6 +1734,7 @@ pub fn known_top_level_keys() -> &'static [&'static str] {
         "audit",
         "mgmt",
         "predict",
+        "vector",
     ]
 }
 

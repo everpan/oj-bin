@@ -4330,6 +4330,159 @@ async fn predict_gateway_end_to_end() {
     let _ = std::fs::remove_dir_all(&t);
 }
 
+/// 阶段 3（REQ-PREDICT cancel 语义）e2e：mini-predict 夹具实现 cancel → 显式/超时
+/// 取消全链。合规红线逐条钉死：owner/tenant 门（未知票 false / 坏 payload 结构化）/
+/// 幂等（重复 cancel 仍 true）/ 超时分支有界下发 cancel（capabilityMissing=false，
+/// 依赖 deadlineMs 兜底而非无作为）/ 全程零凭据审计（cancel_unknown / cancelled / timeout）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn predict_cancel_end_to_end() {
+    let _g = lock();
+    let t = tmp_project(&[
+        (
+            "src/pc/manifest.yaml",
+            "name: pc\ndesc: predict cancel e2e\nversion: 0.1.0\n",
+        ),
+        (
+            "src/pc/api.ts",
+            r#"async function get() {
+                 const op = http.query.op;
+                 const grant = { grantId: "g-2026", scopes: ["forecast.monthly"] };
+                 try {
+                   if (op === "cancelUnknown") {
+                     json.ok(await predict.cancel({ ticket: "gt-never-ever" }));
+                   } else if (op === "cancelBareTicket") {
+                     json.ok(await predict.cancel("gt-never-ever"));
+                   } else if (op === "cancelBadPayload") {
+                     try { await predict.cancel(123); json.ok({ leaked: true }); }
+                     catch (e) { json.ok({ code: e.code, msg: String(e) }); }
+                   } else if (op === "cancelBadTicket") {
+                     try { await predict.cancel({ ticket: "" }); json.ok({ leaked: true }); }
+                     catch (e) { json.ok({ code: e.code, msg: String(e) }); }
+                   } else if (op === "timeoutCancel") {
+                     // SLEEP5000 + 宿主 200ms 预算 → 超时分支置位 + 有界下发 cancel。
+                     // e.data.ticket 在超时错里回传供显式 cancel 复用（幂等）。
+                     let ticket = "", errCode = "", capMissing = null, ack = null;
+                     try {
+                       await predict.run({ pql: "SLEEP5000", dataScope: { sources: ["db:crm.orders"] }, consent: grant });
+                     } catch (e) {
+                       errCode = e.code;
+                       const d = JSON.parse(e.data || "{}");
+                       ticket = d.ticket || "";
+                       capMissing = d.capabilityMissing;
+                       ack = d.cancelAcknowledged;
+                     }
+                     const c1 = await predict.cancel({ ticket });
+                     const c2 = await predict.cancel({ ticket });
+                     json.ok({ code: errCode, ticket, capMissing, ack, c1, c2 });
+                   } else if (op === "audit") {
+                     const evs = await audit.query({ kind: "PREDICT_AUDIT", limit: 50 });
+                     json.ok({
+                       statuses: evs.map(e => JSON.parse(e.detail || "{}").status),
+                       capMissing: evs.map(e => JSON.parse(e.detail || "{}").capabilityMissing),
+                       tickets: evs.map(e => JSON.parse(e.detail || "{}").ticket || ""),
+                     });
+                   } else {
+                     json.fail("unknown op");
+                   }
+                 } catch (e) {
+                   json.ok({ outer: String(e) });
+                 }
+               }
+               export default { get };"#,
+        ),
+    ]);
+    let pdir = t.join("plugins").join(host_triple());
+    std::fs::create_dir_all(&pdir).unwrap();
+    std::fs::copy(
+        predict_plugin_artifact(),
+        pdir.join(plugin_file("mini-predict")),
+    )
+    .unwrap();
+    let mut cfg = base_cfg(&t);
+    cfg.plugins_dir = Some(t.join("plugins"));
+    cfg.predict.timeout_ms = 200; // SLEEP5000 必超时
+    cfg.predict.policy.allowed_sources = vec!["db:crm.*".to_string()];
+    cfg.predict.policy.grants = vec![only_js::bridge::predict::ConsentGrant {
+        id: "g-2026".into(),
+        scopes: vec!["forecast.monthly".into()],
+        not_after_ms: None,
+    }];
+    let (addr, h) = serve_cmd::start(cfg, &t, t.join("src"), "/v1/api".into())
+        .await
+        .unwrap();
+
+    // 1) 未知票幂等 false（不创建条目）。
+    let (_s, v) = req(addr, "GET", "/v1/api/pc/?op=cancelUnknown", None).await;
+    assert_eq!(v["data"]["cancelled"], false, "{v}");
+    // 1b) 裸 ticket 字符串形态同样 false（JS 适配层）。
+    let (_s, v) = req(addr, "GET", "/v1/api/pc/?op=cancelBareTicket", None).await;
+    assert_eq!(v["data"]["cancelled"], false, "{v}");
+
+    // 2) 坏 payload（数字）→ 结构化 OJ_PREDICT_ENGINE，不 panic。
+    let (_s, v) = req(addr, "GET", "/v1/api/pc/?op=cancelBadPayload", None).await;
+    assert_eq!(v["data"]["code"], "OJ_PREDICT_ENGINE", "{v}");
+    assert!(
+        v["data"]["msg"]
+            .as_str()
+            .unwrap_or("")
+            .contains("payload must be"),
+        "{v}"
+    );
+    // 2b) 空 ticket → 结构化拒绝。
+    let (_s, v) = req(addr, "GET", "/v1/api/pc/?op=cancelBadTicket", None).await;
+    assert_eq!(v["data"]["code"], "OJ_PREDICT_ENGINE", "{v}");
+
+    // 3) 超时分支：有界下发 cancel（capabilityMissing=false，引擎确认），
+    //    显式 cancel 幂等（两次均 true）；ticket 跨超时错 → cancel 复用同源。
+    let (_s, v) = req(addr, "GET", "/v1/api/pc/?op=timeoutCancel", None).await;
+    assert_eq!(v["data"]["code"], "OJ_PREDICT_ENGINE", "{v}");
+    let ticket = v["data"]["ticket"].as_str().unwrap_or("");
+    assert!(ticket.starts_with("gt-"), "超时错误未回传 ticket: {v}");
+    assert_eq!(
+        v["data"]["capMissing"], false,
+        "引擎实现 cancel 不应缺能力: {v}"
+    );
+    assert_eq!(
+        v["data"]["ack"], true,
+        "超时分支须有界下发并确认 cancel: {v}"
+    );
+    assert_eq!(v["data"]["c1"]["cancelled"], true, "{v}");
+    assert_eq!(v["data"]["c2"]["cancelled"], true, "重复 cancel 幂等: {v}");
+
+    // 4) 审计：cancel_unknown / timeout / cancelled 三态可查，ticket 同源检索，
+    //    全程零 capabilityMissing（夹具实现 cancel）。
+    let (_s, v) = req(addr, "GET", "/v1/api/pc/?op=audit", None).await;
+    let statuses = v["data"]["statuses"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        statuses.iter().any(|x| x == "cancel_unknown"),
+        "未知票审计缺失: {v}"
+    );
+    assert!(statuses.iter().any(|x| x == "timeout"), "超时审计缺失: {v}");
+    assert!(
+        statuses.iter().filter(|x| *x == "cancelled").count() >= 2,
+        "显式 cancel 审计缺失: {v}"
+    );
+    let caps = v["data"]["capMissing"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        caps.iter().all(|x| x.is_null() || x == false),
+        "夹具实现 cancel 不应有 capabilityMissing=true: {v}"
+    );
+    let tickets = v["data"]["tickets"].as_array().cloned().unwrap_or_default();
+    assert!(
+        tickets.iter().any(|x| x == ticket),
+        "审计须可按 ticket 检索 cancelled 实况: {v}"
+    );
+
+    h.abort();
+    let _ = std::fs::remove_dir_all(&t);
+}
+
 /// 评审收口（v0.1.145，Review Focus 5 后半）：引擎缺席语义——不装预测引擎时
 /// predict.run 报 OJ_PREDICT_ENGINE「not assembled」（能力缺席不静默降级），
 /// 且落 PREDICT_AUDIT denied/no_engine 留痕。空 plugins_dir ⇒ 收编注册表必空。
@@ -4379,6 +4532,462 @@ async fn predict_gateway_plugin_absent_semantics() {
     assert_eq!(v["data"]["audits"], 1, "{v}");
     assert_eq!(v["data"]["status"], "denied", "{v}");
     assert_eq!(v["data"]["reason"], "no_engine", "{v}");
+
+    h.abort();
+    let _ = std::fs::remove_dir_all(&t);
+}
+
+// ---------- vector 合规网关（REQ-HNSW v0.1.159）：mini-vector 夹具 → vector.* ----------
+
+/// 编译 mini-vector 夹具产物路径（全进程一次；照 mini-predict 同款形态）。
+fn vector_plugin_artifact() -> PathBuf {
+    static ONCE: OnceLock<PathBuf> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+        let status = std::process::Command::new("cargo")
+            .args(["build", "-p", "oj-plugin-test-mini-vector"])
+            .current_dir(&root)
+            .status()
+            .expect("invoke cargo build for mini-vector");
+        assert!(status.success(), "mini-vector build failed");
+        let (prefix, ext) = if cfg!(target_os = "windows") {
+            ("", "dll")
+        } else if cfg!(target_os = "macos") {
+            ("lib", "dylib")
+        } else {
+            ("lib", "so")
+        };
+        root.join("target/debug")
+            .join(format!("{prefix}oj_plugin_test_mini_vector.{ext}"))
+    })
+    .clone()
+}
+
+/// vector 合规网关 e2e：mini-vector 泛型轴经 `vector:` 段收编 → JS `vector.*` 全链。
+/// 合规红线逐条钉死：
+/// - createCollection/upsert/search ok 形状；
+/// - collection 白名单 fail-closed（OJ_VECTOR_SCOPE）；
+/// - 维度/数量/metric 上限 fail-loud（OJ_VECTOR_DIM）；
+/// - migrate → ticket → progress 推进（pending→running→done）；
+/// - `axis("vector")` 直连被收编封堵；ojInfo 不见 vector。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vector_gateway_end_to_end() {
+    let _g = lock();
+    let t = tmp_project(&[
+        (
+            "src/v/manifest.yaml",
+            "name: v\ndesc: vector gateway e2e\nversion: 0.1.0\n",
+        ),
+        (
+            "src/v/api.ts",
+            r#"async function get() {
+                 const op = http.query.op;
+                 try {
+                   if (op === "create") {
+                     json.ok(await vector.createCollection({ name: "docs", dimension: 4, metric: "cosine" }));
+                   } else if (op === "scope") {
+                     try {
+                       await vector.createCollection({ name: "secret", dimension: 4 });
+                       json.ok({ leaked: true });
+                     } catch (e) {
+                       json.ok({ code: e.code, data: JSON.parse(e.data || "{}") });
+                     }
+                   } else if (op === "dim") {
+                     try {
+                       await vector.createCollection({ name: "docs", dimension: 9 });
+                       json.ok({ leaked: true });
+                     } catch (e) {
+                       json.ok({ code: e.code, data: JSON.parse(e.data || "{}") });
+                     }
+                   } else if (op === "metric") {
+                     try {
+                       await vector.createCollection({ name: "docs", dimension: 4, metric: "hamming" });
+                       json.ok({ leaked: true });
+                     } catch (e) {
+                       json.ok({ code: e.code, data: JSON.parse(e.data || "{}") });
+                     }
+                   } else if (op === "upsert") {
+                     json.ok(await vector.upsert({ collection: "docs", vectors: [
+                       { id: "v1", vector: [1,2,3,4], metadata: {} }
+                     ]}));
+                   } else if (op === "upsertDim") {
+                     try {
+                       await vector.upsert({ collection: "docs", vectors: [{ id: "v1", vector: [1,2,3] }] });
+                       json.ok({ leaked: true });
+                     } catch (e) {
+                       json.ok({ err: String(e) });
+                     }
+                   } else if (op === "search") {
+                     json.ok(await vector.search({ collection: "docs", vector: [1,2,3,4], topK: 2, includeMetadata: true }));
+                   } else if (op === "migrate") {
+                     json.ok(await vector.migrate({ collection: "docs", dimension: 4, rebuildIndex: true }));
+                   } else if (op === "progress") {
+                     await vector.createCollection({ name: "docs", dimension: 4 });
+                     const m = await vector.migrate({ collection: "docs", dimension: 4 });
+                     const seq = [];
+                     for (let i = 0; i < 4; i++) seq.push(await vector.progress(m.ticket));
+                     json.ok({ ticket: m.ticket, seq });
+                   } else if (op === "progressUnknown") {
+                     try {
+                       await vector.progress("vt-nope");
+                       json.ok({ leaked: true });
+                     } catch (e) {
+                       json.ok({ code: e.code });
+                     }
+                   } else if (op === "axisBypass") {
+                     try {
+                       await axis("vector").createCollection({ name: "docs", dimension: 4 });
+                       json.ok({ leaked: true });
+                     } catch (e) {
+                       json.ok({ err: String(e) });
+                     }
+                   } else if (op === "ojinfo") {
+                     json.ok({ genericAxes: ojInfo().genericAxes ?? ojInfo().generic_axes });
+                   } else {
+                     json.fail("unknown op");
+                   }
+                 } catch (e) {
+                   json.ok({ outer: String(e) });
+                 }
+               }
+               export default { get };"#,
+        ),
+    ]);
+    let pdir = t.join("plugins").join(host_triple());
+    std::fs::create_dir_all(&pdir).unwrap();
+    std::fs::copy(
+        vector_plugin_artifact(),
+        pdir.join(plugin_file("mini-vector")),
+    )
+    .unwrap();
+    let mut cfg = base_cfg(&t);
+    cfg.plugins_dir = Some(t.join("plugins"));
+    // `vector:` 段：白名单仅 docs + 维度上限 8（9 越界）+ 数量上限 10。
+    cfg.vector.collections = vec!["docs".to_string()];
+    cfg.vector.max_dimension = 8;
+    cfg.vector.max_vectors = 10;
+    let (addr, h) = serve_cmd::start(cfg, &t, t.join("src"), "/v1/api".into())
+        .await
+        .unwrap();
+
+    // 1) createCollection ok：回 echo（name/dimension/metric/created）。
+    let (_s, v) = req(addr, "GET", "/v1/api/v/?op=create", None).await;
+    assert_eq!(v["data"]["created"], true, "{v}");
+    assert_eq!(v["data"]["name"], "docs", "{v}");
+    assert_eq!(v["data"]["metric"], "cosine", "{v}");
+
+    // 2) scope：secret 不在白名单 → OJ_VECTOR_SCOPE + violations 点名。
+    let (_s, v) = req(addr, "GET", "/v1/api/v/?op=scope", None).await;
+    assert_eq!(v["data"]["code"], "OJ_VECTOR_SCOPE", "{v}");
+    assert_eq!(v["data"]["data"]["violations"][0], "secret", "{v}");
+
+    // 3) dim：dimension 9 超上限 8 → OJ_VECTOR_DIM。
+    let (_s, v) = req(addr, "GET", "/v1/api/v/?op=dim", None).await;
+    assert_eq!(v["data"]["code"], "OJ_VECTOR_DIM", "{v}");
+    assert_eq!(v["data"]["data"]["dimension"], 9, "{v}");
+
+    // 4) metric：hamming 不在白名单 → OJ_VECTOR_DIM + metric 点名。
+    let (_s, v) = req(addr, "GET", "/v1/api/v/?op=metric", None).await;
+    assert_eq!(v["data"]["code"], "OJ_VECTOR_DIM", "{v}");
+    assert_eq!(v["data"]["data"]["metric"], "hamming", "{v}");
+
+    // 5) upsert ok：回 collection + upserted 数。
+    let (_s, v) = req(addr, "GET", "/v1/api/v/?op=upsert", None).await;
+    assert_eq!(v["data"]["upserted"], 1, "{v}");
+
+    // 6) upsert 维度不一致（插件侧一致性校验）→ 错误透传，不静默。
+    let (_s, v) = req(addr, "GET", "/v1/api/v/?op=upsertDim", None).await;
+    assert!(
+        v["data"]["err"]
+            .as_str()
+            .unwrap_or("")
+            .contains("dimension mismatch"),
+        "{v}"
+    );
+
+    // 7) search ok：回 topK/includeMetadata echo + results。
+    let (_s, v) = req(addr, "GET", "/v1/api/v/?op=search", None).await;
+    assert_eq!(v["data"]["topK"], 2, "{v}");
+    assert_eq!(v["data"]["includeMetadata"], true, "{v}");
+    assert_eq!(v["data"]["results"][0]["id"], "v-1", "{v}");
+
+    // 8) migrate → ticket 立返（不占超时窗口）。
+    let (_s, v) = req(addr, "GET", "/v1/api/v/?op=migrate", None).await;
+    assert_eq!(v["data"]["ticket"], "vt-docs-4", "{v}");
+    assert_eq!(v["data"]["total"], 100, "{v}");
+
+    // 9) progress：migrate 登记 pending(0)，4 次轮询观察到 running(25/50/75)→done(100)。
+    let (_s, v) = req(addr, "GET", "/v1/api/v/?op=progress", None).await;
+    assert_eq!(v["data"]["ticket"], "vt-docs-4", "{v}");
+    let seq = v["data"]["seq"].as_array().unwrap();
+    assert_eq!(seq.len(), 4, "{v}");
+    assert_eq!(seq[0]["state"], "running", "{v}");
+    assert_eq!(seq[0]["processed"], 25, "{v}");
+    assert_eq!(seq[3]["state"], "done", "{v}");
+    assert_eq!(seq[3]["processed"], 100, "{v}");
+
+    // 10) progress 未知票据 → 我们网关 fail-closed（不触达引擎）。
+    let (_s, v) = req(addr, "GET", "/v1/api/v/?op=progressUnknown", None).await;
+    assert_eq!(v["data"]["code"], "OJ_VECTOR", "{v}");
+
+    // 11) axis 旁路封堵：axis("vector") 不可达（已收编）。
+    let (_s, v) = req(addr, "GET", "/v1/api/v/?op=axisBypass", None).await;
+    assert!(
+        v["data"]["err"]
+            .as_str()
+            .unwrap_or("")
+            .contains("unknown generic axis"),
+        "{v}"
+    );
+
+    // 12) ojInfo 不暴露 vector 轴。
+    let (_s, v) = req(addr, "GET", "/v1/api/v/?op=ojinfo", None).await;
+    let axes = v["data"]["genericAxes"].as_array().unwrap();
+    assert!(!axes.iter().any(|a| a.as_str() == Some("vector")), "{v}");
+
+    h.abort();
+    let _ = std::fs::remove_dir_all(&t);
+}
+
+/// vector 后端缺席：不装向量插件时 vector.createCollection 报 OJ_VECTOR
+/// 「not assembled」——能力缺席不静默降级，收编注册表为空。
+#[tokio::test(flavor = "current_thread")]
+async fn vector_gateway_plugin_absent_semantics() {
+    let _g = lock();
+    let t = tmp_project(&[
+        (
+            "src/va/manifest.yaml",
+            "name: va\ndesc: vector plugin absent\nversion: 0.1.0\n",
+        ),
+        (
+            "src/va/api.ts",
+            r#"async function get() {
+                 let out;
+                 try {
+                   await vector.createCollection({ name: "docs", dimension: 4 });
+                   out = { leaked: true };
+                 } catch (e) {
+                   out = { code: e.code, msg: String(e) };
+                 }
+                 json.ok(out);
+               }
+               export default { get };"#,
+        ),
+    ]);
+    std::fs::create_dir_all(t.join("plugins-empty").join(host_triple())).unwrap();
+    let mut cfg = base_cfg(&t);
+    cfg.plugins_dir = Some(t.join("plugins-empty"));
+    cfg.vector.collections = vec!["docs".to_string()];
+    let (addr, h) = serve_cmd::start(cfg, &t, t.join("src"), "/v1/api".into())
+        .await
+        .unwrap();
+
+    let (_s, v) = req(addr, "GET", "/v1/api/va/", None).await;
+    assert_eq!(v["data"]["code"], "OJ_VECTOR", "{v}");
+    assert!(
+        v["data"]["msg"]
+            .as_str()
+            .unwrap_or("")
+            .contains("not assembled"),
+        "{v}"
+    );
+
+    h.abort();
+    let _ = std::fs::remove_dir_all(&t);
+}
+
+/// REQ-CQ-01 / D2=A：`jobs` 网关走真实 HTTP + sqlite 信任根——多「实例」（以 owner
+/// 区分）抢同一 (job,tenant,slot) 至多一个执行；fencing token 单调递增；过期令牌被
+/// check/renew/release 拒绝；skip 记审计；queue 在 release 时提升排队项；审计可按
+/// job/tenant 检索。文件型 sqlite 保证连接池跨请求看到同一份库。
+#[tokio::test(flavor = "current_thread")]
+async fn job_lease_gateway_end_to_end() {
+    let _g = lock();
+    let t = tmp_project(&[
+        (
+            "src/j/manifest.yaml",
+            "name: j\ndesc: job lease gateway e2e\nversion: 0.1.0\n",
+        ),
+        (
+            "src/j/api.ts",
+            r#"async function get() {
+                 const q = http.query;
+                 const key = { job: "nightly", tenant: (q.tenant || "t1"), slot: (q.slot || "r1") };
+                 try {
+                   if (q.op === "acquire") {
+                     json.ok(await jobs.acquire({ ...key, owner: (q.owner || "inst-A"), overlap: (q.overlap || "skip") }));
+                   } else if (q.op === "check") {
+                     json.ok(await jobs.check({ ...key, fence: Number(q.fence) }));
+                   } else if (q.op === "renew") {
+                     json.ok(await jobs.renew({ ...key, fence: Number(q.fence) }));
+                   } else if (q.op === "release") {
+                     json.ok(await jobs.release({ ...key, fence: Number(q.fence) }));
+                   } else if (q.op === "audit") {
+                     json.ok(await jobs.audit({ ...key, event: "JOB_TEST", detail: { n: Number(q.n || 0) } }));
+                   } else if (q.op === "auditQuery") {
+                     json.ok(await jobs.auditQuery({ job: (q.job || ""), tenant: (q.tenant || ""), limit: 100 }));
+                   } else {
+                     json.fail("unknown op");
+                   }
+                 } catch (e) {
+                   json.ok({ code: e.code, msg: String(e) });
+                 }
+               }
+               export default { get };"#,
+        ),
+    ]);
+    let mut cfg = base_cfg(&t);
+    // 文件型 sqlite：连接池跨请求共享同一库（内存库每连接独立，会丢租约/审计）。
+    let dbpath = t.join("jobs.db");
+    cfg.db
+        .insert("default".into(), format!("sqlite://{}", dbpath.display()));
+    let (addr, h) = serve_cmd::start(cfg, &t, t.join("src"), "/v1/api".into())
+        .await
+        .unwrap();
+
+    // 1) inst-A 抢约成功，拿到单调 fence。
+    let (_s, v) = req(addr, "GET", "/v1/api/j/?op=acquire&owner=inst-A", None).await;
+    assert_eq!(v["data"]["acquired"], true, "{v}");
+    let f1 = v["data"]["fence"].as_i64().unwrap();
+    assert!(f1 > 0, "{v}");
+
+    // 2) inst-B 抢同 slot → SKIPPED，回传当前持有人 fence（不产生第二个执行者）。
+    let (_s, v) = req(addr, "GET", "/v1/api/j/?op=acquire&owner=inst-B", None).await;
+    assert_eq!(v["data"]["acquired"], false, "{v}");
+    assert_eq!(v["data"]["skipped"], true, "{v}");
+    assert_eq!(v["data"]["fence"], f1, "{v}");
+
+    // 3) fencing：A 的令牌有效；伪造令牌无效。
+    let (_s, v) = req(
+        addr,
+        "GET",
+        &format!("/v1/api/j/?op=check&fence={f1}"),
+        None,
+    )
+    .await;
+    assert_eq!(v["data"]["valid"], true, "{v}");
+    let (_s, v) = req(addr, "GET", "/v1/api/j/?op=check&fence=99999999", None).await;
+    assert_eq!(v["data"]["valid"], false, "{v}");
+
+    // 4) renew 成功（同 fence）。
+    let (_s, v) = req(
+        addr,
+        "GET",
+        &format!("/v1/api/j/?op=renew&fence={f1}"),
+        None,
+    )
+    .await;
+    assert_eq!(v["data"]["renewed"], true, "{v}");
+
+    // 5) release → 租约释放；inst-B 再抢成功且 fence 单调更大。
+    let (_s, v) = req(
+        addr,
+        "GET",
+        &format!("/v1/api/j/?op=release&fence={f1}"),
+        None,
+    )
+    .await;
+    assert_eq!(v["data"]["released"], true, "{v}");
+    let (_s, v) = req(addr, "GET", "/v1/api/j/?op=acquire&owner=inst-B", None).await;
+    assert_eq!(v["data"]["acquired"], true, "{v}");
+    let f2 = v["data"]["fence"].as_i64().unwrap();
+    assert!(f2 > f1, "fence 必须单调：{f1} -> {f2}");
+    // 清理：释放 B 的租约。
+    let (_s, _) = req(
+        addr,
+        "GET",
+        &format!("/v1/api/j/?op=release&fence={f2}"),
+        None,
+    )
+    .await;
+
+    // 6) 审计落盘且按 job/tenant 可检索（含自动 JOB_SKIPPED / JOB_DONE + 显式事件）。
+    let (_s, v) = req(addr, "GET", "/v1/api/j/?op=audit&n=7", None).await;
+    assert_eq!(v["data"]["ok"], true, "{v}");
+    let (_s, v) = req(
+        addr,
+        "GET",
+        "/v1/api/j/?op=auditQuery&job=nightly&tenant=t1",
+        None,
+    )
+    .await;
+    let events = v["data"]["events"].as_array().unwrap();
+    assert!(events.iter().any(|e| e["event"] == "JOB_SKIPPED"), "{v}");
+    assert!(events.iter().any(|e| e["event"] == "JOB_DONE"), "{v}");
+    assert!(
+        events
+            .iter()
+            .any(|e| e["event"] == "JOB_TEST" && e["detail"]["n"] == 7),
+        "{v}"
+    );
+    let (_s, v) = req(
+        addr,
+        "GET",
+        "/v1/api/j/?op=auditQuery&job=nightly&tenant=ghost",
+        None,
+    )
+    .await;
+    assert_eq!(v["data"]["events"].as_array().unwrap().len(), 0, "{v}");
+
+    h.abort();
+    let _ = std::fs::remove_dir_all(&t);
+}
+
+/// REQ-CQ-01：overlap=queue 端到端——首轮持锁时第二轮触发入队；首轮 release 时
+/// 排队项被提升为新持有人（新 fence），实现串行化。
+#[tokio::test(flavor = "current_thread")]
+async fn job_lease_queue_end_to_end() {
+    let _g = lock();
+    let t = tmp_project(&[
+        (
+            "src/jq/manifest.yaml",
+            "name: jq\ndesc: job queue e2e\nversion: 0.1.0\n",
+        ),
+        (
+            "src/jq/api.ts",
+            r#"async function get() {
+                 const q = http.query;
+                 const key = { job: "queuejob", tenant: "t1", slot: "r1" };
+                 try {
+                   if (q.op === "acquire") {
+                     json.ok(await jobs.acquire({ ...key, owner: (q.owner || "A"), overlap: "queue" }));
+                   } else if (q.op === "release") {
+                     json.ok(await jobs.release({ ...key, fence: Number(q.fence) }));
+                   } else {
+                     json.fail("unknown op");
+                   }
+                 } catch (e) { json.ok({ code: e.code, msg: String(e) }); }
+               }
+               export default { get };"#,
+        ),
+    ]);
+    let mut cfg = base_cfg(&t);
+    let dbpath = t.join("jobsq.db");
+    cfg.db
+        .insert("default".into(), format!("sqlite://{}", dbpath.display()));
+    let (addr, h) = serve_cmd::start(cfg, &t, t.join("src"), "/v1/api".into())
+        .await
+        .unwrap();
+
+    let (_s, v) = req(addr, "GET", "/v1/api/jq/?op=acquire&owner=A", None).await;
+    assert_eq!(v["data"]["acquired"], true, "{v}");
+    let f1 = v["data"]["fence"].as_i64().unwrap();
+
+    let (_s, v) = req(addr, "GET", "/v1/api/jq/?op=acquire&owner=B", None).await;
+    assert_eq!(v["data"]["queued"], true, "{v}");
+    assert_eq!(v["data"]["depth"], 1, "{v}");
+
+    let (_s, v) = req(
+        addr,
+        "GET",
+        &format!("/v1/api/jq/?op=release&fence={f1}"),
+        None,
+    )
+    .await;
+    assert_eq!(v["data"]["released"], true, "{v}");
+    let pf = v["data"]["promoted"]["fence"].as_i64().unwrap();
+    assert!(pf > f1, "提升后的 fence 必须更大：{f1} -> {pf}");
+    assert_eq!(v["data"]["promoted"]["owner"], "B", "{v}");
 
     h.abort();
     let _ = std::fs::remove_dir_all(&t);

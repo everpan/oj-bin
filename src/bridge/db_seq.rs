@@ -151,6 +151,43 @@ async fn ensure_seq_table(da: &dyn DataAccessor) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// 平台级单调取号（跨调用方复用；REQ-CQ-01 的 fencing token 即取号值）。
+/// 复用 `_oj_sequences` 表与其方言分支，无需调用方感知建表/事务细节；值的单调性与
+/// 持久化由表保证（DB 是信任根）。`seq` 是序列名（值经绑定，非标识符拼接）。
+pub async fn next_seq_value(da: &dyn DataAccessor, seq: &str) -> Result<i64, String> {
+    if seq.is_empty() || seq.len() > 128 {
+        return Err(format!(
+            "nextSeq: name must be 1..=128 characters, got {seq:?}"
+        ));
+    }
+    ensure_seq_table(da).await?;
+    let rows = if da.dialect() == Dialect::MySql {
+        let mut s = da
+            .begin()
+            .await
+            .map_err(|e| format!("nextSeq begin: {e}"))?;
+        let row = seq_next(&mut *s, Dialect::MySql, seq).await?;
+        s.commit()
+            .await
+            .map_err(|e| format!("nextSeq commit: {e}"))?;
+        vec![row]
+    } else {
+        da.query_with_params(insert_sql(da.dialect()), &[Value::String(seq.to_string())])
+            .await
+            .map_err(|e| e.to_string())?
+    };
+    let v = pick_v(rows)?;
+    match v {
+        Value::Number(n) => n
+            .as_i64()
+            .ok_or_else(|| "nextSeq: value is not an i64".to_string()),
+        Value::String(s) => s
+            .parse::<i64>()
+            .map_err(|_| format!("nextSeq: value {s:?} is not numeric")),
+        other => Err(format!("nextSeq: unexpected value {other:?}")),
+    }
+}
+
 /// 取号 SQL（PG/SQLite；MySQL 是两条语句，见 `seq_next`）。
 fn insert_sql(dial: Dialect) -> &'static str {
     if dial == Dialect::Postgres {

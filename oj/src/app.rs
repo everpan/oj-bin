@@ -1412,6 +1412,16 @@ pub async fn assemble_backend(
         &mut registries.predict_generic,
     ));
     let predict_section = Arc::new(cfg.predict.clone());
+    // PREDICT 取消票据注册表（阶段 3）：进程级单例——canonical StableState 与每个
+    // Bridge（Extras）注入同一 Arc，保证 run 登记 / cancel 置位 / 迟到丢弃跨 Bridge 同源。
+    let predict_cancelled = Arc::new(only_js::bridge::predict::CancelledTicketRegistry::new());
+    // REQ-HNSW（v0.1.159，D1=A）：向量后端收编轴（`vector.axis`）——**不进** `axis()`
+    // 公开面，只可经 `vector.*` 网关触达；进度票据注册表进程级单例跨 Bridge 同源。
+    let vector_axes = only_js::bridge::generic_axis::registry_from(std::mem::take(
+        &mut registries.vector_generic,
+    ));
+    let vector_section = Arc::new(cfg.vector.clone());
+    let vector_progress = Arc::new(only_js::bridge::vector::VectorProgressRegistry::new());
     let mgmt_section = Arc::new(cfg.mgmt.clone());
     // 管理面登记表（进程级）：装配层构造一次，热更前后同一 Arc（与 tx_sessions 同款）。
     let mgmt = Arc::new(only_js::bridge::mgmt::MgmtRegistry::new(
@@ -1883,6 +1893,10 @@ pub async fn assemble_backend(
         let mgmt_axes = mgmt_axes.clone();
         let predict_section = predict_section.clone();
         let predict_axes = predict_axes.clone();
+        let predict_cancelled = predict_cancelled.clone();
+        let vector_section = vector_section.clone();
+        let vector_axes = vector_axes.clone();
+        let vector_progress = vector_progress.clone();
         let secret_keys = secret_keys.clone();
         let blob_dynamic = blob_dynamic.clone();
         let mgmt = mgmt.clone();
@@ -1960,6 +1974,10 @@ pub async fn assemble_backend(
                     mgmt_axes: Some(mgmt_axes.clone()),
                     predict_section: Some(predict_section.clone()),
                     predict_axes: Some(predict_axes.clone()),
+                    predict_cancelled: Some(predict_cancelled.clone()),
+                    vector_section: Some(vector_section.clone()),
+                    vector_axes: Some(vector_axes.clone()),
+                    vector_progress: Some(vector_progress.clone()),
                     mgmt: Some(mgmt.clone()),
                     // 运行期凭据密钥（U-10）：与 StableState.secret_keys 同源。
                     secret_keys: secret_keys.clone(),
@@ -2061,6 +2079,10 @@ pub async fn assemble_backend(
         mgmt_axes: mgmt_axes.clone(),       // 与 make_bridge 的 Extras.mgmt_axes 同一注册表。
         predict_section: predict_section.clone(), // 与 Extras.predict_section 同一 Arc。
         predict_axes: predict_axes.clone(), // 与 Extras.predict_axes 同一注册表。
+        predict_cancelled: predict_cancelled.clone(), // 与 Extras.predict_cancelled 同一注册表。
+        vector_section: vector_section.clone(), // 与 Extras.vector_section 同一 Arc。
+        vector_axes: vector_axes.clone(),   // 与 Extras.vector_axes 同一注册表。
+        vector_progress: vector_progress.clone(), // 与 Extras.vector_progress 同一注册表。
         mgmt: mgmt.clone(),                 // 与 make_bridge 的 Extras.mgmt 同一登记表。
         secret_keys: secret_keys.clone(),   // 与 make_bridge 的 Extras.secret_keys 同源。
         blob_dynamic: blob_dynamic.clone(), // 与 make_bridge 的 Extras.blob_dynamic 同一注册表。

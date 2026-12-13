@@ -9,10 +9,16 @@
 //!
 //! 异步纪律照抄 oj-ldap/oj-db-jdbc 形态：自有 tokio runtime + spawn_ffi_future。
 
+use std::collections::HashSet;
+use std::sync::{LazyLock, Mutex};
+
 use oj_plugin_ffi::{FfiFuture, HostContext, RArc, RResult, RString, oj_plugin_entry};
 use serde_json::Value;
 
 static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+
+/// 引擎侧已取消票据集（阶段 3 cancel 腿）：供宿主超时/显式 cancel 后查询幂等态。
+static CANCELLED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
 fn rt() -> &'static tokio::runtime::Runtime {
     // multi_thread（1 worker）：spawn 的任务要在自有 worker 线程上自驱——
@@ -104,6 +110,24 @@ fn engine_run(obj: Value) -> FfiFuture {
     })
 }
 
+/// 引擎契约 cancel（阶段 3）：登记 ticket 并幂等确认（重复 cancel 仍回 true）。
+/// 宿主超时分支会经有界 await 触达这里——验证 cancel 真实下发而非仅记审计。
+fn engine_cancel(obj: Value) -> FfiFuture {
+    let Some(ticket) = obj.get("ticket").and_then(Value::as_str) else {
+        return oj_plugin_ffi::ready_err("mini-predict: cancel requires a string ticket");
+    };
+    if ticket.is_empty() {
+        return oj_plugin_ffi::ready_err("mini-predict: cancel requires a non-empty ticket");
+    }
+    let mut g = CANCELLED.lock().unwrap_or_else(|e| e.into_inner());
+    let first = g.insert(ticket.to_string());
+    oj_plugin_ffi::ready_ok(
+        serde_json::json!({ "cancelled": true, "ticket": ticket, "first": first })
+            .to_string()
+            .into_bytes(),
+    )
+}
+
 extern "C" fn call(op: RString, args: RString) -> FfiFuture {
     // 网关 dispatch 的 args 是**裸对象**（{pql, dataScope, ticket}）——非 axis() 通道
     // 的数组包装约定。call 本体快速返回（耗时工作在插件 runtime 异步跑）。
@@ -111,9 +135,10 @@ extern "C" fn call(op: RString, args: RString) -> FfiFuture {
         let obj: Value = serde_json::from_slice(args[..].as_bytes()).unwrap_or(Value::Null);
         match &op[..] {
             "run" => engine_run(obj),
-            other => {
-                oj_plugin_ffi::ready_err(format!("mini-predict: unknown op '{other}' (known: run)"))
-            }
+            "cancel" => engine_cancel(obj),
+            other => oj_plugin_ffi::ready_err(format!(
+                "mini-predict: unknown op '{other}' (known: run, cancel)"
+            )),
         }
     })
 }

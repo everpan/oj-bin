@@ -94,14 +94,16 @@ static SQLITE_DIALECT_INFO: OnceLock<DialectInfo> = OnceLock::new();
 
 /// 取默认 sqlite 方言描述符的 `&'static` 引用（懒初始化）。
 pub fn sqlite_dialect_info() -> &'static DialectInfo {
-    SQLITE_DIALECT_INFO.get_or_init(|| DialectInfo {
-        name: "sqlite".to_string(),
-        caps: DialectCaps {
-            placeholder: PlaceholderStyle::Q,
-            id: IdStrategy::TwoStep,
-            stream: true,
-            cancel: false,
-        },
+    SQLITE_DIALECT_INFO.get_or_init(|| {
+        DialectInfo::new(
+            "sqlite",
+            DialectCaps {
+                placeholder: PlaceholderStyle::Q,
+                id: IdStrategy::TwoStep,
+                stream: true,
+                cancel: false,
+            },
+        )
     })
 }
 
@@ -788,6 +790,33 @@ pub fn op_db_dialect(
     // 不再经 known 子集映射——消除「未知方言静默回落 sqlite」的旧行为）。
     let da = super::query::lookup(&state, &name)?;
     Ok(da.dialect_info().name.clone())
+}
+
+/// JS `db.describe()`：报装配期冻结的完整方言描述符（REQ-A4，v0.1.159）。
+///
+/// 形态：`{dialect, capabilities, idQuoting, vendorDialect?, vendorCapabilities?}`。
+/// - `dialect` / `capabilities` 与插件 `describe()` 同一套词汇，便于下游对账；
+/// - `idQuoting` 复用 id 策略词表（`returning` / `two_step` / `none`），不造第二套语义；
+/// - vendor 两列仅当插件声明时存在：旧插件/内置库无此键（LSP 兼容）。
+///
+/// 与 `dialect()` 一样是 accessor 静态属性，不走 resolve_target（与事务无关）。
+/// **vendor 值仅用于能力路由，绝不拼进 SQL 标识符**（设计 §3.3）。
+#[op2]
+#[serde]
+pub fn op_db_describe(
+    state: Rc<RefCell<OpState>>,
+    #[string] name: String,
+) -> Result<serde_json::Value, JsErrorBox> {
+    let da = super::query::lookup(&state, &name)?;
+    let info = da.dialect_info();
+    let mut out = info.to_wire();
+    let id_quoting = match info.caps.id {
+        IdStrategy::Returning => "returning",
+        IdStrategy::TwoStep => "two_step",
+        IdStrategy::None => "none",
+    };
+    out["idQuoting"] = serde_json::Value::from(id_quoting);
+    Ok(out)
 }
 
 #[cfg(test)]

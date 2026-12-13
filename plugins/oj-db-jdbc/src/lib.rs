@@ -391,9 +391,12 @@ extern "C" fn schemes() -> RVec<RString> {
 pub extern "C" fn describe() -> RString {
     // `id_two_step` 而非 `id_returning`：id 组恰好一枚（宿主 caps_from_json 已核实），
     // 且 getGeneratedKeys 各厂支持参差（Oracle 历来不可靠），未逐厂验证前不声明 returning。
-    RString::from(
-        r#"{"dialect":"jdbc","capabilities":["placeholder_q","id_two_step","stream","cancel"]}"#,
-    )
+    // REQ-A4（v0.1.159）：追加 vendorCapabilities 七方言矩阵（dialect 仍 "jdbc"，LSP 兼容）。
+    let json = format!(
+        r#"{{"dialect":"jdbc","capabilities":["placeholder_q","id_two_step","stream","cancel"],"vendorCapabilities":{}}}"#,
+        dsn::vendor_capabilities_json()
+    );
+    RString::from(json.as_str())
 }
 
 static DB_VTABLE: DataAccessorVtable = DataAccessorVtable {

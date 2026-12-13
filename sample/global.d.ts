@@ -616,10 +616,15 @@ interface YamlApi {
 
 // sql.parse：一等 SQL 解析服务（无特权；vendored node-sql-parser，纯函数同步）。
 // dialect 必填无默认；多语句拒绝；预算 1 MiB 输入；DDL 的 columns/lineage 恒空；
-// lineage 单层 CTE/派生子查询穿透；错误 Error own props {code:"OJ_SQL_PARSE", reason, ...}。
+// lineage.sources 单层穿透（口径不变）；v0.1.159 新增 sourcesRecursive 递归穿到基表；
+// duckdb 走 pg 兼容子集转写 + fail-loud；错误 Error own props {code:"OJ_SQL_PARSE", reason, ...}。
 interface SqlParseSource {
   table: string;
   column: string;
+}
+/** v0.1.159：递归血缘来源，path 为输出列到该基表经过的 CTE/派生别名链。 */
+interface SqlParseRecursiveSource extends SqlParseSource {
+  path: string[];
 }
 interface SqlParseResult {
   /** 规范化后的方言名（别名 pg/mssql 已归一）。 */
@@ -635,14 +640,20 @@ interface SqlParseResult {
     output: { table: string | null; column: string | null };
     sources: SqlParseSource[];
   }[];
+  /** v0.1.159：与 lineage 平行的递归血缘（穿透 CTE 到基表，sources 带 path 链；DDL 恒空）。 */
+  sourcesRecursive: {
+    output: { table: string | null; column: string | null };
+    sources: SqlParseRecursiveSource[];
+  }[];
   /** 解析器原生 AST（JSON 安全克隆；体积可达输入 ~10 倍，不截断）。 */
   ast: object;
 }
 interface SqlApi {
   /**
    * 解析 SQL。失败 throw Error，own props：
-   * code:"OJ_SQL_PARSE"、reason:"input"|"dialect"|"budget"|"syntax"|"engine"、
-   * dialect?/supported?/location?/length?/max?/statements?（按 reason 附带）。
+   * code:"OJ_SQL_PARSE"、reason:"input"|"dialect"|"budget"|"syntax"|"engine"|
+   *   "unsupported_duckdb_syntax"|"lineage_cycle"|"lineage_depth"、
+   * dialect?/supported?/location?/length?/max?/statements?/construct?/cte?（按 reason 附带）。
    */
   parse(sqlText: string, opts?: { dialect?: string }): SqlParseResult;
 }
@@ -656,6 +667,8 @@ interface PredictRunTrace {
   grantId: string;
   sources: string[];
   ticket: string;
+  /** 该 ticket 是否已被取消（阶段 3；取消后迟到结果被丢弃，status=cancelled_late）。 */
+  cancelled: boolean;
   violations: string[];
 }
 interface PredictApi {
@@ -672,6 +685,102 @@ interface PredictApi {
     dataScope?: { sources: string[]; maxRows?: number };
     consent?: { grantId: string; scopes: string[] };
   }): Promise<{ result: any; trace: PredictRunTrace }>;
+  /**
+   * 有界取消（≤1s）在途 ticket。owner/tenant 门鉴权——跨主体取消抛
+   * code:"OJ_PREDICT_FORBIDDEN"。未知 ticket 幂等返回 {cancelled:false}；重复
+   * 取消返回 {cancelled:true}。取消后引擎迟到结果由网关丢弃并审计 status=cancelled_late。
+   * 可传 {ticket} 或裸 ticket 字符串。
+   */
+  cancel(opts: { ticket: string } | string): Promise<{ cancelled: boolean }>;
+}
+
+// 向量检索合规网关（v0.1.159，REQ-HNSW；`vector:` 段 + 泛型轴后端插件启用，
+// 见 VectorApi JSDoc 与 api-manual §6「vector.*」）。核心不内嵌 HNSW：后端接
+// pgvector / 外部服务 / 内存实现，算法与数据面归插件；后端轴经 vector.axis
+// 收编，不经公开 axis()。collection 名只做白名单匹配，绝不拼进 SQL。
+type VectorMetric = "cosine" | "l2" | "ip";
+interface VectorProgress {
+  state: "pending" | "running" | "done" | "failed";
+  processed: number;
+  total: number;
+}
+interface VectorApi {
+  /** 建集合。collection 名须在 vector.collections 白名单（否则 fail-closed
+   * 抛 code:"OJ_VECTOR_SCOPE"、data.violations）；dimension ∈ [1, maxDimension]
+   * 且 metric ∈ cosine|l2|ip（否则 code:"OJ_VECTOR_DIM"）。后端缺席抛
+   * code:"OJ_VECTOR" "not assembled"。 */
+  createCollection(opts: {
+    name: string;
+    dimension: number;
+    metric?: VectorMetric;
+  }): Promise<{ created: boolean; name: string; dimension: number; metric: string }>;
+  /** 写入向量。collection 白名单 + 数量 ∈ [1, maxVectors] 网关校验，
+   * 维度一致性由后端校验（不一致抛错，不静默）。 */
+  upsert(opts: {
+    collection: string;
+    vectors: { id: string; vector: number[]; metadata?: Record<string, unknown> }[];
+  }): Promise<unknown>;
+  /** 相似度检索。collection 白名单 + query 维度 ≤ maxDimension 网关校验。 */
+  search(opts: {
+    collection: string;
+    vector: number[];
+    topK?: number;
+    filter?: Record<string, unknown>;
+    includeMetadata?: boolean;
+  }): Promise<unknown>;
+  /** 触发集合维度迁移 / 重建索引：返回 ticket 立即交付（不占宿主超时窗口），
+   * 进度经 progress(ticket) 轮询。collection/维度校验同 createCollection。 */
+  migrate(opts: {
+    collection: string;
+    dimension: number;
+    rebuildIndex?: boolean;
+  }): Promise<{ ticket: string; total: number }>;
+  /** 轮询迁移进度。未知 ticket fail-closed（code:"OJ_VECTOR"）；
+   * 状态 pending→running→done|failed，processed/total 为进度计数。 */
+  progress(ticket: string): Promise<VectorProgress>;
+}
+
+// 模块级 jobs 的 DB 租约 + fencing 网关（v0.1.159，REQ-CQ-01；需 config.db.default）。
+// DB 是信任根：租约/队列/审计/fencing 计数器全在 DB，跨实例一致；无 default 库即抛
+// code:"OJ_JOB_DB"（fail-fast，绝不静默退化为单机假单飞）。租户数据隔离靠 key.tenant。
+// handler 在每次副作用前用 check 比对 fence，过期令牌一律拒绝（过期被接管的旧实例不得再写）。
+type JobOverlap = "skip" | "queue";
+interface JobKey { job: string; tenant?: string; slot?: string }
+interface JobAuditEvent {
+  job: string; tenant: string; slot: string; instance: string;
+  event: string; detail: unknown; atMs: number;
+}
+interface JobApi {
+  /**
+   * 抢 (job,tenant,slot) 租约。Won={acquired:true, queued:false, fence, owner, instance}；
+   * SKIPPED={acquired:false, queued:false, skipped:true, fence}（fence 回传当前持有人，
+   * 便于诊断，败方无独立令牌）；QUEUED={acquired:false, queued:true, depth}。
+   * ttlMs 缺省 30000、上限 3600000；overlap 只认 skip|queue（code:"OJ_JOB_ARG"）；
+   * 队列满抛 code:"OJ_JOB_CAPACITY"。
+   */
+  acquire(opts: JobKey & {
+    owner?: string; ttlMs?: number; overlap?: JobOverlap;
+  }): Promise<
+    | { acquired: true; queued: false; fence: number; owner: string; instance: string }
+    | { acquired: false; queued: false; skipped: true; fence: number }
+    | { acquired: false; queued: true; depth: number }
+  >;
+  /** fencing 校验：fence 仍是当前有效令牌 → {valid:true}；过期/伪造 → {valid:false}
+   * 并落 JOB_FENCED_REJECT 审计。副作用前必调。 */
+  check(opts: JobKey & { fence: number }): Promise<{ valid: boolean }>;
+  /** 续期（同 fence，不换号）：成功 {renewed:true, fence}；过期令牌 {renewed:false}。 */
+  renew(opts: JobKey & { fence: number; ttlMs?: number }): Promise<{ renewed: boolean; fence: number }>;
+  /** 释放 + 队列提升：{released:true, promoted:{owner,fence}|null}——released 恒真表示
+   * 本次确实释放了租约（无排队时 promoted=null）；陈旧/已失效 fence → {released:false}。
+   * 提升项为最老排队者，配发新 fence（单调），实现 overlap=queue 串行化。 */
+  release(opts: JobKey & { fence: number }): Promise<{
+    released: boolean; promoted: { owner: string; fence: number } | null;
+  }>;
+  /** 显式补审计事件（抢约/跳过/释放由网关自动落盘）。event 1..64 字符。 */
+  audit(opts: JobKey & { event: string; detail?: unknown }): Promise<{ ok: boolean }>;
+  /** 审计检索（DB 持久化，重启后仍可定位）：按 job/tenant 过滤（空 = 不过滤），
+   * limit 缺省 100、钳 1..1000。 */
+  auditQuery(opts?: { job?: string; tenant?: string; limit?: number }): Promise<{ events: JobAuditEvent[] }>;
 }
 
 // chrome.*：headless Chrome/Chromium 原语（v0.1.153 P4，REQ-U7a；serve/exec/test
@@ -704,7 +813,8 @@ interface ServerReloadResult {
   /** 需重启进程才生效的项（如 db/redis/plugins 后端段、server 段）——提示重启，本进程不重建。
    *  v0.1.146：auth 段键粒度——仅 auth.anonymous_paths 变化归 applied（随换代即时生效）；
    *  jwt_secret/signing_method/token 时长/cookie 任一变化仍整段报 pending。
-   *  v0.1.147：predict 段纳入 pending（装配期冻结，热改授权/白名单须重启）。 */
+   *  v0.1.147：predict 段纳入 pending（装配期冻结，热改授权/白名单须重启）。
+   *  v0.1.159：vector 段纳入 pending（装配期冻结，热改白名单/轴/上限须重启）。 */
   restart_pending: string[];
   /** 本进程永久持有、不随热更变更的项（如 listener：server.port/host/证书路径）。 */
   kept_listener: string[];
@@ -744,6 +854,17 @@ declare global {
 
   // REQ-04（v0.1.105）db.listSchemas()/listDatabases() 的返回：跨方言同构，
   // 可选键缺省不出现（方言差异不归一化）。
+  // REQ-A4（v0.1.159）db.describe() 的返回：装配期冻结的方言描述符。
+  // vendorDialect / vendorCapabilities 仅升级插件有；内置库与旧插件无此二键。
+  // vendor 值仅用于能力路由，切勿拼进 SQL 标识符。
+  interface DbDescribe {
+    dialect: string;
+    capabilities: string[];
+    idQuoting: "returning" | "two_step" | "none";
+    vendorDialect?: string;
+    vendorCapabilities?: Record<string, string[]>;
+  }
+
   // db.listColumns() 的返回：单列的结构信息。
   interface ColumnInfo {
     name: string;
@@ -912,6 +1033,10 @@ declare global {
     /** 连接引擎名：`"sqlite" | "mysql" | "postgres"`。供 `_shared` 共享模块与
      * 诊断分派方言 SQL；业务 handler 分支方言 = 放弃跨引擎可移植承诺，慎用。 */
     dialect(): "sqlite" | "mysql" | "postgres";
+    /** 装配期冻结的完整方言描述符（REQ-A4，v0.1.159）：`{dialect, capabilities,
+     * idQuoting, vendorDialect?, vendorCapabilities?}`。vendor 两列仅升级插件有，
+     * 旧插件/内置库无此键；vendor 值仅用于能力路由，不拼进 SQL 标识符。 */
+    describe(): DbDescribe;
     /** 目录自省：当前库全部业务可见表名（**含未登记 registry 的表**——api-only
      * 方案 / 历史遗留表），按名称排序。可选前缀过滤（%/_ 按字面量匹配，绑定参数）。
      * sqlite 排除 `sqlite_*` 内部表；mysql/pg 经 information_schema 限当前库/schema。
@@ -1345,6 +1470,10 @@ declare global {
   const sql: SqlApi;
   // 预测执行合规网关（predict: 段 + 引擎插件；见 PredictApi JSDoc 与 api-manual §6「predict.run」）。
   const predict: PredictApi;
+  // 向量检索合规网关（vector: 段 + 泛型轴后端插件；见 VectorApi JSDoc 与 api-manual §6「vector.*」）。
+  const vector: VectorApi;
+  // 模块 jobs DB 租约 + fencing 网关（需 config.db.default；见 JobApi JSDoc 与 api-manual §6「jobs.*」）。
+  const jobs: JobApi;
   // chrome.*：headless Chrome 原语（v0.1.153；见 ChromeApi JSDoc 与 api-manual §6「chrome」）。
   const chrome: ChromeApi;
   // server.*：平台级控制（platform 特权；见 ServerApi JSDoc 与 api-manual §6「server」）。

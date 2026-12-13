@@ -284,6 +284,73 @@ pub(crate) fn abort_tasking(mut t: Tasking, flag: &Arc<AtomicBool>) {
     }
 }
 
+/// 模块级 job 声明（REQ-CQ-01）：从模块 manifest 的 `jobs:` 段收集的 cron 作业。
+/// 与站点级 `crontab.yaml` 的关键差异——模块 job **每实例各自投递**，由运行期
+/// `jobs` 网关的 DB 租约 + fencing 保证「每租户每轮至多一次」；站点 crontab 仍是
+/// 单机权威（`resume` 闸）触发路径。两条路径同名即冲突，装配期 fail-fast。
+#[derive(Debug, Clone)]
+pub struct ModuleJob {
+    pub module: String,
+    pub name: String,
+    pub path: PathBuf,
+    pub expr: only_js::bridge::task_pool::CronExpr,
+    pub overlap: String,
+    pub tenant_scope: String,
+    pub timeout_ms: u64,
+}
+
+/// 扫描 `root` 下的模块根 `manifest.yaml`（dev `<m>/manifest.yaml`、release
+/// `<m>-<v>/manifest.yaml`）收集 `jobs:`。S010 已在 build/check 期静态校验；此处仍
+/// 逐个 `validate` 兜底 fail-fast——防止绕过 build 直接 serve 的部署形态带病启动。
+pub fn collect_module_jobs(root: &Path) -> Result<Vec<ModuleJob>, String> {
+    let mut out = Vec::new();
+    let rd = match std::fs::read_dir(root) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+        Err(e) => return Err(format!("read module root {}: {e}", root.display())),
+    };
+    let mut dirs: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    for dir in dirs {
+        let mf = dir.join("manifest.yaml");
+        if !mf.is_file() {
+            continue; // 非模块目录（tasks 池、_shared 等）跳过
+        }
+        // 模块 manifest 坏在 load_modules 路径上会 fail-fast；这里是不经 build 的
+        // 兜底扫描，解析失败即上抛（?），绝不把坏 jobs 静默丢掉。
+        let m = crate::manifest::parse_one(&mf)?;
+        if m.jobs.is_empty() {
+            continue;
+        }
+        for (name, spec) in m.jobs {
+            let problems = spec.validate(&name, &dir);
+            if !problems.is_empty() {
+                return Err(format!(
+                    "{}/manifest.yaml: jobs.{name}: {}",
+                    dir.display(),
+                    problems.join("; ")
+                ));
+            }
+            let expr = only_js::bridge::task_pool::CronExpr::parse(&spec.cron)?;
+            out.push(ModuleJob {
+                module: m.name.clone(),
+                path: dir.join(&spec.handler),
+                name,
+                expr,
+                overlap: spec.overlap,
+                tenant_scope: spec.tenant_scope,
+                timeout_ms: spec.timeout_ms,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
+}
+
 /// 任务域装配（PRD v2 §9 阶段 1）：扫描 → 探测 loop_body 导出分流（池化/TLA）→
 /// crontab.yaml 注册 → TaskPool 起 Worker → TLA 监督器拉起 → cron 调度器上树。
 /// 探测在独立线程跑（Bridge !Send，own current_thread runtime）；探测失败的文件
@@ -392,6 +459,26 @@ pub fn assemble_tasking(
             registry.upsert(TaskEntry::cron(name, path, expr));
             cron_count += 1;
         }
+    }
+
+    // 3b) 模块级 jobs（REQ-CQ-01）：每实例各自投递的触发路径。同名与站点 crontab /
+    // 池化任务 / 其他模块的 job 冲突即 fail-fast（沿用「同名拒启」口径）。handler 由
+    // jobs 网关在运行期拿 DB 租约 + fencing——站点 crontab 的单机权威 resume 闸
+    // 不参与去重，两条路径身份隔离。
+    for mj in collect_module_jobs(root)? {
+        if registry.get(&mj.name).is_some() {
+            return Err(format!(
+                "module job '{}' (module {}) duplicates a site crontab / pool task / other job",
+                mj.name, mj.module
+            ));
+        }
+        registry.upsert(TaskEntry::cron(mj.name.clone(), mj.path, mj.expr));
+        registry.mark_module_job(&mj.name);
+        eprintln!(
+            "module job: {}/{} → every-instance trigger (overlap={}, scope={}, timeout={}ms)",
+            mj.module, mj.name, mj.overlap, mj.tenant_scope, mj.timeout_ms
+        );
+        cron_count += 1;
     }
 
     // 4) TaskPool（有池化任务或 cron 才起）+ cron 调度器。
@@ -503,9 +590,16 @@ fn spawn_cron_driver(
                         name: fresh.name.clone(),
                         path: fresh.path.clone(),
                     });
+                    // 触发路径隔离（REQ-CQ-01）：模块 job 走每实例投递 + 运行期 DB
+                    // 租约去重，事件类型与站点 crontab 单机权威分开，便于按 job 检索。
+                    let (topic, event) = if pool.registry.is_module_job(&fresh.name) {
+                        ("module_jobs.commands", "module_job.triggered")
+                    } else {
+                        ("tasks.commands", "cron.triggered")
+                    };
                     pool.registry.log.record(
-                        "tasks.commands",
-                        "cron.triggered",
+                        topic,
+                        event,
                         serde_json::json!({ "task": fresh.name }),
                     );
                 }
@@ -1402,6 +1496,155 @@ mod tests {
         assert!(r.is_ok(), "spawn must surface errors, not swallow them");
         flag.store(true, Ordering::Relaxed);
         pool.shutdown_and_join();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod module_job_tests {
+    use super::*;
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("ojmodjob-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+    fn cfg(dir: &str) -> TasksCfg {
+        TasksCfg {
+            dir: dir.into(),
+            max: 64,
+            stop_grace_secs: 30,
+            ..Default::default()
+        }
+    }
+    fn write(p: PathBuf, s: &str) {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, s).unwrap();
+    }
+
+    /// BDD（REQ-CQ-01）：模块 manifest 的 jobs: 段被收集为 cron 作业——默认值落位、
+    /// handler 解析为模块内绝对路径；非法声明 fail-fast（S010 同款 validate 复用）。
+    #[test]
+    fn given_module_jobs_when_collect_then_defaults_and_path_resolved() {
+        let d = tmpdir("collect");
+        write(
+            d.join("report/manifest.yaml"),
+            "name: report\ndesc: d\nversion: 0.1.0\njobs:\n  nightly:\n    cron: \"0 2 * * *\"\n    handler: \"jobs/n.ts\"\n    overlap: queue\n",
+        );
+        write(d.join("report/jobs/n.ts"), "export {};\n");
+        let jobs = collect_module_jobs(&d).unwrap();
+        assert_eq!(jobs.len(), 1);
+        let j = &jobs[0];
+        assert_eq!((j.module.as_str(), j.name.as_str()), ("report", "nightly"));
+        assert_eq!(j.overlap, "queue");
+        assert_eq!(j.tenant_scope, "per-tenant");
+        assert_eq!(j.timeout_ms, 600_000);
+        assert!(j.path.ends_with("report/jobs/n.ts"), "{:?}", j.path);
+        let _ = std::fs::remove_dir_all(&d);
+
+        // 非法：缺失 handler → fail-fast（带作业名）。
+        let d2 = tmpdir("collect-bad");
+        write(
+            d2.join("report/manifest.yaml"),
+            "name: report\ndesc: d\nversion: 0.1.0\njobs:\n  broken:\n    cron: \"0 2 * * *\"\n    handler: \"jobs/missing.ts\"\n",
+        );
+        let e = collect_module_jobs(&d2).unwrap_err();
+        assert!(e.contains("jobs.broken") && e.contains("文件不存在"), "{e}");
+        let _ = std::fs::remove_dir_all(&d2);
+    }
+
+    /// BDD（REQ-CQ-01）：合法模块 job 装配为「每实例投递」路径——注册表标记
+    /// is_module_job；无 jobs 的工程零改动。
+    #[tokio::test(flavor = "current_thread")]
+    async fn given_module_job_when_assemble_then_marked_every_instance_path() {
+        use only_js::bridge::Bridge;
+        use std::sync::atomic::AtomicBool;
+        let d = tmpdir("assemble");
+        write(
+            d.join("report/manifest.yaml"),
+            "name: report\ndesc: d\nversion: 0.1.0\njobs:\n  nightly:\n    cron: \"0 3 * * *\"\n    handler: \"jobs/n.ts\"\n",
+        );
+        write(d.join("report/jobs/n.ts"), "export {};\n");
+        let flag = Arc::new(AtomicBool::new(false));
+        let flag_for_bridge = flag.clone();
+        let mk: Arc<dyn Fn() -> Bridge + Send + Sync> = Arc::new(move || {
+            Bridge::with_dbs_and_loader(
+                std::collections::HashMap::new(),
+                Arc::new(only_js::bridge::InMemoryKV::new()),
+                only_js::bridge::SchemaRegistry::new(),
+                false,
+                None,
+                only_js::bridge::Extras {
+                    tasks_flag: Some(flag_for_bridge.clone()),
+                    ..Default::default()
+                },
+            )
+        });
+        let tasking = assemble_tasking(
+            &cfg("tasks"),
+            &d,
+            mk,
+            flag.clone(),
+            Arc::new(AtomicBool::new(true)),
+        )
+        .unwrap();
+        let pool = tasking.pool.expect("module job must assemble a pool");
+        assert!(pool.registry.get("nightly").is_some());
+        assert!(
+            pool.registry.is_module_job("nightly"),
+            "module job must be marked as every-instance trigger path"
+        );
+        flag.store(true, Ordering::Relaxed);
+        pool.shutdown_and_join();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// BDD（REQ-CQ-01）：同名冲突——站点 crontab 与模块 job 同名 → fail-fast
+    /// （沿用 tasks.rs:384 同名拒启口径）；两条触发路径不共存。
+    #[tokio::test(flavor = "current_thread")]
+    async fn given_site_cron_and_module_job_same_name_when_assemble_then_conflict() {
+        use only_js::bridge::Bridge;
+        use std::sync::atomic::AtomicBool;
+        let d = tmpdir("conflict");
+        write(
+            d.join("tasks/task/crontab.yaml"),
+            "0 3 * * * ./jobs/xx.ts\n",
+        );
+        write(d.join("tasks/jobs/xx.ts"), "export {};\n");
+        write(
+            d.join("report/manifest.yaml"),
+            "name: report\ndesc: d\nversion: 0.1.0\njobs:\n  xx:\n    cron: \"0 3 * * *\"\n    handler: \"jobs/xx.ts\"\n",
+        );
+        write(d.join("report/jobs/xx.ts"), "export {};\n");
+        let flag = Arc::new(AtomicBool::new(false));
+        let flag_for_bridge = flag.clone();
+        let mk: Arc<dyn Fn() -> Bridge + Send + Sync> = Arc::new(move || {
+            Bridge::with_dbs_and_loader(
+                std::collections::HashMap::new(),
+                Arc::new(only_js::bridge::InMemoryKV::new()),
+                only_js::bridge::SchemaRegistry::new(),
+                false,
+                None,
+                only_js::bridge::Extras {
+                    tasks_flag: Some(flag_for_bridge.clone()),
+                    ..Default::default()
+                },
+            )
+        });
+        let e = assemble_tasking(
+            &cfg("tasks"),
+            &d,
+            mk,
+            flag.clone(),
+            Arc::new(AtomicBool::new(true)),
+        )
+        .err()
+        .unwrap();
+        assert!(
+            e.contains("xx") && e.contains("duplicates"),
+            "同名须 fail-fast：{e}"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 }

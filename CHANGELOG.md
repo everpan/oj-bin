@@ -16,6 +16,72 @@
 
 详见 `docs/devkit/README.md`「版本同步要求」。
 
+## v0.1.159（未打标签）
+
+**升级链路缺口修复（阶段 1 / P0，按四路评审修订的分阶段计划推进）**：
+
+- **UPG-04**：api.ts 跨路由 import 守卫前移至 `checks::run` 作为 S009，`oj build --check` 与
+  `oj test` 前置拦截生效；错误文案附 `_shared` 下沉指引；修复 `api.ts?query` specifier 漏检。
+  详见 `docs/plans/2026-12-13-oj-bin-upgrade-gaps-design.md`。
+- **REQ-A4（阶段 2）**：新增 `db.describe()` 透出装配期冻结的方言描述符
+  `{dialect, capabilities, idQuoting, vendorDialect?, vendorCapabilities?}`；扩展 `DialectInfo`
+  冻结 vendor 能力矩阵（往返无损、旧插件零新增键 LSP 兼容、坏形状 fail-loud）；`oj-db-jdbc`
+  `describe()` 追加七方言 `vendorCapabilities` 矩阵（dialect 仍 `"jdbc"`），插件版本 bump 至
+  `0.1.143`。vendor 值仅作能力路由，不进 SQL 标识符；七方言 catalog/listTables 仍受门控，
+  统一面待后续阶段。  `global.d.ts` 补 `DbDescribe` / `db.describe()` 声明。
+- **REQ-PREDICT 取消语义（阶段 3）**：新增 `predict.cancel({ticket}|string)`（owner/tenant 门：
+  跨主体抛 `OJ_PREDICT_FORBIDDEN`、未知票 `{cancelled:false}` 幂等、重复 cancel 恒 true），
+  置位 `CancelledTicketRegistry`（进程级单例，经 Extras 注入所有 Bridge，避免 `Arc::get_mut`
+  panic）后引擎迟到结果丢弃并审计 `cancelled_late`；`run` 超时分支改为有界 await 引擎
+  `cancel`（≤1s，审计带 `capabilityMissing`/`cancelAcknowledged`），引擎未实现 cancel 不回归
+  靠 `deadlineMs` 兜底。`run` 入参透传 `deadlineMs`（=`predict.serverTimeoutMs`，缺省回落
+  `timeout_ms`），引擎须据此自中断（资源回收第一责任方）。`oj-predict` mock 实现幂等 cancel
+  登记，插件版本 bump 至 `0.1.1`；`PredictRunTrace` 增 `cancelled` 字段，`global.d.ts` /
+  devkit 四件 / `docs/plugins/predict.md` 同步；22 单测 + e2e 全链绿。
+- **REQ-PARSE duckdb + 递归血缘（阶段 4）**：`sql.parse` 方言表增 `duckdb`——5.4.0 无原生
+  方言，走「pg 兼容子集转写 + fail-loud」：标准 SELECT/CTE/JOIN/WHERE/GROUP BY/ORDER BY/
+  LIMIT、`::` cast / `ILIKE`、反引号标识符（转写 pg 双引号，跳过单引号串）按 postgresql
+  解析并回显 `dialect:"duckdb"`；`QUALIFY`/`PIVOT`/`UNPIVOT`/`read_*()`/专有时间函数/
+  集合 cast 抛 `unsupported_duckdb_syntax`（附 `construct`/`snippet`/`offset`），不静默降级。
+  新增顶层字段 `sourcesRecursive`（与 `lineage` 平行同序，沿 CTE/派生递归穿到基表、每条
+  `sources[].path` 带别名链）——**`lineage.sources` 单层口径冻结不变**，既有摄入零改动；
+  去重键含 path（DAG 重复引用不误判环）、`visited` 栈式回退、自引用抛 `lineage_cycle`、
+  深度 >32 抛 `lineage_depth`（不栈溢出）。`global.d.ts` 增 `SqlParseRecursiveSource` /
+  `sourcesRecursive` 声明；devkit 四件（api-manual §6 + 错误表三行 + 迁移说明、SKILL 陷阱
+  两行、场景 86、README）+ 7-bit ASCII 门禁；28 单测全绿（21 既有不回归 + 7 新增）。
+- **REQ-HNSW vector.* 合规网关（阶段 5）**：新增 `vector` 全局五原语
+  `createCollection` / `upsert` / `search` / `migrate` / `progress`——依赖 spike 实证核心
+  依赖树无 HNSW/vector crate（零新依赖），核心不内嵌算法、只做校验核 + predict 式收编网关；
+  后端泛型轴插件（部署侧自备 pgvector / 外部服务 / 内存）经 `vector.axis`（默认 `vector`）
+  收编出 `axis()` 公开面（只可经网关触达，缺席报 `OJ_VECTOR` 不静默降级，与 `mgmt.axes` /
+  `predict.axis` 重叠装配期 fail-fast）。collection 白名单 fail-closed（`OJ_VECTOR_SCOPE`，
+  空名单 = 一切被拒，名只匹配不拼 SQL）、维度/数量/metric 上限 fail-loud（`OJ_VECTOR_DIM`，
+  缺省 maxDimension=4096 / maxVectors=1,000,000，metric ∈ cosine|l2|ip）、维度一致性由后端
+  校验；`migrate` 返 ticket 立即交付（免宿主超时窗口），进度由插件持有、网关 `progress(ticket)`
+  按需轮询（GenericVtable 单向 call，进程级注册表跨 bridge 共享，pending→running→done|failed，
+  未知票 fail-closed）；reembed 在 JS handler 侧编排（无 FFI 回调缺口）。
+  `global.d.ts` 增 `VectorApi` / `VectorProgress` / `VectorMetric`，devkit 四件（api-manual
+  §6 vector.* 节 + §13 限制行、SKILL 陷阱四行、场景 93、README）+ 新 `tests/plugins/mini-vector`
+  e2e 夹具；5 单测 + 2 e2e 全绿。
+- **REQ-CQ-01 模块级多租户调度（阶段 6）**：新增 `jobs.*` 六原语
+  `acquire`/`check`/`renew`/`release`/`audit`/`auditQuery`（DB 租约 + fencing 网关）。
+  一致性机制 D2 经 KV CAS/setnx spike 实证后定为「DB 租约 + fencing 为权威」——KV CAS
+  能跨实例互斥/续期但无队列原语、审计天然属 DB，降为单机/无 DB 降级快路径；fencing
+  token 复用 `_oj_sequences` 持久单调，副作用前 `jobs.check` 比对拒过期重放。
+  `(job,tenant,slot)` 三元组租约，`oj_job_lease`/`oj_job_queue`/`oj_job_audit` 框架表
+  （不进业务 schema），审计可按 job/tenant 检索（含实例标识）。`overlap=skip`（记
+  `JOB_SKIPPED`）/ `queue`（入队、release 时按新 fence 提升最老项串行化，上限 10000
+  满报 `OJ_JOB_CAPACITY`）。无 `default` 库/DB 故障 fail-fast（`OJ_JOB_DB`），绝不静默
+  退化为单机假单飞。模块 `manifest.yaml` 增 `jobs:` 声明（`JobSpec`：cron/handler/
+  tenantScope/overlap/timeoutMs），结构检查 **S010** 静态校验；每实例投递路径经
+  `TaskRegistry.mark_module_job` 与站点 crontab 单机权威（`resume` 闸）隔离，同名
+  fail-fast。`release_core` 用 `Release` 三态枚举（Stale/Done/Promoted）区分「陈旧未释放
+  / 已释放无排队 / 已释放并提升」，修复成功释放被误报 `released:false`（回归测试钉死）。
+  `global.d.ts` 增 `JobApi`/`JobKey`/`JobAuditEvent`/`JobOverlap`，devkit 四件（api-manual
+  §2 manifest jobs: + §6 jobs.* 节 + §13 限制行、SKILL 陷阱四行、场景 94、README）+ 7
+  单测 + 2 e2e 全绿。
+- 设计稿 + 四路评审处置 + 分阶段实施计划落盘（本版后续阶段按计划推进并补记）。
+
 ## v0.1.158
 
 **sheet 泛型轴框架骨架 `plugins/oj-sheet-framework`（rlib，上游维护）+ 评审收口**：

@@ -1,6 +1,6 @@
-//! 结构层静态检查（§5.1 S002–S008；S001 由 `manifest::load_modules` 承担，
+//! 结构层静态检查（§5.1 S002–S009；S001 由 `manifest::load_modules` 承担，
 //! S007 由 `migrate::load_migrations` 承担）。`oj build` 内嵌全部 S*（fail build），
-//! `oj build --check` 只校验不落盘（CI 门禁）。
+//! `oj build --check` 只校验不落盘（CI 门禁）。S009 = api.ts 不可被模块内 import。
 //!
 //! 报错三要素（§5.1 硬性要求）：违规文件路径（+规则 ID）、原因（引用具体声明）、
 //! 下一步动作（S003 附 §3-D2 场景决策表）。SQL 表名提取与运行时守卫同一实现
@@ -9,8 +9,30 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use only_js::bridge::import_scan::specifier_spans;
+use only_js::bridge::import_scan::{is_local, specifier_spans};
 use only_js::bridge::{Dialect, ModuleIndex, stray_manifests};
+
+/// specifier 是否指向本项目的 api.ts 路由入口（S009 与 build 守卫共用单一判定）。
+/// 只认本地 specifier（相对 + 别名，npm 裸包 `pkg/api` 不在此面）；剥 `?query` /
+/// `#fragment` 尾后缀后取末段 basename，去 `.ts`/`.js` 后恰为 `api` 即命中。
+/// 注意别名的前导 `#`（`#/m/api`）不可当 fragment 剥——故从下标 1 起找后缀分隔符。
+pub(crate) fn is_api_import(spec: &str) -> bool {
+    if !is_local(spec) {
+        return false;
+    }
+    let cut = spec
+        .char_indices()
+        .skip(1)
+        .find(|(_, c)| *c == '?' || *c == '#')
+        .map(|(i, _)| i)
+        .unwrap_or(spec.len());
+    let target = spec[..cut].rsplit('/').next().unwrap_or("");
+    let stem = target
+        .strip_suffix(".ts")
+        .or_else(|| target.strip_suffix(".js"))
+        .unwrap_or(target);
+    stem == "api"
+}
 
 use crate::manifest::{self, Manifest};
 
@@ -114,6 +136,21 @@ pub fn run(
             ));
         }
 
+        // S010（REQ-CQ-01）：模块 jobs: 静态合法性——cron 复用 task_pool::CronExpr::parse
+        // （与站点 crontab 同一解析器，杜绝正则漂移）、handler 存在且不越模块根、
+        // overlap 枚举、名字是安全标识符。不声明 jobs 的工程零改动（空表直接跳过）。
+        for (job, spec) in &m.jobs {
+            for problem in spec.validate(job, &mdir) {
+                v.push(format!(
+                    "S010: {name}/manifest.yaml: {problem}\n  \
+                     原因：模块 jobs 声明须静态合法；cron 与站点 crontab 共用解析器，\
+                     越界/缺失 handler 会在运行期触发不可检索的丢单\n  \
+                     下一步：修正该字段（cron 为 5 段、overlap ∈ skip|queue、\
+                     handler 为模块内存在的 .ts/.js），或删除该 jobs 条目"
+                ));
+            }
+        }
+
         // S003：模块 SQL（.ts 源码字符串 + 全部 seed 变体）引用他模块表且未声明 deps。
         // seed 按方言分文件（`seed.sql` 通用 + `seed.<tag>.sql`），每个变体都要查——
         // 只看通用件会让方言件里的跨模块引用漏网。
@@ -147,6 +184,20 @@ pub fn run(
             let text =
                 std::fs::read_to_string(f).map_err(|e| format!("read {}: {e}", f.display()))?;
             let dir = f.parent().unwrap_or(&mdir).to_path_buf();
+
+            // S009：api.ts 只许作路由入口，不可被模块内 .ts import。与此前只在
+            // build_one 跑的守卫共用 is_api_import 判定（DRY 单一真源）；前移到
+            // checks::run 让 `oj build --check` 与 dev 检查期即拦截。
+            for (_, _, spec) in specifier_spans(&text) {
+                if is_api_import(&spec) {
+                    v.push(format!(
+                        "S009: {}: imports {spec:?} (api.ts 是路由入口，不可被 import)\n  \
+                         下一步：共享逻辑下沉至 src/<module>/api/_shared/*.ts，路由入口只导出 handler",
+                        f.display()
+                    ));
+                }
+            }
+
             for (_, _, spec) in specifier_spans(&text) {
                 if !spec.starts_with('#') {
                     continue;

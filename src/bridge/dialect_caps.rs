@@ -6,6 +6,8 @@
 //!
 //! 能力串常量集中在本文件（[`CAP_PLACEHOLDER_Q`] 等 8 个），是宿主与插件共用的唯一来源。
 
+use std::collections::BTreeMap;
+
 use serde_json::Value;
 
 /// 占位符风格（互斥组，3 选 1）。
@@ -40,13 +42,46 @@ pub struct DialectCaps {
 }
 
 /// 方言完整描述符（装配期冻结进 `StableState.dbs`）。
+///
+/// `name` 是工厂 `describe().dialect` 声明的引擎名（开放契约下可能是 builder-known
+/// 子集之外的串，如 `"jdbc"`）。REQ-A4（v0.1.159）起额外冻结两列 vendor 信息：
+/// - `vendor_dialect`：单厂商插件声明的具体方言（如 `"duckdb"`）；多厂商工厂
+///   （jdbc）留 `None`，能力差异用下面的矩阵表达。
+/// - `vendor_capabilities`：`vendorDialect → [能力串]` 能力矩阵，工厂级 describe
+///   无连接上下文，故用矩阵而非单字段表达 per-DSN 能力差异。值是不透明路由串
+///   （如 `catalog` / `list_tables` / `import`），**不参与 SQL 标识符拼接**。
+///
+/// 旧插件 describe 无这两列 → 解析为 `None` / 空矩阵，行为与迁移前逐字节一致。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DialectInfo {
     pub name: String,
     pub caps: DialectCaps,
+    pub vendor_dialect: Option<String>,
+    pub vendor_capabilities: BTreeMap<String, Vec<String>>,
 }
 
 impl DialectInfo {
+    /// 构造无 vendor 信息的描述符（内置 sqlite / 旧插件 / 测试夹具默认形态）。
+    pub fn new(name: impl Into<String>, caps: DialectCaps) -> Self {
+        Self {
+            name: name.into(),
+            caps,
+            vendor_dialect: None,
+            vendor_capabilities: BTreeMap::new(),
+        }
+    }
+
+    /// 附加 vendor 信息（装配期由 `caps_from_json` 解析 describe 时调用）。
+    pub fn with_vendor(
+        mut self,
+        vendor_dialect: Option<String>,
+        vendor_capabilities: BTreeMap<String, Vec<String>>,
+    ) -> Self {
+        self.vendor_dialect = vendor_dialect;
+        self.vendor_capabilities = vendor_capabilities;
+        self
+    }
+
     /// 启动横幅 / `plugins()` op 的紧凑能力串（如 `placeholder=$ id=returning stream`）。
     pub fn summary(&self) -> String {
         let ph = match self.caps.placeholder {
@@ -91,7 +126,17 @@ impl DialectInfo {
         if self.caps.cancel {
             caps.push(CAP_CANCEL);
         }
-        serde_json::json!({ "dialect": self.name, "capabilities": caps })
+        let mut wire = serde_json::json!({ "dialect": self.name, "capabilities": caps });
+        // REQ-A4：仅当 vendor 信息存在时追加字段——旧插件（None/空矩阵）wire 形态
+        // 与迁移前逐字节一致，下游按字段存在与否即可判断插件是否已升级。
+        if let Some(v) = &self.vendor_dialect {
+            wire["vendorDialect"] = serde_json::json!(v);
+        }
+        if !self.vendor_capabilities.is_empty() {
+            wire["vendorCapabilities"] = serde_json::to_value(&self.vendor_capabilities)
+                .expect("BTreeMap<String, Vec<String>> is always serializable");
+        }
+        wire
     }
 }
 
@@ -138,9 +183,68 @@ pub const CAP_ID_NONE: &str = "id_none";
 pub const CAP_STREAM: &str = "stream";
 pub const CAP_CANCEL: &str = "cancel";
 
+/// REQ-A4 vendor 解析结果：`vendorDialect` + `vendorDialect → 能力串` 矩阵。
+type VendorInfo = (Option<String>, BTreeMap<String, Vec<String>>);
+
+/// 解析 REQ-A4 vendor 字段（工厂 describe 的可选列）。
+///
+/// - `vendorDialect`：缺/`null` → `None`；字符串 → `Some`（空串视为缺省）；其它类型 → `BadJson`。
+/// - `vendorCapabilities`：缺/`null` → 空矩阵；对象 → 每值须为字符串数组（逐项校验，
+///   拒绝数组里混入非字符串），键为 vendor 方言名；其它类型 → `BadJson`。
+///
+/// 矩阵值是**不透明路由串**，不套用 8 能力串闭集（那套只约束 `capabilities`）。
+fn parse_vendor(obj: &serde_json::Map<String, Value>) -> Result<VendorInfo, CapsError> {
+    let vendor_dialect = match obj.get("vendorDialect") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.trim().is_empty() => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(other) => {
+            return Err(CapsError::BadJson(format!(
+                "describe.vendorDialect is not a string: {other}"
+            )));
+        }
+    };
+
+    let mut vendor_capabilities = BTreeMap::new();
+    match obj.get("vendorCapabilities") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(m)) => {
+            for (vendor, caps) in m {
+                let arr = match caps {
+                    Value::Array(a) => a,
+                    other => {
+                        return Err(CapsError::BadJson(format!(
+                            "describe.vendorCapabilities[{vendor}] is not an array: {other}"
+                        )));
+                    }
+                };
+                let mut out = Vec::with_capacity(arr.len());
+                for cap in arr {
+                    match cap.as_str() {
+                        Some(s) => out.push(s.to_string()),
+                        None => {
+                            return Err(CapsError::BadJson(format!(
+                                "describe.vendorCapabilities[{vendor}] has non-string entry: {cap}"
+                            )));
+                        }
+                    }
+                }
+                vendor_capabilities.insert(vendor.clone(), out);
+            }
+        }
+        Some(other) => {
+            return Err(CapsError::BadJson(format!(
+                "describe.vendorCapabilities is not an object: {other}"
+            )));
+        }
+    }
+    Ok((vendor_dialect, vendor_capabilities))
+}
+
 /// 解析 `describe()` 返回的 JSON 为闭集 [`DialectInfo`]。
 ///
-/// 输入形态：`{"dialect":"...","capabilities":["..."]}`。
+/// 输入形态：`{"dialect":"...","capabilities":["..."]}`（REQ-A4 起可选带
+/// `vendorDialect` / `vendorCapabilities`，见 [`parse_vendor`]）。
 /// - `dialect` 缺失或非字符串 → `MissingGroup("dialect")`。
 /// - 未知能力串 → `Unknown`（携带原文，优先于组完整性检查）。
 /// - placeholder / id 互斥组：恰好一枚；0 → `MissingGroup`，>1 → `DuplicateGroup`。
@@ -230,6 +334,10 @@ pub fn caps_from_json(describe_json: &str) -> Result<DialectInfo, CapsError> {
     if let Some(u) = unknown {
         return Err(CapsError::Unknown(u));
     }
+    // REQ-A4：vendor 字段先于能力闭集校验解析——插件把 vendorCapabilities 写坏时
+    // 直接 BadJson 点名，避免被后续「缺 placeholder 组」误导到错误方向。
+    let (vendor_dialect, vendor_capabilities) = parse_vendor(obj)?;
+
     let placeholder = match (ph_style, ph_count) {
         (Some(s), 1) => s,
         (None, _) => return Err(CapsError::MissingGroup("placeholder")),
@@ -247,15 +355,16 @@ pub fn caps_from_json(describe_json: &str) -> Result<DialectInfo, CapsError> {
         return Err(CapsError::DuplicateGroup("cancel"));
     }
 
-    Ok(DialectInfo {
+    Ok(DialectInfo::new(
         name,
-        caps: DialectCaps {
+        DialectCaps {
             placeholder,
             id,
             stream: stream_count == 1,
             cancel: cancel_count == 1,
         },
-    })
+    )
+    .with_vendor(vendor_dialect, vendor_capabilities))
 }
 
 #[cfg(test)]
@@ -269,6 +378,123 @@ mod tests {
             .collect::<Vec<_>>()
             .join(",");
         format!("{{\"dialect\":\"{name}\",\"capabilities\":[{caps_json}]}}")
+    }
+
+    /// 带 vendor 字段的 describe（REQ-A4）。vendor_json 形如
+    /// `"\"vendorDialect\":\"duckdb\",\"vendorCapabilities\":{...}"`。
+    fn describe_with_vendor(name: &str, caps: &[&str], vendor_json: &str) -> String {
+        let base = describe(name, caps);
+        // base 形如 {"dialect":..,"capabilities":[..]}，在末尾 } 前插入 vendor 字段。
+        base.strip_suffix('}')
+            .map(|b| format!("{b},{vendor_json}}}"))
+            .unwrap_or(base)
+    }
+
+    /// BDD: vendor 能力矩阵往返保留。
+    /// Given 插件 describe() 带 vendorDialect + vendorCapabilities 矩阵
+    /// When  装配期解析为 DialectInfo 再 to_wire 序列化并二次解析
+    /// Then  vendorDialect / 矩阵逐项保留（不被 caps_from_json 静默丢弃）
+    #[test]
+    fn given_vendor_matrix_when_round_trip_then_preserved() {
+        let raw = describe_with_vendor(
+            "jdbc",
+            &["placeholder_q", "id_two_step", "stream", "cancel"],
+            "\"vendorCapabilities\":{\"duckdb\":[\"catalog\",\"list_tables\"],\
+             \"snowflake\":[\"catalog\",\"import\"]}",
+        );
+        let info = caps_from_json(&raw).unwrap();
+        assert_eq!(info.name, "jdbc");
+        assert_eq!(
+            info.vendor_dialect, None,
+            "jdbc 工厂声明矩阵，不声明单一 vendorDialect"
+        );
+        assert_eq!(
+            info.vendor_capabilities.get("duckdb"),
+            Some(&vec!["catalog".to_string(), "list_tables".to_string()])
+        );
+        assert_eq!(
+            info.vendor_capabilities.get("snowflake"),
+            Some(&vec!["catalog".to_string(), "import".to_string()])
+        );
+
+        // to_wire → 二次解析：矩阵与 name/caps 全等（冻结往返无损）。
+        let wire = info.to_wire().to_string();
+        let again = caps_from_json(&wire).unwrap();
+        assert_eq!(again, info, "wire 往返须无损保留 vendor 字段");
+    }
+
+    /// BDD: vendorDialect 单厂商形态往返保留。
+    /// Given 单厂商插件 describe() 声明 vendorDialect=duckdb
+    /// When 解析 + to_wire
+    /// Then vendorDialect 保留，回退口径可由调用方取用
+    #[test]
+    fn given_vendor_dialect_when_round_trip_then_preserved() {
+        let raw = describe_with_vendor(
+            "duckdb-native",
+            &["placeholder_dollar", "id_returning"],
+            "\"vendorDialect\":\"duckdb\"",
+        );
+        let info = caps_from_json(&raw).unwrap();
+        assert_eq!(info.vendor_dialect.as_deref(), Some("duckdb"));
+        assert!(info.vendor_capabilities.is_empty());
+        let again = caps_from_json(&info.to_wire().to_string()).unwrap();
+        assert_eq!(again.vendor_dialect.as_deref(), Some("duckdb"));
+    }
+
+    /// BDD: 旧插件无 vendor 字段时 wire 逐字节不变（LSP 兼容基线）。
+    /// Given 旧插件 describe() 只有 dialect/capabilities
+    /// When 解析 + to_wire
+    /// Then 输出不含 vendorDialect / vendorCapabilities 键（下游现有对账不破）
+    #[test]
+    fn given_legacy_describe_when_to_wire_then_no_vendor_keys() {
+        let info = caps_from_json(&describe("mysql", &["placeholder_q", "id_two_step"])).unwrap();
+        let wire = info.to_wire();
+        assert!(
+            wire.get("vendorDialect").is_none(),
+            "旧插件不应新增键: {wire}"
+        );
+        assert!(
+            wire.get("vendorCapabilities").is_none(),
+            "旧插件不应新增键: {wire}"
+        );
+        assert_eq!(wire["dialect"], "mysql");
+    }
+
+    /// BDD: vendor 字段形状写坏时 fail-loud 点名（不静默吞成空矩阵）。
+    /// Given vendorDialect 非串 / vendorCapabilities 非对象 / 数组混入非串
+    /// When caps_from_json
+    /// Then 一律 BadJson 且文案含字段名（运维一眼定位）
+    #[test]
+    fn given_malformed_vendor_fields_when_parse_then_bad_json() {
+        let cases = [
+            describe_with_vendor("x", &["placeholder_q", "id_none"], "\"vendorDialect\":123"),
+            describe_with_vendor(
+                "x",
+                &["placeholder_q", "id_none"],
+                "\"vendorCapabilities\":[\"duckdb\"]",
+            ),
+            describe_with_vendor(
+                "x",
+                &["placeholder_q", "id_none"],
+                "\"vendorCapabilities\":{\"duckdb\":\"catalog\"}",
+            ),
+            describe_with_vendor(
+                "x",
+                &["placeholder_q", "id_none"],
+                "\"vendorCapabilities\":{\"duckdb\":[\"catalog\",7]}",
+            ),
+        ];
+        for raw in cases {
+            let err = caps_from_json(&raw).unwrap_err();
+            assert!(
+                matches!(err, CapsError::BadJson(_)),
+                "raw={raw} err={err:?}"
+            );
+            assert!(
+                err.to_string().contains("vendor"),
+                "文案须点名 vendor 字段: raw={raw} err={err}"
+            );
+        }
     }
 
     #[test]

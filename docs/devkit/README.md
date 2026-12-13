@@ -42,6 +42,46 @@ cp bin/devkit/global.d.ts bin/devkit/oj-modules.d.ts .                       # �
 手册与 skill 随 oj 版本一起发布。升级 oj 后，用新包里的 `devkit/` 覆盖旧拷贝即可。
 源文件与反馈入口在仓库 `docs/devkit/`。
 
+v0.1.159 已落地部分：**上游升级缺口五连（UPG-04 / REQ-A4 / REQ-PREDICT / REQ-PARSE / REQ-HNSW）**——
+① UPG-04：`api.ts` 引用守卫前移到结构检查 **S009**，`oj build` 与 `oj build --check`
+双向拦截（import/export 指向 api 模块，含 `?v=`/`#` 后缀；报 `_shared` 拆分指引）；
+② REQ-A4：`db.describe()` 透出 `vendorDialect` / `vendorCapabilities` 能力矩阵（七方言
+`catalog`/`list_tables`；vendor 值仅作能力路由提示，绝不拼进 SQL 标识符，旧插件 wire 不变）；
+③ REQ-PREDICT 取消语义：新增 `predict.cancel(ticket|{ticket})` —— owner/tenant 门控、幂等、
+未知 ticket 返回 `{cancelled:false}`；`CancelledTicketRegistry` 装配期注入、所有 bridge 共享，
+取消后引擎迟到结果丢弃并审计 `cancelled_late`；宿主超时先审计 timeout 再有界 await 引擎
+`cancel`（≤1s），引擎缺席记 `capabilityMissing` 不回归；`serverTimeoutMs` 配置下发
+`run.deadlineMs` 由引擎自中断兜底（资源回收第一责任方是引擎）；trace 增 `cancelled` 字段，
+audit 可按 ticket 检索 cancelled/cancelled_late/cancel_unknown。devkit 四件同步：
+api-manual §6 + §13 限制行、SKILL 陷阱三行（S009 / db.describe / cancel）、场景 85、
+sample/global.d.ts `PredictApi.cancel` / `PredictRunTrace.cancelled`；
+④ REQ-PARSE：`sql.parse` 增 duckdb 方言（**pg 兼容子集转写 + fail-loud**：标准
+SELECT/CTE/JOIN/`::`/`ILIKE`/反引号→双引号；QUALIFY/PIVOT/`read_*()`/专有时间函数/
+集合 cast 抛 `unsupported_duckdb_syntax` 绝不静默降级）+ 新字段 `sourcesRecursive`
+（`lineage.sources` 单层口径**冻结不变**，递归结果平行同序、穿到基表带 `path` 别名链；
+DAG 重复引用不误判环，自引用抛 `lineage_cycle`、深度 >32 抛 `lineage_depth`）；
+devkit 四件同步：api-manual §6 sql.parse 节 + 错误表三行 + 迁移说明、SKILL 陷阱两行、
+场景 86、sample/global.d.ts `SqlParseRecursiveSource` / `sourcesRecursive`；
+⑤ REQ-HNSW：`vector.*` 向量检索合规网关（核心不内嵌 HNSW，依赖 spike 零新依赖）——
+`createCollection`/`upsert`/`search`/`migrate`/`progress` 五原语；collection 白名单
+fail-closed（`OJ_VECTOR_SCOPE`）、维度/数量/metric 上限 fail-loud（`OJ_VECTOR_DIM`）；
+后端泛型轴经 `vector.axis` **收编**出 `axis()`（只可经网关触达，缺席报 `OJ_VECTOR`）；
+`migrate` 返 ticket 立返、`progress(ticket)` 轮询长任务进度（pending→running→done|failed，
+进程级注册表跨 bridge 共享）；reembed 在 JS 侧编排。devkit 四件同步：
+api-manual §6 vector.* 节 + §13 限制行、SKILL 陷阱四行、场景 93、
+sample/global.d.ts `VectorApi` / `VectorProgress` / `VectorMetric`；
+⑥ REQ-CQ-01：模块级多租户调度，`jobs.*` 六原语
+（`acquire`/`check`/`renew`/`release`/`audit`/`auditQuery`）——DB 租约 + fencing 网关
+（D2 经 KV CAS spike 定为 DB 为信任根；无 `config.db.default` / DB 故障 `OJ_JOB_DB`
+fail-fast，KV 仅单机降级）。每实例投递 + DB 租约去重，fencing token 持久单调、
+副作用前 `check` 拒迟到重放；`overlap=skip|queue`（queue 入 `oj_job_queue` 串行化，
+上限 10000 `OJ_JOB_CAPACITY`）；审计落 `oj_job_audit` 可按 job/tenant 检索。
+模块 `manifest.yaml` 增 `jobs:` 声明（S010 静态校验：cron 5 段 / handler 模块内存在 /
+overlap·tenantScope 枚举 / timeoutMs>0），与站点 `crontab.yaml` 同名 fail-fast。
+devkit 四件同步：api-manual §2 manifest jobs: + §6 jobs.* 节 + §13 限制行、SKILL 陷阱
+四行、场景 94、sample/global.d.ts `JobApi` / `JobKey` / `JobAuditEvent` / `JobOverlap`；
+oj-predict 0.1.0 → 0.1.1（cancel op），oj-db-jdbc 0.1.142 → 0.1.143。
+
 v0.1.152 已落地部分：**P3 接线项——readChunks/writeChunks 暴露为 blob global 方法**——
 v0.1.151 的「业务 handler 面包装接线在后续任务」披露解除：`blob.writeChunks(key, chunks,
 opts?)`（`Promise<{bytes}>`，chunks 任意同步/异步 iterable，async function* 产块）与

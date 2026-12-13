@@ -67,6 +67,7 @@ mod http;
 pub mod import_scan;
 mod inspector;
 mod introspect;
+pub mod job_lease;
 mod jsnum;
 mod json;
 mod kv;
@@ -98,6 +99,7 @@ mod stream;
 pub mod task_pool;
 pub mod transpile;
 mod vars;
+pub mod vector;
 pub mod work_pool;
 mod ws;
 mod yaml;
@@ -323,6 +325,15 @@ pub struct StableState {
     /// 封堵）。策略空表 = 一切 dataScope/consent 被拒（fail-closed）。
     pub predict_section: Arc<predict::PredictSection>,
     pub predict_axes: generic_axis::GenericAxisRegistry,
+    /// PREDICT 取消票据注册表（阶段 3）：run 登记归属、cancel 置位、迟到结果丢弃。
+    /// 装配期随 StableState 冻结（壳 Arc 不可变、内部 Mutex 可变）。
+    pub predict_cancelled: Arc<predict::CancelledTicketRegistry>,
+    /// 向量网关（REQ-HNSW v0.1.159，D1=A）：`vector:` 段 + 装配期收编的后端轴
+    /// （`axis == cfg.vector.axis`，不进 `axis()` 公开面——特权旁路封堵）。
+    pub vector_section: Arc<vector::VectorSection>,
+    pub vector_axes: generic_axis::GenericAxisRegistry,
+    /// 向量进度票据注册表（进程级共享，跨 Bridge 同源）。
+    pub vector_progress: Arc<vector::VectorProgressRegistry>,
     /// 运行期凭据密钥（U-10 v0.1.101）：`secret.seal/open` 的装配期数据源。
     /// None = 无密钥装配（op 层 fail-closed）。私钥**永不出 Rust 边界**。
     pub secret_keys: Option<Arc<crate::secret::RuntimeKeys>>,
@@ -452,6 +463,14 @@ pub struct Extras {
     /// 预测合规网关（REQ-PREDICT v0.1.145）。None = 缺省段 + 空收编表（全拒）。
     pub predict_section: Option<Arc<predict::PredictSection>>,
     pub predict_axes: Option<generic_axis::GenericAxisRegistry>,
+    /// PREDICT 取消票据注册表（阶段 3）。进程级共享（run 登记 / cancel 置位 / 迟到结果丢弃
+    /// 跨 Bridge 同源）——装配期注入同一 Arc；None = 缺省新建（oj test / 嵌入式）。
+    pub predict_cancelled: Option<Arc<predict::CancelledTicketRegistry>>,
+    /// 向量网关（REQ-HNSW v0.1.159）。None = 缺省段 + 空收编表（全拒）。
+    pub vector_section: Option<Arc<vector::VectorSection>>,
+    pub vector_axes: Option<generic_axis::GenericAxisRegistry>,
+    /// 进度票据注册表进程级共享；None = 缺省新建（oj test / 嵌入式）。
+    pub vector_progress: Option<Arc<vector::VectorProgressRegistry>>,
     /// 运行期凭据密钥（U-10 v0.1.101，`secret.seal/open`）。None = 装配无密钥，
     /// 两个 op fail-closed（报 not configured）。
     pub secret_keys: Option<Arc<crate::secret::RuntimeKeys>>,
@@ -659,6 +678,7 @@ deno_core::extension!(
         query::op_db_query_build,
         query::op_db_query_sql,
         db::op_db_dialect,
+        db::op_db_describe,
         db_introspect::op_db_list_tables,
         db_introspect::op_db_list_schemas,
         db_introspect::op_db_list_databases,
@@ -791,6 +811,18 @@ deno_core::extension!(
         ldap::op_ldap_call,
         generic_axis::op_axis_call,
         predict::op_predict_run,
+        predict::op_predict_cancel,
+        vector::op_vector_create_collection,
+        vector::op_vector_upsert,
+        vector::op_vector_search,
+        vector::op_vector_migrate,
+        vector::op_vector_progress,
+        job_lease::op_jobs_acquire,
+        job_lease::op_jobs_check,
+        job_lease::op_jobs_renew,
+        job_lease::op_jobs_release,
+        job_lease::op_jobs_audit,
+        job_lease::op_jobs_audit_query,
         fs::op_fs_resolve,
         exec::op_exec_run,
         exec::op_exec_spawn,
@@ -1236,6 +1268,19 @@ impl Bridge {
             .predict_axes
             .clone()
             .unwrap_or_else(|| Arc::new(HashMap::new()));
+        let predict_cancelled = extras
+            .predict_cancelled
+            .clone()
+            .unwrap_or_else(|| Arc::new(predict::CancelledTicketRegistry::new()));
+        let vector_section = extras.vector_section.clone().unwrap_or_default();
+        let vector_axes = extras
+            .vector_axes
+            .clone()
+            .unwrap_or_else(|| Arc::new(HashMap::new()));
+        let vector_progress = extras
+            .vector_progress
+            .clone()
+            .unwrap_or_else(|| Arc::new(vector::VectorProgressRegistry::new()));
         let secret_keys = extras.secret_keys.clone();
         // 缺省（oj test / 嵌入式直构造）= disabled()：register 族全部
         // not_supported / plugin_missing，静态后端不受影响。
@@ -1308,6 +1353,10 @@ impl Bridge {
             mgmt,
             predict_section,
             predict_axes,
+            predict_cancelled,
+            vector_section,
+            vector_axes,
+            vector_progress,
             secret_keys,
             blob_dynamic,
             blob_upload_limits,
@@ -2327,3 +2376,7 @@ mod sql_parse_tests;
 #[cfg(test)]
 #[path = "predict_tests.rs"]
 mod predict_tests;
+
+#[cfg(test)]
+#[path = "vector_tests.rs"]
+mod vector_tests;

@@ -7,9 +7,108 @@
 //!   build/migrate 共用同一份——「哪个目录是模块」不允许有两处判定。
 
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use only_js::bridge::ModuleIndex;
+
+/// 模块级定时作业（REQ-CQ-01）：`manifest.yaml` 的 `jobs:` 段声明。
+///
+/// 静态合法性由 S010 校验（cron 表达式复用 `task_pool::CronExpr::parse`、handler
+/// 存在且不越模块根、overlap 枚举）；运行期由 `jobs` 网关的 DB 租约 + fencing
+/// 保证「每租户每轮至多一次 + 可恢复」。声明面冻结在此，消费方不得另写正则。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobSpec {
+    /// 5 段 cron（分 时 日 月 周），复用 `CronExpr::parse` 校验。
+    pub cron: String,
+    /// 作业入口（相对模块根，`.ts`/`.js`）。S010 校验存在且不越界。
+    pub handler: String,
+    /// 租户作用域：`per-tenant`（默认）| `global`。
+    #[serde(default = "default_tenant_scope")]
+    pub tenant_scope: String,
+    /// 重叠策略：`skip`（默认）| `queue`。
+    #[serde(default = "default_overlap")]
+    pub overlap: String,
+    /// 单次触发的执行预算（毫秒）。
+    #[serde(default = "default_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+fn default_tenant_scope() -> String {
+    "per-tenant".into()
+}
+fn default_overlap() -> String {
+    "skip".into()
+}
+fn default_timeout_ms() -> u64 {
+    600_000
+}
+
+impl JobSpec {
+    /// S010 静态校验：返回人类可读的问题列表（空 = 合法）。
+    /// `module_root` 用于 handler 存在性与越界检查（符号链接/相对路径都收敛在模块根内）。
+    pub fn validate(&self, job: &str, module_root: &Path) -> Vec<String> {
+        let mut out = Vec::new();
+        // 作业名进入租约键，须是安全标识符——复用模块名白名单（DRY 单一判据）。
+        if let Err(e) = only_js::bridge::validate_module(job) {
+            out.push(format!("jobs.{job}: 非法作业名（{e}）"));
+        }
+        if let Err(e) = only_js::bridge::task_pool::CronExpr::parse(&self.cron) {
+            out.push(format!("jobs.{job}.cron {:?}: {e}", self.cron));
+        }
+        let handler = Path::new(&self.handler);
+        if handler.is_absolute()
+            || handler
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            || !matches!(
+                handler.extension().and_then(|e| e.to_str()),
+                Some("ts") | Some("js")
+            )
+        {
+            out.push(format!(
+                "jobs.{job}.handler {:?}: 须为模块内相对 .ts/.js 路径（禁绝对路径与 ..）",
+                self.handler
+            ));
+        } else {
+            let full = module_root.join(handler);
+            let ok = full
+                .canonicalize()
+                .map(|c| {
+                    c.starts_with(
+                        module_root
+                            .canonicalize()
+                            .unwrap_or_else(|_| module_root.to_path_buf()),
+                    ) && c.is_file()
+                })
+                .unwrap_or(false);
+            if !ok {
+                out.push(format!(
+                    "jobs.{job}.handler {:?}: 文件不存在或越出模块根 {}",
+                    self.handler,
+                    module_root.display()
+                ));
+            }
+        }
+        if !matches!(self.tenant_scope.as_str(), "per-tenant" | "global") {
+            out.push(format!(
+                "jobs.{job}.tenantScope {:?}: 只认 per-tenant | global",
+                self.tenant_scope
+            ));
+        }
+        if !matches!(self.overlap.as_str(), "skip" | "queue") {
+            out.push(format!(
+                "jobs.{job}.overlap {:?}: 只认 skip | queue",
+                self.overlap
+            ));
+        }
+        if self.timeout_ms == 0 {
+            out.push(format!("jobs.{job}.timeoutMs: 须为正整数"));
+        }
+        out
+    }
+}
 
 #[derive(Debug, Deserialize)]
 pub struct Manifest {
@@ -27,6 +126,9 @@ pub struct Manifest {
     /// 依赖模块（键 = 模块名）：归属守卫放行依据 + S004 依赖存在性检查。
     #[serde(default)]
     pub deps: std::collections::HashMap<String, String>,
+    /// 模块级定时作业（REQ-CQ-01）：键 = 作业名；空表 = 既有工程零改动。
+    #[serde(default)]
+    pub jobs: BTreeMap<String, JobSpec>,
 }
 
 /// name / version 白名单：与运行期发现（`bridge::module_scan`）**同一份实现**——
@@ -313,6 +415,32 @@ mod tests {
         let m = parse_one(&d.0.join("m.yaml")).unwrap();
         assert_eq!((m.name.as_str(), m.version.as_str()), ("user", "0.1.0"));
         assert!(parse_one(&d.0.join("none.yaml")).is_err());
+    }
+
+    /// BDD（REQ-CQ-01）：jobs 段缺省 = 空表（既有工程零改动）；声明后各字段走默认，
+    /// validate 复用 CronExpr 解析器且不越模块根。
+    #[test]
+    fn given_jobs_section_when_parse_then_defaults_and_validate() {
+        let d = tmp("jobs");
+        write(d.0.join("m.yaml"), "name: user\ndesc: d\nversion: 0.1.0\n");
+        assert!(parse_one(&d.0.join("m.yaml")).unwrap().jobs.is_empty());
+
+        write(
+            d.0.join("m.yaml"),
+            "name: user\ndesc: d\nversion: 0.1.0\njobs:\n  nightly:\n    cron: \"0 2 * * *\"\n    handler: \"jobs/n.ts\"\n",
+        );
+        write(d.0.join("jobs/n.ts"), "export {};\n");
+        let m = parse_one(&d.0.join("m.yaml")).unwrap();
+        let j = &m.jobs["nightly"];
+        assert_eq!(j.tenant_scope, "per-tenant");
+        assert_eq!(j.overlap, "skip");
+        assert_eq!(j.timeout_ms, 600_000);
+        assert!(
+            j.validate("nightly", &d.0).is_empty(),
+            "{:?}",
+            j.validate("nightly", &d.0)
+        );
+        assert!(!j.validate("nightly", &d.0.join("nope")).is_empty());
     }
 
     #[test]

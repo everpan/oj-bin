@@ -3760,14 +3760,16 @@ impl DataAccessor for PinProbeAccessor {
     fn dialect_info(&self) -> &DialectInfo {
         use std::sync::OnceLock;
         static INFO: OnceLock<DialectInfo> = OnceLock::new();
-        INFO.get_or_init(|| DialectInfo {
-            name: "mysql".to_string(),
-            caps: DialectCaps {
-                placeholder: PlaceholderStyle::Q,
-                id: IdStrategy::TwoStep,
-                stream: false,
-                cancel: false,
-            },
+        INFO.get_or_init(|| {
+            DialectInfo::new(
+                "mysql",
+                DialectCaps {
+                    placeholder: PlaceholderStyle::Q,
+                    id: IdStrategy::TwoStep,
+                    stream: false,
+                    cancel: false,
+                },
+            )
         })
     }
 
