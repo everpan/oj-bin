@@ -543,6 +543,12 @@ async fn handle_config(
                 }
                 return channel_response(&rs, ConfigOp::Rollback).await;
             }
+            // 普通 POST 触发（v0.2.2 收紧进 superadmin 门禁）：POST 使盘上/已暂存配置
+            // 生效（?force=1 还强制全员换代）——曾仅要求验签，普通用户可在 superadmin
+            // ?wait=0 暂存后触发使其生效；触发与写入同权（auth 未配仍回环豁免）。
+            if let Some(resp) = gate_superadmin(&rs, addr, &req) {
+                return resp;
+            }
             // `?force=1`（v0.1.123）：query 在 `into_body` 消耗 `req` 前取出。
             let force = query_flag(req.uri().query(), "force");
             // 无 body：非空 body 拒收 400（force 不豁免）。
@@ -622,6 +628,19 @@ fn is_superadmin(user: &Value) -> bool {
         .is_some_and(|a| a.iter().any(|v| v.as_str() == Some("superadmin")))
 }
 
+/// 403 自诊文案（契约显性化）：写门禁按 **JWT payload 顶层 `roles`** 判 superadmin；
+/// 生态签发方按「roles 走 DB/资料接口」口径签发时 payload roles 为空/缺失，此文案
+/// 让其一眼定位（不必对照宿主源码），并点明签发应经 `jwt.sign` 的 `roles` 参数携带。
+fn superadmin_denied_msg(user: &Value) -> String {
+    let roles = user
+        .get("roles")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    format!(
+        "role superadmin required (token payload roles={roles}, expected [\"superadmin\"] in JWT payload; sign via jwt.sign roles)"
+    )
+}
+
 /// 写门禁（PUT/DELETE/revert/rollback）：auth 已配 → 守卫验签（含 headers）+
 /// roles 必含 superadmin（匿名 401、用户 403）；auth 未配 → 仅回环（运维自举）。
 /// `Err(response)` = 已拦截，任何通道调用都不会发生。
@@ -653,7 +672,7 @@ fn gate_superadmin(
                 Ok(Some(u)) if !is_superadmin(&u) => Some(envelope_status(
                     StatusCode::FORBIDDEN,
                     403,
-                    "role superadmin required",
+                    &superadmin_denied_msg(&u),
                 )),
                 Ok(Some(_)) => None,
             }
@@ -773,6 +792,25 @@ mod tests {
         assert!(!super::query_flag(Some("force"), "force")); // 裸旗（无值）= 未强制（v0.1.124 收紧）
         assert!(!super::query_flag(Some("other=1&x=2"), "force"));
         assert!(!super::query_flag(None, "force"));
+    }
+
+    /// 403 自诊文案：payload roles 现值 + 期望形态 + 签发通道（契约显性化）。
+    #[test]
+    fn superadmin_denied_msg_carries_payload_roles_diagnosis() {
+        // roles 缺失（生态方「roles 走 DB」口径的典型 payload）
+        let msg = superadmin_denied_msg(&serde_json::json!({"id": "1"}));
+        assert!(msg.contains("token payload roles=null"), "{msg}");
+        assert!(
+            msg.contains("expected [\"superadmin\"] in JWT payload"),
+            "{msg}"
+        );
+        assert!(msg.contains("jwt.sign roles"), "{msg}");
+        // roles=[]（jwt.sign 缺省）
+        let msg = superadmin_denied_msg(&serde_json::json!({"id": "1", "roles": []}));
+        assert!(msg.contains("token payload roles=[]"), "{msg}");
+        // roles=["user"]（普通业务账号误触写门禁）
+        let msg = superadmin_denied_msg(&serde_json::json!({"id": "2", "roles": ["user"]}));
+        assert!(msg.contains("token payload roles=[\"user\"]"), "{msg}");
     }
 
     fn state() -> Arc<ReloadState> {

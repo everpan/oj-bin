@@ -136,7 +136,6 @@ pub struct Supervisor {
     pub global_lock: Arc<Mutex<()>>,
     pub previous_doc: Option<Value>,
     pending_doc: Option<Value>,
-    pending_exits: Vec<(usize, u32)>,
     /// wait_* 辅助循环收到的非本臂事件统一入队（ConfigOp/TasksCall/Apply/...），
     /// 主循环 FIFO 消费——此前 `Some(_) => {}` 会静默吞掉 boot 窗口期到达的事件。
     pending_events: std::collections::VecDeque<SupEvent>,
@@ -241,7 +240,6 @@ impl Supervisor {
             global_lock: Arc::new(Mutex::new(())),
             previous_doc: None,
             pending_doc: None,
-            pending_exits: Vec::new(),
             pending_events: std::collections::VecDeque::new(),
             tasks_relay: std::collections::HashMap::new(),
             tasks_relay_next: 1,
@@ -1137,11 +1135,13 @@ pub async fn run(args: ServeArgs) -> Result<(), String> {
         .expect("register SIGTERM handler");
     loop {
         tracing::debug!(pending = sup.pending_events.len(), "sup loop");
-        // 事件等待：pending 队列优先，否则阻塞 recv（与 ctrl_c 竞争）。tick 兜底
-        // 由 pending_exits 的消费点（循环尾）保证——事件到达时立刻处理。
+        // 事件等待：pending 队列优先，否则阻塞 recv（与 ctrl_c/SIGTERM 竞争）。
+        // 空闲 = 阻塞在 recv，进程保持存活（U11：旧版 tick 臂曾把「通道空闲」
+        // 误判为关闭而停机——现无 tick，recv 的 None 只来自通道真关闭）。
         let ev = if let Some(queued) = sup.pending_events.pop_front() {
             Some(queued)
         } else if tx.is_closed() {
+            eprintln!("oj: supervisor exiting: event channel closed before loop");
             break;
         } else {
             #[cfg(unix)]
@@ -1150,14 +1150,14 @@ pub async fn run(args: ServeArgs) -> Result<(), String> {
                     e = rx.recv() => e,
                     sig = tokio::signal::ctrl_c() => {
                         let _ = sig;
+                        eprintln!("oj: supervisor exiting: SIGINT (ctrl-c)");
                         break;
                     }
                     // systemd/K8s 停机发 SIGTERM：与 SIGINT 同一优雅排空路径。
                     _ = sigterm.recv() => {
+                        eprintln!("oj: supervisor exiting: SIGTERM (graceful drain)");
                         break;
                     }
-                    // 2s tick 兜底：try_recv 的结果必须回到 ev（吞掉事件 = 事件黑洞）
-                    _ = tokio::time::sleep(Duration::from_secs(2)) => rx.try_recv().ok(),
                 }
             }
             #[cfg(not(unix))]
@@ -1166,9 +1166,9 @@ pub async fn run(args: ServeArgs) -> Result<(), String> {
                     e = rx.recv() => e,
                     sig = tokio::signal::ctrl_c() => {
                         let _ = sig;
+                        eprintln!("oj: supervisor exiting: SIGINT (ctrl-c)");
                         break;
                     }
-                    _ = tokio::time::sleep(Duration::from_secs(2)) => rx.try_recv().ok(),
                 }
             }
         };
@@ -1181,8 +1181,12 @@ pub async fn run(args: ServeArgs) -> Result<(), String> {
                         .get(slot)
                         .and_then(|s| s.as_ref())
                         .is_some_and(|s| s.pid == pid);
-                    if alive {
-                        sup.respawn_slot(slot, &tx, &mut rx).await?;
+                    if alive && let Err(e) = sup.respawn_slot(slot, &tx, &mut rx).await {
+                        eprintln!("oj: supervisor exiting: worker respawn exhausted: {e}");
+                        // 放弃补员也必须清场：存活 worker 仍持共享监听口，带着孤儿退出
+                        // 会让 systemd/auto-restart 的下一次起站 bind 失败 → 重启循环。
+                        sup.shutdown_all(&mut rx).await;
+                        return Err(e);
                     }
                 }
                 Some(SupEvent::Apply {
@@ -1295,21 +1299,12 @@ pub async fn run(args: ServeArgs) -> Result<(), String> {
                     }
                 }
                 Some(_) => {}
-                None => break,
-            }
-        }
-        let exits = std::mem::take(&mut sup.pending_exits);
-        for (slot, pid) in exits {
-            if sup
-                .slots
-                .get(slot)
-                .and_then(|s| s.as_ref())
-                .is_some_and(|s| s.pid == pid)
-            {
-                if let Some(s) = sup.slots.get_mut(slot) {
-                    *s = None;
+                // recv() 的 None 只来自事件通道真关闭（worker watcher 全部退场），
+                // 此处 break 语义即「无事件源可等」→ 收场退出。
+                None => {
+                    eprintln!("oj: supervisor exiting: event channel disconnected");
+                    break;
                 }
-                sup.respawn_slot(slot, &tx, &mut rx).await?;
             }
         }
     }
@@ -1386,5 +1381,18 @@ mod tests {
         assert!(src.contains("#[cfg(unix)]\nuse unix as plat;"));
         assert!(src.contains("#[cfg(windows)]\nuse windows as plat;"));
         assert!(src.contains("#[cfg(not(any(unix, windows)))]\npub async fn run"));
+    }
+
+    #[test]
+    fn given_supervisor_module_when_waiting_events_then_no_try_recv_erases_idle_to_none() {
+        // 防护用例（U11 定稿形态）：事件等待只用阻塞 recv——旧版 tick 臂曾用
+        // try_recv 后直接 .ok() 把通道空闲（Empty）抹成 None → 命中 `None => break`
+        // → 空闲 2s 静默停机。needle 逐段拼接，避免 include_str 自匹配本用例源码。
+        let src = include_str!("mod.rs").replace("\r\n", "\n");
+        let banned = format!("rx.{}().{}()", "try_recv", "ok");
+        assert!(
+            !src.contains(&banned),
+            "事件等待禁止 try_recv + .ok()（把空闲抹成 None = 空闲即停机回归）"
+        );
     }
 }

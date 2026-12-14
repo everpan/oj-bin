@@ -6288,3 +6288,24 @@ curl -X POST -H "Authorization: Bearer $SA" 'http://127.0.0.1:9778/v1/api/_syste
 **验收点**：PUT 回包 `restart_pending` 含 `platform`/`fs` 时这两段**不**随换代生效
 （supervisor 重启才生效）；换代期间连续请求零失败、进程数 ≤ `worker_processes+1`；
 `GET` 对密钥类字段恒 `******`。
+
+**写门禁的角色契约（v0.2.2 显性化，踩坑必读）**：写端点判 superadmin 读的是
+**JWT payload 顶层的 `roles` 数组**。签发必须经 `jwt.sign` 的 `roles` 一等参数携带：
+
+```js
+// 业务侧签发（登录/刷新路径都带最新角色）
+const token = jwt.sign({ sub: user.id, roles: user.roles, ttl_secs: 7200 });
+```
+
+按「roles 走 DB/资料接口、不进 payload」口径签发的生态方（payload `roles` 空或缺失）
+对**全部写/触发端点**（PUT / DELETE / POST 含 `?revert=1` / `?rollback=1` / `?force=1`
+——v0.2.2 起普通 POST 触发也进 superadmin 门禁，防止普通用户使暂存段生效或强制换代），
+且文案可自诊：
+
+```json
+{"code":403,"msg":"role superadmin required (token payload roles=[], expected [\"superadmin\"] in JWT payload; sign via jwt.sign roles)","data":null}
+```
+
+看到这条文案 = token 签发侧没带 roles（而不是账号权限问题）；读端点（GET doc/workers）
+不受影响。角色撤销即时性 = access TTL；更细的动态判权在业务 handler 内自行查库。
+

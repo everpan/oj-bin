@@ -3729,7 +3729,7 @@ mounts:
 - **换代原子性**：registry/modules 白名单每请求钉住单一快照（卸载模块的在途请求按旧代语义 drain，不混代）；cron 任务跨换代**仍触发且恰一次**（换代闸：新代任务池 hold 到旧代收场统一放闸）。
 - **可观测**：`GET {base}/_system/config` 新增 **`modules`** 键——当前生效代挂载模块清单（`["a@0.1.0","b@1.0.0"]` 按名排序）；`ojInfo()` / `oj info` 的 `build` 段新增 **`capabilities`**：`reload.assemble_modules`（锁热装配）、`reload.anon_per_reload`（匿名清单随换代生效）、`reload.cron_survives`（cron 换代存活）——客户端按位探测再依赖。
 
-**守卫**：`server.reload_api` 开启后 `_system/config` 受保护——`auth:` 配置了 → 需 Bearer 验签（401 详情在响应体）；未配 `auth:` → 仅**回环地址**（loopback）可调，非回环 403（响应体 `"reload_api requires loopback or auth"`）。`GET` 同样受此守卫。
+**守卫**：`server.reload_api` 开启后 `_system/config` 受保护——`auth:` 配置了 → 需 Bearer 验签（401 详情在响应体）；未配 `auth:` → 仅**回环地址**（loopback）可调，非回环 403（响应体 `"reload_api requires loopback or auth"`）。`GET` 同样受此守卫。**v0.2.2 收紧**：写/触发端点（PUT/DELETE/POST 全部形态）在验签之上还要求 payload `roles` 含 `superadmin`（普通用户 403，文案带 roles 自诊）——此前仅 POST 触发不设 superadmin 门禁；读端点（GET）维持验签即可。远程调度器若以服务令牌 POST 触发热更，令牌须携 `roles:["superadmin"]`。
 
 **并发**：同一时刻只允许一个热更（HTTP POST 与 JS `server.reloadConfig()` 共享同一把串行锁）；第二个并发触发在拿不到锁时返回 **409 `reload in progress`**（JS 侧抛 `server.reloadConfig: reload in progress (busy)`）。
 
@@ -3746,11 +3746,16 @@ mounts:
 | `DELETE ?section=<名>` | 段置空墓碑（等同 patch 值 `null`） | 200 | `auth`/`db`/`server` 保护段缺 `&confirm=reset-<名>` → 400 |
 | `POST ?revert=1` | 清除未提交暂存 | 200 | — |
 | `POST ?rollback=1` | 回滚到上一代 doc（supervisor 内存） | 200（换代执行） | 无上一代 409 |
-| `POST`（空 body） | v1 触发语义；DSN 模式下合并已暂存段一并换代 | 200 `{unchanged/applied/restart_pending/kept_listener/generation}` | — |
+| `POST`（空 body） | v1 触发语义；DSN 模式下合并已暂存段一并换代（**v0.2.2 起进 superadmin 门禁**——触发与写入同权，防止普通用户使暂存段生效/强制换代） | 200 `{unchanged/applied/restart_pending/kept_listener/generation}` | 匿名 401；无 `superadmin` 角色 403；非回环且无 `auth:` 403；body 非空 400 |
 
 **写门禁**：`auth:` 已配 → 必须验签通过且 `roles` 含 `superadmin`（匿名 401、普通用户
-403，先于任何写副作用）；未配 `auth:` → 仅回环可写（运维自举）。**冻结契约**：
-`platform`/`fs` 段变更只报 `restart_pending` 且**不随换代生效**（自提权封堵）——
+403，先于任何写副作用）；未配 `auth:` → 仅回环可写（运维自举）。**角色契约（v0.2.2 显性化）**：
+判权读的是 **JWT payload 顶层的 `roles` 数组**——签发方必须经 `jwt.sign` 的 `roles`
+一等参数携带角色（如 `jwt.sign({sub, roles:["superadmin"]})`）；按「roles 走 DB/资料接口、
+不进 payload」口径签发的生态方将**恒 403**，且 403 文案自带自诊线索：
+`role superadmin required (token payload roles=[...], expected ["superadmin"] in JWT payload; sign via jwt.sign roles)`。
+（角色撤销即时性 = access token TTL；更细的动态判权请在业务 handler 内自行查库。）
+**冻结契约**：`platform`/`fs` 段变更只报 `restart_pending` 且**不随换代生效**（自提权封堵）——
 supervisor 重启后才生效；其余 `restart_pending` 段（vars/db/…）随滚动换代生效。
 `oj config init --dsn <DSN> [--from config.yaml] [--dry-run]` 离线初始化配置表
 （无 `--from` 用内置最小配置，无需额外文件）；`oj config export --dsn <DSN>
@@ -4716,6 +4721,7 @@ await db.query("select id from account where id = " + id, []);   // 禁止
 
 | 限制 | 说明 / 绕行 |
 |---|---|
+| `_system/config` 写门禁的角色契约（v0.2.2 显性化） | 判权读 **JWT payload 顶层的 `roles` 数组**（auth 守卫验签产物原样透传 payload `roles`；payload **缺** `roles` 键按 `[]` 解码，不再 401）：签发方必须经 `jwt.sign` 的 `roles` 一等参数携带角色；按「roles 走 DB/资料接口、不进 payload」口径签发的生态方对**全部写/触发端点**（PUT / DELETE / POST 含 `?revert` / `?rollback` / `?force=1`）恒 403，文案自带自诊：`role superadmin required (token payload roles=[…], expected ["superadmin"] in JWT payload; sign via jwt.sign roles)`。门禁语义不放宽（远程 DB DSN 下回环豁免 = 本地提权面）；角色撤销即时性 = access TTL，更细判权在业务 handler 内查库。可选临时通道（运维铸签）未提供——押后项 |
 | `bridge.call`（v0.1.131）非流式 + 深度 1 + `oj test` 同样可用 | 进程内 dispatch 整体缓冲（响应 64 MiB / 30s，超限 502）；**请求体同限 64 MiB**（v0.1.136，超限抛 `bridge.call: request body exceeds the 64 MiB dispatch cap`——dispatch 是第三条入站通路，不得绕开入站 413）；打保留端点（health/plugins/mcp/rpc）方法不匹配回 **405 + `Allow` 头**、HEAD 按 GET 语义空体（v0.1.136，与 HTTP 面一致）；嵌套（dispatch 目标再 call）503；`oj test` 走 `App::from_config` 真管线可用（有真副作用）；只有裸嵌入式 Bridge 才抛 `dispatch not available`。SSE/长下载转发走 `fetch` 出进程；编排链压扁成一次直达 |
 | svc 凭据自动轮换（R6，v0.1.132；评审收口 v0.1.133）边界 | 宽限 24h 固定（无配置项）；服务端主动续签（`rotates_at`/`rotation_policy`）未做——消费方惰性 rotate 已覆盖诉求；「永不过期」另立 R 项；新 jti 过 SvcGate **即时可见**（miss 穿透重查——否则轮换后新 bearer 要等满 30s TTL，"无感知续期"不成立）；伪造/未知 jti 记 2s 负缓存（v0.1.136 细化：**窗内只抑全量扫描**、miss 走 PK 点查
 `WHERE jti = ?`/`$1`（方言感知占位符，绑定参数）——探测不放大全表扫，窗内新签发 jti

@@ -16,6 +16,40 @@
 
 详见 `docs/devkit/README.md`「版本同步要求」。
 
+## v0.2.2
+
+**修复：supervisor 空闲自退（U11，来自 oj-module 上游需求提案）**：
+
+- 修复 `oj serve`（supervisor 模式，默认开启）**空闲 2 秒即静默优雅停机**的致命缺陷：
+  主循环 2s tick 兜底臂曾用 `try_recv().ok()` 把「事件通道开着但空」（`Empty`，空闲）
+  抹成 `None`，与「通道真关闭」（`Disconnected`）混同 → 命中 `None => break` → 停机
+  退出 0。现区分二者：`Empty` 喂 `SupEvent::Tick` 空闲心跳继续循环，仅 `Disconnected`
+  保持既有退出语义；YAML 与 DSN 两形态起站静置回归用例覆盖（`supervisor_unix.rs` /
+  `config_api_e2e.rs`），另有 tick 臂源码门禁单测防复发。
+- 停机可观测：主循环任何退出分支（SIGINT/SIGTERM/通道关闭/补员放弃）均在 stderr
+  打一行原因（`oj: supervisor exiting: …`），不再静默。
+- `_system/config` 写门禁 403 文案带自诊线索（契约显性化）：`role superadmin required
+  (token payload roles=[…], expected ["superadmin"] in JWT payload; sign via jwt.sign roles)`
+  ——按「roles 走 DB」口径签发的生态方恒 403 时可一眼定位；devkit 手册补「写门禁按
+  JWT payload 顶层 roles 判 superadmin」契约行（api-manual CRUD 节 + 限制表 +
+  scenarios 场景 95 + SKILL 陷阱速查）。门禁语义不放宽（运维铸签入口为押后项）。
+  **行为修正**：守卫侧（oj-auth 与 core crypto 同形）`roles` 缺省 `[]`——生态方用
+  第三方 JWT 库签发、payload **缺** `roles` 键的 token 从误导性 401 改为 403 + 自诊
+  文案（与 `roles:[]` 同口径；`[]` 仍非 superadmin，安全面不变）。文档同步纠正：
+  普通 `POST`（空 body 触发）仅要求验签通过，不在 superadmin 写门禁内（v1 既有语义）。
+- 补员重试穷尽退出前执行 `shutdown_all` 清场——此前带着仍持共享监听口的存活 worker
+  退出，systemd/auto-restart 下一次起站 bind 失败 → 重启循环；任何停机分支均有
+  原因行（`oj: supervisor exiting: …`）。
+- **`_system/config` 普通 POST 触发收紧进 superadmin 门禁（行为变更）**：POST（空 body
+  触发 / `?force=1` / `?revert` / `?rollback`）此前仅要求验签——普通认证用户可在
+  superadmin `?wait=0` 暂存后 POST 使其生效，或 `?force=1` 强制全员换代。现触发与写入
+  同权（PUT/DELETE/POST 全部 superadmin；`auth:` 未配仍回环豁免，JS
+  `server.reloadConfig` 的 platform 特权面不变）。**以非 superadmin 服务令牌 POST
+  触发热更的调度器需给令牌补 `roles:["superadmin"]`**。
+- supervisor 主循环清理：删除 2s tick 兜底臂与全仓无 push 点的 `pending_exits` 死代码
+  ——空闲即阻塞在 `recv()`（保活语义不变，U11 回归由空闲 e2e 用例守护）；
+  `config_api_e2e` 零丢失探针记录失败原因（状态码 vs 传输错误）便于偶发归因。
+
 ## v0.2.1
 
 **测试与 CI 稳定性修复（无用户可见 API 变更）**：

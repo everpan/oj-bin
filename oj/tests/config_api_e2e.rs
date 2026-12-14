@@ -361,8 +361,64 @@ async fn given_dsn_mode_with_auth_when_normal_user_gets_config_then_200_masked_a
         r#"{"patch":{"vars":{"MARK":"evil"}}}"#,
     )
     .await;
-    // Then: 403，未产生任何换代
+    // Then: 403，未产生任何换代；文案带自诊线索（写门禁契约：roles 必须在 JWT payload
+    // 顶层 —— 生态方按「roles 走 DB」口径签发时能一眼定位，不必对照宿主源码）。
     assert_eq!(st_put, 403, "{v_put}");
+    assert!(
+        v_put["msg"]
+            .as_str()
+            .is_some_and(|m| m.contains("token payload roles")),
+        "403 must carry payload-roles self-diagnosis: {v_put}"
+    );
+
+    // 防护（评审 Finding#1）：生态方用第三方 JWT 库签发、payload **缺 roles 键**
+    // （非 roles=[]）——曾因 Claims.roles 无 serde default 而反序列化失败 → 误导性
+    // 401；契约显性化后必须与 roles=[] 同口径：403 + 自诊文案。
+    let now = serve::test_support::now_secs();
+    let no_roles = jsonwebtoken::encode(
+        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+        &json!({"sub": "9", "iat": now, "exp": now + 3600}),
+        &jsonwebtoken::EncodingKey::from_secret(SECRET.as_bytes()),
+    )
+    .unwrap();
+    let (st_nr, v_nr) = cfg_write(
+        port,
+        "PUT",
+        "",
+        &no_roles,
+        r#"{"patch":{"vars":{"MARK":"evil"}}}"#,
+    )
+    .await;
+    assert_eq!(
+        st_nr, 403,
+        "missing-roles payload must be 403 not 401: {v_nr}"
+    );
+    assert!(
+        v_nr["msg"]
+            .as_str()
+            .is_some_and(|m| m.contains("token payload roles=[]")),
+        "missing-roles 403 must diagnose as empty roles: {v_nr}"
+    );
+
+    // 防护（评审 Finding#2）：POST 触发（含 ?force=1）同样在 superadmin 写门禁内
+    // ——普通认证用户不得触发暂存段生效或强制换代（曾有窗口：SA ?wait=0 暂存后
+    // 任意用户 POST 即使其生效）。
+    let (st_post, v_post) = cfg_write(port, "POST", "", &user, "").await;
+    assert_eq!(
+        st_post, 403,
+        "plain POST must be superadmin-gated: {v_post}"
+    );
+    assert!(
+        v_post["msg"]
+            .as_str()
+            .is_some_and(|m| m.contains("token payload roles")),
+        "POST 403 must carry payload-roles diagnosis: {v_post}"
+    );
+    let (st_force, v_force) = cfg_write(port, "POST", "?force=1", &user, "").await;
+    assert_eq!(
+        st_force, 403,
+        "POST ?force=1 must be superadmin-gated: {v_force}"
+    );
 
     // 防护（评审 Critical）：superadmin ?wait=0 暂存含密钥段后，任意认证用户 GET
     // 的 `pending` 必须与 doc 同一脱敏口径（明文不漏）。
@@ -514,13 +570,13 @@ async fn given_worker_processes_4_when_continuous_requests_and_ws_during_put_the
         }
     };
 
-    // 后台探针：换代全程零失败
+    // 后台探针：换代全程零失败（失败记录原因——状态码 vs 传输错误，负载偶发可归因）
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let probe = tokio::spawn({
         let bearer = format!("Bearer {}", superadmin);
         async move {
             let c = client();
-            let mut failed = 0usize;
+            let mut failed: Vec<String> = Vec::new();
             while !*stop_rx.borrow() {
                 match c
                     .get(format!("http://127.0.0.1:{port}{API}/ping/"))
@@ -530,7 +586,8 @@ async fn given_worker_processes_4_when_continuous_requests_and_ws_during_put_the
                     .await
                 {
                     Ok(r) if r.status().is_success() => {}
-                    _ => failed += 1,
+                    Ok(r) => failed.push(format!("status {}", r.status())),
+                    Err(e) => failed.push(format!("transport {e}")),
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -562,7 +619,12 @@ async fn given_worker_processes_4_when_continuous_requests_and_ws_during_put_the
     }
     stop_tx.send(true).unwrap();
     let failed = probe.await.unwrap();
-    assert_eq!(failed, 0, "zero dropped requests, got {failed}");
+    assert!(
+        failed.is_empty(),
+        "zero dropped requests, got {}: {:?}",
+        failed.len(),
+        failed
+    );
     let (_, v2) = cfg_get(port, Some(&superadmin)).await;
     assert_eq!(v2["data"]["doc"]["vars"]["MARK"], json!("v3"), "{v2}");
     // 旧 WS：换代排空会干净关闭（close 帧或 EOF 皆算"未悬死"）
@@ -726,6 +788,47 @@ async fn given_leader_slot_killed_when_respawned_then_cron_resumes_and_health_re
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn given_idle_supervisor_when_no_events_for_idle_window_then_survives_and_config_write_recovers()
+ {
+    // U11 回归防护：空闲 >2s 时 tick 臂曾把 try_recv 的 Empty 抹成 None → 主循环
+    // 误判通道关闭 → 优雅停机 exit 0。静置 7s（>3 个 tick 窗口）必须存活。
+    // Given: 2 worker，DSN 模式
+    let (_tmp, dsn, api, port) = dsn_fixture("idle", 19958, 2, "v1", json!([])).await;
+    let mut sup = boot(&dsn, &api, port);
+    let sup_pid = sup.0.id();
+    wait_http(port, Duration::from_secs(30)).await;
+    wait_listening(&api, Duration::from_secs(30)).await;
+
+    // When: 静置 7 秒不发任何请求（无 HTTP / 无配置写 / 无任务事件）
+    tokio::time::sleep(Duration::from_secs(7)).await;
+
+    // Then: supervisor 进程仍存活
+    assert!(
+        sup.0.try_wait().unwrap().is_none(),
+        "supervisor exited while idle (U11 regression); pid {sup_pid}"
+    );
+    // And: health 持续 200
+    let c = client();
+    let resp = c
+        .get(format!("http://127.0.0.1:{port}{API}/health"))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "health: {}", resp.status());
+    // And: 长空闲后事件流恢复 —— PUT ?wait=0 → 202 staged
+    let sa = token("1", &["superadmin"]);
+    let (st, v) = cfg_write(
+        port,
+        "PUT",
+        "?wait=0",
+        &sa,
+        r#"{"patch":{"smtp":{"host":"smtp.x","password":"pw"}}}"#,
+    )
+    .await;
+    assert_eq!(st, 202, "{v}");
 }
 
 #[tokio::test(flavor = "current_thread")]

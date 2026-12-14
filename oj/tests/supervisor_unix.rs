@@ -217,6 +217,57 @@ async fn given_worker_processes_3_when_sigkill_one_slot_then_only_that_slot_resp
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn given_yaml_mode_supervisor_when_idle_then_process_survives_and_loopback_write_recovers() {
+    // U11 回归防护（YAML 形态）：空闲 >2s 曾致 supervisor 优雅停机 exit 0。
+    // auth 未配 → 回环写豁免，POST ?force=1 直接触发换代验证事件流恢复。
+    // Given: YAML 文件 + 默认 supervisor，2 个 worker
+    let tmp = TmpDir::new("idle");
+    let api_root = tmp.0.join("api");
+    write_ping_module(&api_root);
+    let port = free_port();
+    write_yaml_config(&tmp.0, port, 2, "v1", &api_root, &tmp.0.join("app.db")).unwrap();
+    let mut child = Guard(
+        Command::new(env!("CARGO_BIN_EXE_oj"))
+            .arg("serve")
+            .arg("-c")
+            .arg(tmp.0.join("config.yaml"))
+            .arg("--api-path")
+            .arg(&api_root)
+            .spawn()
+            .unwrap(),
+    );
+    assert_eq!(
+        wait_http(port, Duration::from_secs(30)).await["data"]["mark"],
+        "v1"
+    );
+
+    // When: 静置 7 秒不发任何请求
+    tokio::time::sleep(Duration::from_secs(7)).await;
+
+    // Then: 进程存活（回归前 ~2s 即退出）、health 200、回环写仍成功（事件流恢复）
+    assert!(
+        child.0.try_wait().unwrap().is_none(),
+        "supervisor exited while idle (U11 regression)"
+    );
+    let c = reqwest::Client::new();
+    let health = c
+        .get(format!("http://127.0.0.1:{port}/v1/api/health"))
+        .send()
+        .await
+        .unwrap();
+    assert!(health.status().is_success(), "health: {}", health.status());
+    let resp = c
+        .post(format!(
+            "http://127.0.0.1:{port}/v1/api/_system/config?force=1"
+        ))
+        .body("")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "{:?}", resp.text().await);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn given_yaml_mode_with_supervisor_when_apply_zero_config_then_slots_roll_with_zero_dropped_requests()
  {
     // Given: YAML 文件 + 默认 supervisor 模式，2 个 worker 运行 MARK=v1

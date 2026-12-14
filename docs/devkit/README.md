@@ -757,3 +757,10 @@ v0.1.52 为评审修复版（无新 API）：`ws.broadcast` 收二进制（与 `
 >
 > v0.2.1 同步记录：无用户可见 API / 行为变更（仅 Windows CI 测试探针与构建缓存修复），
 > `api-manual.md` / `scenarios.md` / `SKILL.md` 无需变更。
+>
+> v0.2.2 同步记录：`api-manual.md` CRUD 节「写门禁」补 **JWT payload 顶层 roles 角色契约**
+> （v0.2.2 显性化）与 403 自诊文案，v0.2 已知限制全表补契约行，v1 触发守卫段注明
+> **POST 触发收紧进 superadmin 门禁**（行为变更：非 superadmin 服务令牌调度需补 roles）；
+> `scenarios.md` 场景 95 补「写门禁的角色契约（踩坑必读）」小节（含 `jwt.sign` roles 签发
+> 示例与 403 文案）；`SKILL.md` 陷阱速查新增两行（superadmin 恒 403 的签发侧定位、
+> serve 空闲静默退出 U11 已修）。

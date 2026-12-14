@@ -67,6 +67,9 @@ pub const JWT_TTL_CAP_SECS: u64 = 7_776_000;
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Claims {
     sub: String,
+    /// 缺省 `[]`（v0.2.2）：与 oj-auth 守卫侧同形——payload 缺 roles 键按空数组
+    /// 解码，不再反序列化失败（生态第三方签发缺 roles → 写门禁 403 自诊可达）。
+    #[serde(default)]
     roles: Vec<String>,
     iat: u64,
     exp: u64,

@@ -11,6 +11,10 @@ use std::sync::OnceLock;
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Claims {
     sub: String,
+    /// 缺省 `[]`（v0.2.2）：生态方用第三方 JWT 库签发、payload 缺 roles 键时不再
+    /// 反序列化失败（误导性 401），而是 roles=[] → 写门禁 403 + 自诊文案（与
+    /// `jwt.sign` 的 roles 缺省 [] 同口径）。
+    #[serde(default)]
     roles: Vec<String>,
     iat: u64,
     exp: u64,

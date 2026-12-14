@@ -283,6 +283,8 @@ oj（only-js）是一个低代码后端框架：你用 JS/TS 写 handler，框�
 | `server.reload_api: true` 改了 `db:`/`redis:`/`plugins:` 等后端段没即时换 | 这些是 `restart_pending`：热更**复用首代连接池与插件后端实例**，不重建后端——返回清单提示，实际生效要**重启进程**（`_system/config` 看 `restart_pending`） |
 | `server.reload_api: true` 改了 `server.port`/`host`/证书路径没生效 | `server` 段是 `kept_listener`：listener 永生，改了也下个进程才生效（`_system/config` 看 `kept_listener`） |
 | `POST {base}/_system/config` 报 403 | 未配 `auth:` 时只允许**回环**调用；远程调度走 Bearer 守卫须先配 `auth:` 段 |
+| 配了 `auth:` 的 DSN 模式下 superadmin 账号写 `_system/config` **恒 403**，读却正常（v0.2.2 显性化） | 写/触发门禁（PUT/DELETE/POST 全部形态含 `?revert`/`?rollback`/`?force=1`）判 superadmin 读的是 **JWT payload 顶层 `roles`**：签发没走 `jwt.sign` 的 `roles` 参数（如「roles 走 DB」口径）→ payload `roles` 空/**缺失**（缺键按 `[]` 解码，不 401）→ 恒 403。403 文案自带现值与期望（`token payload roles=[…], expected ["superadmin"] in JWT payload`），看到它就改签发侧，不必怀疑账号/守卫 |
+| `oj serve` 起站后数秒静默退出（exit 0，无停机日志），`nohup`/`--daemon`/setsid 全无效 | v0.2.0~v0.2.1 的 supervisor 主循环把「事件通道空闲」误判为「关闭」——空闲 >2s 即优雅停机（U11）。**v0.2.2 已修**：升级即可；同版本可在 stderr 看到任何停机分支的原因行（`oj: supervisor exiting: …`） |
 | `POST {base}/_system/config` 报 409 | 上一次热更还在跑（串行锁占用）——等上一次完成再发 |
 | `POST {base}/_system/config` 报 400 且 body 非空 | 该端点**只接受空 body**，改配置请直接改落盘文件再 POST 触发 |
 | 热装模块报 400 `platform module '…' must not be hot-installed`（v0.1.122） | 装的是 `platform.modules` 特权名——热装特权名 = 继承特权，被抢注拦截（零副作用）。特权模块由部署方放入 `platform.root` 后**重启**生效 |
