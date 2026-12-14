@@ -647,8 +647,21 @@ async fn given_unreachable_db_in_static_valid_patch_when_put_then_500_value_json
 #[tokio::test(flavor = "current_thread")]
 async fn given_leader_slot_killed_when_respawned_then_cron_resumes_and_health_reports_leader_status()
  {
-    // Given: 2 worker
+    // Given: 2 worker（带一个 cron 任务，确保 0 号槽真实装配 TaskPool 与 /tasks 路由；
+    // 无任务时 pool=None，非 leader 代理恒 503、leader 本地 404，无法验证 leader 任务面恢复）
     let (_tmp, dsn, api, port) = dsn_fixture("kill", 19956, 2, "v1", json!([])).await;
+    std::fs::create_dir_all(api.join("tasks/task")).unwrap();
+    std::fs::write(
+        api.join("tasks/task/crontab.yaml"),
+        "* * * * * ./jobs/tick.ts\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(api.join("tasks/jobs")).unwrap();
+    std::fs::write(
+        api.join("tasks/jobs/tick.ts"),
+        "await kv.set(\"cfg_e2e:cron\", \"1\");\n",
+    )
+    .unwrap();
     let sup = boot(&dsn, &api, port);
     let sup_pid = sup.0.id();
     wait_http(port, Duration::from_secs(30)).await;
@@ -680,19 +693,36 @@ async fn given_leader_slot_killed_when_respawned_then_cron_resumes_and_health_re
     let tasks_bearer = format!("Bearer {superadmin}");
     let tasks_deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        let st = c
+        let resp = c
             .get(&tasks_url)
             .header("authorization", &tasks_bearer)
             .send()
-            .await
-            .map(|r| r.status().as_u16())
-            .unwrap_or(0);
-        if (200..300).contains(&st) || st == 404 {
+            .await;
+        let (st, body) = match resp {
+            Ok(r) => {
+                let st = r.status().as_u16();
+                let text = r.text().await.unwrap_or_default();
+                (st, text)
+            }
+            Err(e) => (0, e.to_string()),
+        };
+        if st == 200 {
+            let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            let names: Vec<&str> = v["data"]["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|it| it["name"].as_str())
+                .collect();
+            assert!(
+                names.contains(&"tick"),
+                "respawned leader missing cron task: {body}"
+            );
             break;
         }
         assert!(
             Instant::now() < tasks_deadline,
-            "tasks surface never reachable: {st}"
+            "tasks surface never reachable: {st} {body}"
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }

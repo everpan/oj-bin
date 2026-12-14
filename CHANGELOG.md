@@ -29,6 +29,9 @@
 - 清理 CI 告警：Windows 下 `WorkerSlot` 的 RAII 字段 `job` 更名为 `_job`（仅经 `Drop` 关闭
   Job Object 句柄，消除 `dead_code` 刷屏告警）；`actions/setup-java` 升至 `@v5`（Node 24，
   消除弃用告警）。
+- 修复 Linux/macOS `config_api_e2e` leader 强杀补员用例偶发 30s 超时：原夹具无任何 cron/池化
+  任务（leader `TaskPool=None`），断言却接受 404 碰运气通过；现补入真实 cron 任务并断言
+  补员后 `/tasks` 返回 200 且包含该任务，失败时输出响应体便于定位。
 
 ## v0.2.0
 
