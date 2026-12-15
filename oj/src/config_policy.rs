@@ -103,6 +103,21 @@ const SAFE_SCALAR_KEYS: &[&str] = &[
     "kind",
 ];
 
+/// `-c` 参数的展示形态：DSN 打码 userinfo/敏感 query（ReloadMeta.config_path 供
+/// health/GET 摘要回显——health 匿名可访问，绝不回显明文口令），其余原样。
+pub(crate) fn config_display_path(raw: Option<&str>) -> String {
+    raw.and_then(redact_dsn_shape)
+        .unwrap_or_else(|| raw.unwrap_or_default().to_string())
+}
+
+/// sha256 对**脱敏后** doc 计算：GET 摘要与审计流水共用同一口径（明文 sha 会构成
+/// 离线猜密钥 oracle），代际 ↔ sha 可互相对账。
+pub fn redacted_sha256(doc: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    let text = serde_json::to_string(&redact_config(doc).doc).unwrap_or_default();
+    format!("{:x}", Sha256::digest(text.as_bytes()))
+}
+
 pub fn redact_config(doc: &Value) -> RedactedConfig {
     let mut masked_paths = BTreeSet::new();
     let redacted = redact_node(doc, "", None, &mut masked_paths);
@@ -200,7 +215,9 @@ fn is_sensitive_key(k: &str) -> bool {
 }
 
 /// 保留 DSN 形态脱敏：`scheme://user:******@host/db?k=v`，敏感 query 值换 `******`。
-fn redact_dsn_shape(s: &str) -> Option<String> {
+/// 亦用于 `config_path` 回显打码：`-c DSN` 时 ReloadMeta/health/GET 摘要绝不回显明文
+/// userinfo（health 端点匿名可访问，泄漏面比认证端点更大）。
+pub(crate) fn redact_dsn_shape(s: &str) -> Option<String> {
     let (scheme, rest) = s.split_once("://")?;
     let (auth_host, query) = match rest.split_once('?') {
         Some((a, q)) => (a, Some(q)),
@@ -385,6 +402,16 @@ mod tests {
     }
 
     #[test]
+    fn given_cli_config_arg_when_display_then_dsn_masked_and_yaml_path_kept() {
+        assert_eq!(
+            config_display_path(Some("mysql://root:hunter2@10.0.0.5:3306/oj")),
+            "mysql://root:******@10.0.0.5:3306/oj"
+        );
+        assert_eq!(config_display_path(Some("config.yaml")), "config.yaml");
+        assert_eq!(config_display_path(None), "");
+    }
+
+    #[test]
     fn given_known_sections_when_check_drift_then_writable_plus_local_covers_known_keys() {
         // Given / When / Then: 核心 known_top_level_keys 与策略表无漂移
         let known = only_js::config::known_top_level_keys();
@@ -445,6 +472,14 @@ mod tests {
             assert!(red.masked_paths.contains(p), "missing masked path {p}");
         }
         assert!(!red.masked_paths.contains("auth.signing_method"));
+
+        // config_path 回显打码：无 query 的裸 DSN 同样仅露 userinfo 名与 host
+        assert_eq!(
+            redact_dsn_shape("mysql://root:hunter2@10.0.0.5:3306/oj").as_deref(),
+            Some("mysql://root:******@10.0.0.5:3306/oj")
+        );
+        // 非 DSN（yaml 路径）原样保留
+        assert_eq!(redact_dsn_shape("config.yaml"), None);
     }
 
     #[test]

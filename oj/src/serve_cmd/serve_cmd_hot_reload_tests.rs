@@ -1,4 +1,4 @@
-use super::{diff_configs, doc_sha};
+use super::hot_reload::{diff_configs, doc_sha};
 use serde_yaml::Value;
 
 /// 构造一个最小归一 raw 文档（各段给占位值，便于单点改写比对）。
@@ -112,7 +112,7 @@ fn doc_sha_changes_on_edit() {
 
 // ----- Task 4（v0.1.122）：锁检测 / applied 契约 / 冻结段归位 -----
 
-use super::{lock_diff, locks_changed};
+use super::hot_reload::{lock_diff, locks_changed};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
@@ -302,7 +302,7 @@ async fn reload_sweeps_old_generation() {
     // ctx：与 serve_hot_reload_branch 同构（直接驱动真实 do_reload）。
     let doc: serde_yaml::Value =
         serde_yaml::from_slice(&std::fs::read(&cfg_path).unwrap()).unwrap();
-    let sha = super::doc_sha(&doc).unwrap();
+    let sha = doc_sha(&doc).unwrap();
     let task_flag = Arc::new(tokio::sync::Mutex::new(Arc::new(
         std::sync::atomic::AtomicBool::new(false),
     )));
@@ -314,7 +314,7 @@ async fn reload_sweeps_old_generation() {
         Arc::new(std::sync::atomic::AtomicBool::new(true)),
     )
     .unwrap();
-    let ctx = Arc::new(super::HotReloadCtx {
+    let ctx = Arc::new(super::hot_reload::HotReloadCtx {
         args: crate::args::ServeArgs {
             config: Some(cfg_path.to_string_lossy().into_owned()),
             ..Default::default()
@@ -347,7 +347,7 @@ async fn reload_sweeps_old_generation() {
     ctx.set_committer(rs.committer());
 
     // do_reload（force）：旧任务池收场后、swap 前 bump+sweep。
-    let exec = super::build_reload_executor(ctx.clone());
+    let exec = super::hot_reload::build_reload_executor(ctx.clone());
     let outcome = exec(true).map_err(|(_, e)| e).expect("do_reload ok");
     assert!(!outcome.unchanged);
     assert_eq!(mgr.generation(), 2, "换代后 manager 代数应 +1");

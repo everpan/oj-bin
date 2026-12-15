@@ -6281,13 +6281,21 @@ curl -X PUT -H "Authorization: Bearer $SA" -d @masked.json http://127.0.0.1:9778
 curl -X DELETE -H "Authorization: Bearer $SA" 'http://127.0.0.1:9778/v1/api/_system/config?section=db&confirm=reset-db'
 curl -X POST -H "Authorization: Bearer $SA" 'http://127.0.0.1:9778/v1/api/_system/config?rollback=1'
 
-# 7) 备份导出
+# 7) 服务端审计流水（v0.2.3，superadmin）：上面每步写动作都留痕——actor 取 JWT sub，
+#    action ∈ put/delete/stage/revert/rollback/reload/import，patch 落库已脱敏，
+#    sha256 与 GET 同口径可直接对账；CLI（oj config init 导入）同样落 import 行
+curl -H "Authorization: Bearer $SA" \
+  'http://127.0.0.1:9778/v1/api/_system/config/audit?limit=50'
+
+# 8) 备份导出
 ./bin/oj config export --dsn "mysql://user:pw@host:3306/oj" --include-pending -o backup.json
 ```
 
 **验收点**：PUT 回包 `restart_pending` 含 `platform`/`fs` 时这两段**不**随换代生效
 （supervisor 重启才生效）；换代期间连续请求零失败、进程数 ≤ `worker_processes+1`；
-`GET` 对密钥类字段恒 `******`。
+`GET` 对密钥类字段恒 `******`；普通用户 `GET` 无 `workers`/`leader_status` 键
+（v0.2.3 元数据读门禁，仅 superadmin 可见）；写后 `audit` 流水立即可查到对应
+`action` 行、`generation` 与 GET 回包一致。
 
 **写门禁的角色契约（v0.2.2 显性化，踩坑必读）**：写端点判 superadmin 读的是
 **JWT payload 顶层的 `roles` 数组**。签发必须经 `jwt.sign` 的 `roles` 一等参数携带：

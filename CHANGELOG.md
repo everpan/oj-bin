@@ -16,6 +16,47 @@
 
 详见 `docs/devkit/README.md`「版本同步要求」。
 
+## v0.2.3（未打标签）
+
+**特性：`_system/config` 服务端审计、元数据读门禁与 DSN 回显打码（来自 oj-module 上游
+需求提案「配置审计持久化、DSN 凭据脱敏与读门禁」）**：
+
+- **服务端审计流水（需求一闭环）**：DSN 模式全部写动词（PUT/DELETE/`?wait=0` 暂存/
+  revert/rollback/POST 触发）成功后由 supervisor 落 `_oj_config_audit` 表一行——
+  `actor`（`<verb>:<JWT sub>`，回环豁免记 `loopback`）、`action`（put/delete/stage/
+  revert/rollback/reload/import）、段清单、`generation`、sha256 前后（与 GET 同口径的
+  脱敏 sha）、`patch`（落库前过统一脱敏——审计表不存明文密钥）。查询端点
+  `GET {base}/_system/config/audit?limit=N`（superadmin，行新→旧，limit 夹取 1..=1000）。
+  CLI（`oj config init` 导入）同样落 `import` 行；`oj config export` 只读不记。**SQL
+  直写 `_oj_config` 无法审计**（绕开 oj 的路径，登记为已知限制）。页面侧
+  `system/config-audit` 自此为老站点兼容层。落痕 best-effort：审计写失败不回滚已生效
+  配置（避免响应与实际状态分叉），打 error 日志。
+- **元数据读门禁（需求三闭环）**：`GET {base}/_system/config` 的 `workers[]`（含 pid）/
+  `leader_status` 仅 `superadmin` 可见，普通认证用户**字段省略**（BDD 允许 403 或省略；
+  省略保住页面非 superadmin 只读视图）——`doc`（已脱敏）/`pending`/`sha256`/`generation`
+  保持可见。审计查询同走 superadmin 门禁。
+- **`config_path` 回显打码（需求二残留缺口）**：需求文档描述的「GET doc 明文 DSN」经
+  复核为已闭环（v0.2.0 起三层脱敏 + sha 按脱敏后 doc 计算，e2e 已断言）；但深挖发现
+  `ReloadMeta.config_path` 曾直接存原始 `-c` 参数——DSN 模式下即完整
+  `mysql://user:pass@host/db`，而 `GET {base}/_system/health`（**匿名可访问**，为监控
+  轮询设计）与 GET 摘要都会回显该字段。现构造期过 `redact_dsn_shape` 打码为
+  `scheme://user:******@host/…`（worker 与单进程两处调用点同改；YAML 路径原样）。
+- 写门禁取操作者：`gate_superadmin` 由「验完即弃」改为返回 JWT `sub`（oj-auth 输出形
+  `{"id","roles",…}`，`id` 即 sub 映射；生态守卫透传 payload 时认 `sub`）——actor 落痕
+  与门禁同源一次验签。
+- **大文件拆分重构**（同版内聚）：`serve/src/reload.rs`（1312 行）拆出 `config_api.rs`
+  （`_system/config` HTTP 面）；`oj/src/supervisor/mod.rs` 拆出 `config_ops.rs`
+  （ConfigOp 分发 + 审计落痕）、`rollout.rs`（滚动换代 + apply_patch）、`tests.rs`；
+  `oj/src/serve_cmd.rs`（2411 行）目录化拆出 `daemon.rs` / `plugins.rs` / `ojinfo.rs` /
+  `hot_reload.rs`。全部纯搬移 + `pub(crate)`/re-export，对外路径（`serve::reload::ConfigOp`、
+  `serve_cmd::*`）不变，既有测试文件经显式 `use super::<子模块>` 对位。
+
+e2e：`config_api_e2e` 新增 BDD 用例（写后流水可查 actor/generation/脱敏 patch/sha 对账、
+stage/revert 留痕、非 superadmin 审计 403、GET 元数据省略）；`config_policy` 补
+`config_display_path` 打码单测；`config_store` 补审计表读写单测；`config_cmd` 补 CLI
+导入落痕断言。doc 四件（api-manual CRUD 表与限制表 / SKILL 陷阱 / scenarios 场景 95）
+已对齐。
+
 ## v0.2.2
 
 **修复：supervisor 空闲自退（U11，来自 oj-module 上游需求提案）**：

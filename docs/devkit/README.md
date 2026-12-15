@@ -764,3 +764,10 @@ v0.1.52 为评审修复版（无新 API）：`ws.broadcast` 收二进制（与 `
 > `scenarios.md` 场景 95 补「写门禁的角色契约（踩坑必读）」小节（含 `jwt.sign` roles 签发
 > 示例与 403 文案）；`SKILL.md` 陷阱速查新增两行（superadmin 恒 403 的签发侧定位、
 > serve 空闲静默退出 U11 已修）。
+>
+> v0.2.3 同步记录：`api-manual.md` CRUD 表新增 **`GET /audit` 审计流水端点**行与
+> 「服务端审计（v0.2.3）」段（写动词落 `_oj_config_audit`、actor 取 JWT sub、SQL 直写
+> 不可审计），`GET` 行补 **元数据读门禁**（workers/leader_status 仅 superadmin，普通用户
+> 字段省略），v0.2 已知限制全表补三行（审计覆盖面 / 元数据读门禁 / `config_path` DSN
+> 回显打码）；`scenarios.md` 场景 95 补审计查询 curl 步骤与验收点；`SKILL.md` 陷阱速查
+> 新增 v0.2.3 条目（读门禁字段省略形态、审计溯源入口、页面侧 config-audit 降级兼容层）。

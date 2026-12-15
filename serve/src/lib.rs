@@ -8,6 +8,8 @@
 pub mod actor;
 pub mod certificate;
 pub mod certificate_watcher;
+/// 配置热更新传输层（v1）：外层单一 fallback + watch 通道 + reload_api 门禁。
+pub(crate) mod config_api;
 /// API dispatch 层（admit/执行/响应映射，自 lib.rs R2 分层拆出）。
 pub mod dispatch;
 /// `bridge.call()` 进程内派发接线（隔离内部 actor 池，v0.1.131 上游 R7）。
@@ -23,7 +25,6 @@ pub mod meta_inject;
 pub mod multipart;
 /// 路由表 → OpenAPI 3.1 生成（自 oj 迁入，MCP 双线路 R1；字节级不变约束）。
 pub mod openapi;
-/// 配置热更新传输层（v1）：外层单一 fallback + watch 通道 + reload_api 门禁。
 pub mod reload;
 pub mod routes;
 /// 静态资源层（web 服务/etag/range/blob key）。

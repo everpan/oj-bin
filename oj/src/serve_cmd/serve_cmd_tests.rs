@@ -1,5 +1,9 @@
+use super::daemon::{
+    DaemonReady, bundled_reexec_cmd, daemon_reexec_cmd, strip_daemon_flag, wait_daemon_ready,
+};
+use super::plugins::{ADAPTER_AXES, build_registries, plugin_banner_line, unconsumed_sections};
 use super::*;
-use only_js::bridge::plugin_loader::kv_backend_connect;
+use only_js::bridge::plugin_loader::{LoadedPlugin, kv_backend_connect};
 
 /// env 相关测试串行化（同进程并行测试会互踩环境变量）。
 /// 使用者均为下方 `#[cfg(unix)]` 用例，Windows 编译下随门避免 dead_code。
@@ -95,7 +99,7 @@ fn bundled_reexec_cmd_prefers_bundled_ld() {
         std::env::remove_var("OJ_BUNDLED_LIB");
     }
     // 未注入（非打包形态）→ program 即自身。
-    let c = super::bundled_reexec_cmd(exe);
+    let c = bundled_reexec_cmd(exe);
     assert_eq!(c.get_program(), exe.as_os_str());
 
     // Safety: 同上，设值后立即断言并清理。
@@ -103,7 +107,7 @@ fn bundled_reexec_cmd_prefers_bundled_ld() {
         std::env::set_var("OJ_BUNDLED_LD", "/pkg/lib/ld-linux-x86-64.so.2");
         std::env::set_var("OJ_BUNDLED_LIB", "/pkg/lib");
     }
-    let c = super::bundled_reexec_cmd(exe);
+    let c = bundled_reexec_cmd(exe);
     let args: Vec<_> = c.get_args().collect();
     assert_eq!(c.get_program(), "/pkg/lib/ld-linux-x86-64.so.2");
     assert_eq!(args, ["--library-path", "/pkg/lib", "/fake/oj.bin"]);
@@ -138,7 +142,7 @@ fn daemon_reexec_cmd_prefers_bundled_ld_with_ojbin() {
         std::env::set_var("OJ_BUNDLED_LD", &ld);
         std::env::set_var("OJ_BUNDLED_LIB", bin_dir.join("lib"));
     }
-    let c = super::daemon_reexec_cmd().unwrap();
+    let c = daemon_reexec_cmd().unwrap();
     // Safety: 同上，收尾清理。
     unsafe {
         std::env::remove_var("OJ_BUNDLED_LD");
@@ -175,7 +179,7 @@ fn daemon_reexec_cmd_falls_back_to_launcher_when_ojbin_missing() {
         std::env::set_var("OJ_BUNDLED_LD", &ld);
         std::env::set_var("OJ_BUNDLED_LIB", bin_dir.join("lib"));
     }
-    let c = super::daemon_reexec_cmd().unwrap();
+    let c = daemon_reexec_cmd().unwrap();
     // Safety: 同上，收尾清理。
     unsafe {
         std::env::remove_var("OJ_BUNDLED_LD");
@@ -210,8 +214,8 @@ fn given_ok_when_wait_daemon_ready_then_ready_ok() {
         libc::close(tx);
     }
     assert!(matches!(
-        super::wait_daemon_ready(rx, std::time::Duration::from_secs(5)),
-        super::DaemonReady::Ok
+        wait_daemon_ready(rx, std::time::Duration::from_secs(5)),
+        DaemonReady::Ok
     ));
 }
 
@@ -225,8 +229,8 @@ fn given_error_then_eof_when_wait_daemon_ready_then_died_with_msg() {
         libc::write(tx, msg.as_ptr().cast(), msg.len());
         libc::close(tx);
     }
-    match super::wait_daemon_ready(rx, std::time::Duration::from_secs(5)) {
-        super::DaemonReady::Died(m) => assert_eq!(m, "load config: bad yaml"),
+    match wait_daemon_ready(rx, std::time::Duration::from_secs(5)) {
+        DaemonReady::Died(m) => assert_eq!(m, "load config: bad yaml"),
         other => panic!("expected Died, got {other:?}"),
     }
 }
@@ -240,8 +244,8 @@ fn given_silent_death_when_wait_daemon_ready_then_died_empty() {
         libc::close(tx);
     } // 子进程未及回传即死：EOF 无字节
     assert!(matches!(
-        super::wait_daemon_ready(rx, std::time::Duration::from_secs(5)),
-        super::DaemonReady::Died(m) if m.is_empty()
+        wait_daemon_ready(rx, std::time::Duration::from_secs(5)),
+        DaemonReady::Died(m) if m.is_empty()
     ));
 }
 
@@ -250,12 +254,12 @@ fn given_silent_death_when_wait_daemon_ready_then_died_empty() {
 fn given_no_signal_when_wait_daemon_ready_then_starting() {
     let (rx, tx) = ready_pipe();
     // 写端开着不写 = 子进程还活着但未就绪 → 超时 Starting（不判死）。
-    let r = super::wait_daemon_ready(rx, std::time::Duration::from_millis(50));
+    let r = wait_daemon_ready(rx, std::time::Duration::from_millis(50));
     // Safety: tx 为刚建出的写端。
     unsafe {
         libc::close(tx);
     }
-    assert!(matches!(r, super::DaemonReady::Starting));
+    assert!(matches!(r, DaemonReady::Starting));
 }
 
 /// 回归钉：缺省服务目录自 config 同级起步逐级向上搜索（src 优先、dist 次之），

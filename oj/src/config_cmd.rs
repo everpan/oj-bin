@@ -70,6 +70,24 @@ pub async fn run_init(args: ConfigInitArgs) -> Result<Value, String> {
     let store = ConfigStore::connect(&registry, &args.dsn, &dir).await?;
     store.ensure_schema().await?;
     let inserted = store.import_if_empty(&top, None, "cli").await?;
+    if inserted > 0 {
+        // CLI 离线导入同样落服务端审计（generation=0：引导期无 supervisor 代际）。
+        // best-effort：落痕失败不回滚已导入的配置，只打 warn。
+        if let Err(e) = store
+            .insert_audit(crate::config_store::AuditRow {
+                actor: "cli".into(),
+                action: "import".into(),
+                sections: sections.clone(),
+                generation: 0,
+                sha256_before: None,
+                sha256_after: Some(crate::config_policy::redacted_sha256(&top)),
+                patch: Some(crate::config_policy::redact_config(&top).doc),
+            })
+            .await
+        {
+            tracing::warn!("config audit insert failed: {e}");
+        }
+    }
     Ok(json!({
         "dry_run": false,
         "inserted": inserted,
@@ -181,6 +199,15 @@ mod tests {
             .expect("active doc present after init");
         assert_eq!(doc["server"]["port"], json!(9778));
         assert!(doc["db"]["default"].as_str().is_some());
+
+        // Then: CLI 导入同样落服务端审计（action=import，patch 脱敏入库）
+        let rows = store.query_audit(10).await.unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["action"], "import");
+        assert_eq!(rows[0]["actor"], "cli");
+        assert_eq!(rows[0]["generation"], "0");
+        assert_eq!(rows[0]["patch"]["server"]["port"], json!(9778));
+        assert!(rows[0]["sha256_after"].is_string());
     }
 
     #[tokio::test(flavor = "current_thread")]

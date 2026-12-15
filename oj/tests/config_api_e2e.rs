@@ -861,3 +861,106 @@ async fn given_env_gated_pg_mysql_when_config_table_exists_with_readonly_user_th
         println!("{engine} leg: table init ok (readonly semantics verified via store errors)");
     }
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn given_superadmin_writes_when_query_audit_then_trail_has_actor_generation_and_masked_patch()
+{
+    // 上游需求（oj-module audit doc）BDD：CLI/curl 直写也留服务端流水；非 superadmin
+    // GET 元数据不可见。页面侧 system/config-audit 自此降级为老站点兼容层。
+    // Given: DSN 模式 + auth（superadmin=7 / user=2）
+    let (_tmp, dsn, api, port) = dsn_fixture("audit", 19961, 1, "v1", json!([])).await;
+    let _g = boot(&dsn, &api, port);
+    wait_http(port, Duration::from_secs(30)).await;
+    let sa = token("7", &["superadmin"]);
+    let user = token("2", &["user"]);
+
+    // 场景：元数据读门禁 —— 非 superadmin GET 字段省略 workers/leader_status，
+    // doc（脱敏）与 generation 保留（页面只读视图依赖）；superadmin 全量对照。
+    let (st, v) = cfg_get(port, Some(&user)).await;
+    assert_eq!(st, 200, "{v}");
+    assert!(v["data"].get("workers").is_none(), "{v}");
+    assert!(v["data"].get("leader_status").is_none(), "{v}");
+    assert_eq!(
+        v["data"]["doc"]["auth"]["jwt_secret"],
+        json!("******"),
+        "{v}"
+    );
+    assert!(v["data"]["generation"].is_u64(), "{v}");
+    let (st_sa, v_sa) = cfg_get(port, Some(&sa)).await;
+    assert_eq!(st_sa, 200, "{v_sa}");
+    assert!(v_sa["data"]["workers"].is_array(), "{v_sa}");
+    assert_eq!(v_sa["data"]["leader_status"], json!("ok"), "{v_sa}");
+
+    // 场景：服务端审计 —— superadmin PUT（整份脱敏 doc 回写，掩码段走还原路径）
+    // 成功后流水可查：action/actor/generation/sha256 与 GET 对账，patch 为脱敏形态。
+    let mut put_doc = v_sa["data"]["doc"].clone();
+    put_doc["vars"]["MARK"] = json!("v2");
+    let (st_put, v_put) = cfg_write(port, "PUT", "", &sa, &put_doc.to_string()).await;
+    assert_eq!(st_put, 200, "{v_put}");
+    let gen_put = v_put["data"]["generation"]
+        .as_u64()
+        .expect("generation in put body");
+
+    let (st_a, v_a) = cfg_write(port, "GET", "/audit", &sa, "").await;
+    assert_eq!(st_a, 200, "{v_a}");
+    let rows = v_a["data"].as_array().expect("audit rows");
+    let put_row = rows
+        .iter()
+        .find(|r| r["action"] == "put" && r["actor"] == "http_put:7")
+        .expect("put audit row");
+    assert_eq!(
+        put_row["generation"],
+        json!(gen_put.to_string()),
+        "{put_row}"
+    );
+    // 审计落库脱敏：掩码段绝不还原成明文入库
+    assert_eq!(
+        put_row["patch"]["auth"]["jwt_secret"],
+        json!("******"),
+        "audit patch must stay masked: {put_row}"
+    );
+    assert_eq!(put_row["patch"]["vars"]["MARK"], json!("v2"), "{put_row}");
+    // sha 与 GET 同口径（redacted sha），可互相对账
+    let (_, v_now) = cfg_get(port, Some(&sa)).await;
+    assert_eq!(
+        put_row["sha256_after"], v_now["data"]["sha256"],
+        "audit sha must match GET sha"
+    );
+
+    // 场景：stage/revert 留痕 —— ?wait=0 暂存 → stage 行；?revert=1 → revert 行带段名
+    let (st_st, v_st) = cfg_write(
+        port,
+        "PUT",
+        "?wait=0",
+        &sa,
+        r#"{"patch":{"vars":{"MARK":"v3"}}}"#,
+    )
+    .await;
+    assert_eq!(st_st, 202, "{v_st}");
+    let (st_rv, v_rv) = cfg_write(port, "POST", "?revert=1", &sa, "").await;
+    assert_eq!(st_rv, 200, "{v_rv}");
+    let (st_a2, v_a2) = cfg_write(port, "GET", "/audit", &sa, "").await;
+    assert_eq!(st_a2, 200, "{v_a2}");
+    let rows2 = v_a2["data"].as_array().expect("audit rows");
+    assert!(
+        rows2
+            .iter()
+            .any(|r| r["action"] == "stage" && r["actor"] == "http_put:7"),
+        "{rows2:?}"
+    );
+    let rv_row = rows2
+        .iter()
+        .find(|r| r["action"] == "revert")
+        .expect("revert row");
+    assert_eq!(rv_row["sections"], json!("vars"), "{rv_row}");
+
+    // 场景：审计查询门禁 —— 非 superadmin 403（写门禁同源 gate_superadmin）
+    let (st_u, v_u) = cfg_write(port, "GET", "/audit", &user, "").await;
+    assert_eq!(st_u, 403, "{v_u}");
+    assert!(
+        v_u["msg"]
+            .as_str()
+            .is_some_and(|m| m.contains("superadmin")),
+        "{v_u}"
+    );
+}

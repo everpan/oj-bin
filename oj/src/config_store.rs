@@ -13,6 +13,20 @@ use only_js::config::load_cfg_from_doc;
 use serde_json::{Map, Value};
 
 pub const CONFIG_TABLE: &str = "_oj_config";
+/// 服务端配置审计流水（v0.2.3）：写动词落痕，页面侧审计降级为兼容层。
+pub const AUDIT_TABLE: &str = "_oj_config_audit";
+
+/// 一条审计流水。`patch` 必须已脱敏（调用方过 `config_policy::redact_config`）——
+/// store 不做内容策略，审计表绝不成为第二个明文密钥库。
+pub struct AuditRow {
+    pub actor: String,
+    pub action: String,
+    pub sections: Vec<String>,
+    pub generation: u64,
+    pub sha256_before: Option<String>,
+    pub sha256_after: Option<String>,
+    pub patch: Option<Value>,
+}
 /// 仅允许本机 YAML 持有、禁止入库或被表配置改写的段。
 pub const LOCAL_ONLY_SECTIONS: &[&str] = &["platform", "fs", "secrets", "plugins_dir", "mounts"];
 
@@ -80,6 +94,13 @@ impl ConfigStore {
             .exec(&ddl)
             .await
             .map_err(|e| format!("ensure {CONFIG_TABLE}: {e}"))?;
+        let audit_ddl = format!(
+            "CREATE TABLE IF NOT EXISTS {AUDIT_TABLE} (             id VARCHAR(64) PRIMARY KEY,             ts VARCHAR(32) NOT NULL,             actor VARCHAR(128) NOT NULL,             action VARCHAR(32) NOT NULL,             sections TEXT NOT NULL,             generation VARCHAR(32) NOT NULL,             sha256_before VARCHAR(64) NULL,             sha256_after VARCHAR(64) NULL,             patch_json TEXT NULL)"
+        );
+        self.accessor
+            .exec(&audit_ddl)
+            .await
+            .map_err(|e| format!("ensure {AUDIT_TABLE}: {e}"))?;
         Ok(())
     }
 
@@ -329,6 +350,71 @@ impl ConfigStore {
         Ok(())
     }
 
+    /// 追加一条审计流水（id 由时间戳+pid+序号生成，字典序 ≈ 时间序）。
+    pub async fn insert_audit(&self, row: AuditRow) -> Result<(), String> {
+        let patch_text = match &row.patch {
+            Some(p) => Value::String(
+                serde_json::to_string(p).map_err(|e| format!("encode audit patch: {e}"))?,
+            ),
+            None => Value::Null,
+        };
+        let tx = self
+            .accessor
+            .begin()
+            .await
+            .map_err(|e| format!("begin audit: {e}"))?;
+        tx.exec(
+            &format!(
+                "INSERT INTO {AUDIT_TABLE} (id, ts, actor, action, sections, generation, sha256_before, sha256_after, patch_json) VALUES ({}, {}, {}, {}, {}, {}, {}, {}, {})",
+                self.ph(1), self.ph(2), self.ph(3), self.ph(4), self.ph(5),
+                self.ph(6), self.ph(7), self.ph(8), self.ph(9)
+            ),
+            &[
+                Value::String(new_audit_id()),
+                Value::String(now_millis()),
+                Value::String(row.actor),
+                Value::String(row.action),
+                Value::String(row.sections.join(",")),
+                Value::String(row.generation.to_string()),
+                row.sha256_before.map(Value::String).unwrap_or(Value::Null),
+                row.sha256_after.map(Value::String).unwrap_or(Value::Null),
+                patch_text,
+            ],
+        )
+        .await
+        .map_err(|e| format!("insert audit: {e}"))?;
+        tx.commit()
+            .await
+            .map_err(|e| format!("commit audit: {e}"))?;
+        Ok(())
+    }
+
+    /// 审计流水查询（新→旧；limit 夹取 1..=1000，字面量拼接无注入面）。
+    pub async fn query_audit(&self, limit: u32) -> Result<Vec<Value>, String> {
+        let rows = self
+            .accessor
+            .query(&format!(
+                "SELECT id, ts, actor, action, sections, generation, sha256_before, sha256_after, patch_json FROM {AUDIT_TABLE} ORDER BY id DESC LIMIT {}",
+                limit.clamp(1, 1000)
+            ))
+            .await
+            .map_err(|e| classify_read_err(e.as_ref()))?;
+        let mut out = Vec::with_capacity(rows.len());
+        for mut row in rows {
+            let obj = match row.as_object_mut() {
+                Some(o) => o,
+                None => continue,
+            };
+            if let Some(text) = obj.get("patch_json").and_then(Value::as_str) {
+                let parsed = parse_json_col("audit", text)?;
+                obj.insert("patch".into(), parsed);
+            }
+            obj.remove("patch_json");
+            out.push(Value::Object(std::mem::take(obj)));
+        }
+        Ok(out)
+    }
+
     pub async fn revert_pending(&self) -> Result<(), String> {
         self.accessor
             .exec(&format!(
@@ -376,6 +462,12 @@ fn new_rollout_id() -> String {
     static SEQ: AtomicU64 = AtomicU64::new(1);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     format!("ro-{}-{}-{seq}", now_millis(), std::process::id())
+}
+
+fn new_audit_id() -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("ca-{}-{}-{seq}", now_millis(), std::process::id())
 }
 
 #[cfg(test)]
@@ -562,6 +654,50 @@ mod tests {
         let snap = store.snapshot().await.unwrap();
         assert_eq!(snap.rollout_id.as_deref(), Some(r1.as_str()));
         assert_eq!(snap.pending, serde_json::json!({"vars": {"A": "1"}}));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn given_audit_rows_when_query_then_newest_first_with_parsed_patch() {
+        // Given: 两条审计流水（put → revert），patch 已脱敏后入库
+        let store = store().await;
+        store
+            .insert_audit(AuditRow {
+                actor: "http_put:2".into(),
+                action: "put".into(),
+                sections: vec!["auth".into()],
+                generation: 5,
+                sha256_before: Some("aaa".into()),
+                sha256_after: Some("bbb".into()),
+                patch: Some(serde_json::json!({"auth": {"jwt_secret": "******"}})),
+            })
+            .await
+            .unwrap();
+        store
+            .insert_audit(AuditRow {
+                actor: "revert:2".into(),
+                action: "revert".into(),
+                sections: vec!["auth".into()],
+                generation: 5,
+                sha256_before: Some("bbb".into()),
+                sha256_after: None,
+                patch: None,
+            })
+            .await
+            .unwrap();
+
+        // When: 查询流水
+        let rows = store.query_audit(10).await.unwrap();
+
+        // Then: 新→旧；patch_json 解析为 patch 对象；无 patch 的行动作为 null
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0]["action"], "revert");
+        assert_eq!(rows[0]["actor"], "revert:2");
+        assert_eq!(rows[0]["generation"], "5");
+        assert_eq!(rows[0]["patch"], Value::Null);
+        assert_eq!(rows[1]["action"], "put");
+        assert_eq!(rows[1]["sections"], "auth");
+        assert_eq!(rows[1]["sha256_before"], "aaa");
+        assert_eq!(rows[1]["patch"]["auth"]["jwt_secret"], "******");
     }
 
     async fn store() -> ConfigStore {

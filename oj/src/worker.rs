@@ -334,7 +334,11 @@ pub async fn run_worker(a: ServeArgs) -> Result<(), String> {
             prefixes,
             app.auth_guard(),
             true,
-            PathBuf::from(&a.config.clone().unwrap_or_default()),
+            // `-c DSN` 时摘要/health 回显必须打码（health 端点匿名可访问，
+            // 明文 DSN 泄漏面 > 认证端点），YAML 路径原样。
+            PathBuf::from(crate::config_policy::config_display_path(
+                a.config.as_deref(),
+            )),
             Some(executor),
             Vec::new(),
         );
