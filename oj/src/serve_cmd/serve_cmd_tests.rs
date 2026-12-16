@@ -1,6 +1,8 @@
-use super::daemon::{
-    DaemonReady, bundled_reexec_cmd, daemon_reexec_cmd, strip_daemon_flag, wait_daemon_ready,
-};
+use super::daemon::strip_daemon_flag;
+// 四项均为 daemon.rs 的 `#[cfg(unix)]` 项，且仅下方 `#[cfg(unix)]` 用例使用；
+// 无门控导入在 Windows 编译下 E0432（CI 实锤）。
+#[cfg(unix)]
+use super::daemon::{DaemonReady, bundled_reexec_cmd, daemon_reexec_cmd, wait_daemon_ready};
 use super::plugins::{ADAPTER_AXES, build_registries, plugin_banner_line, unconsumed_sections};
 use super::*;
 use only_js::bridge::plugin_loader::{LoadedPlugin, kv_backend_connect};

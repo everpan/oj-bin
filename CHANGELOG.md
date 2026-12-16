@@ -50,6 +50,9 @@
   `oj/src/serve_cmd.rs`（2411 行）目录化拆出 `daemon.rs` / `plugins.rs` / `ojinfo.rs` /
   `hot_reload.rs`。全部纯搬移 + `pub(crate)`/re-export，对外路径（`serve::reload::ConfigOp`、
   `serve_cmd::*`）不变，既有测试文件经显式 `use super::<子模块>` 对位。
+- CI 修复：`serve_cmd_tests.rs` 对 daemon 子模块的四项 `#[cfg(unix)]` 导入补齐同款门控
+  （`strip_daemon_flag` 平台无关保持无条件导入）——拆分重构后 Windows 的 lib test 编译
+  E0432（`cargo test --workspace` 首次在 Windows CI 实锤）。
 
 e2e：`config_api_e2e` 新增 BDD 用例（写后流水可查 actor/generation/脱敏 patch/sha 对账、
 stage/revert 留痕、非 superadmin 审计 403、GET 元数据省略）；`config_policy` 补
