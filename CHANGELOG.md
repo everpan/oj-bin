@@ -16,6 +16,15 @@
 
 详见 `docs/devkit/README.md`「版本同步要求」。
 
+## 下一版（未发布）
+
+- `GET _system/config` 摘要新增 superadmin 专属只读 `platform` 块（来自 oj-module 页面侧
+  「配置管理同样展示 platform」需求）：本机 config.yaml 的 platform 段（LOCAL_ONLY——禁止
+  入库/表改写）经 supervisor 启动期快照进摘要，`modules/root/trusted_paths/exec` 逐字段
+  展示；非 superadmin 摘除（与 workers/leader_status 同一元数据读门禁）。raw 解析不 decrypt
+  （ENC[..] 保持不透明，展示不放大权限）；解析失败静默 null，绝不阻塞启动。YAML 模式 doc
+  本就含 platform（走既有脱敏面），无行为变化。
+
 ## v0.2.3
 
 **特性：`_system/config` 服务端审计、元数据读门禁与 DSN 回显打码（来自 oj-module 上游
@@ -53,6 +62,16 @@
 - CI 修复：`serve_cmd_tests.rs` 对 daemon 子模块的四项 `#[cfg(unix)]` 导入补齐同款门控
   （`strip_daemon_flag` 平台无关保持无条件导入）——拆分重构后 Windows 的 lib test 编译
   E0432（`cargo test --workspace` 首次在 Windows CI 实锤）。
+- 本地三平台发行流水线（spec：docs/2026-12-16-local-release-design.md，起因：CI 三腿
+  2026-12-15 两条栽在 hosted runner 基建）：`scripts/local-release.sh` 一条命令完成
+  mac 原生 / linux-gnu（Apple container amd64 + Rosetta 内原生，glibc 2.31 基线全同构）/
+  windows-msvc（cargo-xwin 交叉）三腿构建→打包→smoke→npm 发布，分步缓存
+  （L0 工具链镜像/L1 registry/L2 jar/L3 按 rustc+lock 的 per-triple 编译缓存/L4 打包/L5
+  发布幂等）。配套改动：xtask 增 `--target`/`OJ_CARGO_WRAPPER`/`CARGO_TARGET_DIR` 感知
+  （产物命名按 target triple 推导，交叉时跳过 plugins.lock）；deploy.sh 增
+  `OJ_RELEASE_TRIPLE`/`OJ_SKIP_SMOKE`（windows 交叉产 zip，未覆盖时行为逐字节不变）；
+  npm-publish.sh 鉴权双模式（OIDC 环境在 = CI 严格 OIDC-only 逐字节不变，本地 =
+  npm whoami 预检直发）。
 
 e2e：`config_api_e2e` 新增 BDD 用例（写后流水可查 actor/generation/脱敏 patch/sha 对账、
 stage/revert 留痕、非 superadmin 审计 403、GET 元数据省略）；`config_policy` 补

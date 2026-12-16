@@ -115,6 +115,9 @@ pub(crate) async fn handle_config(
                 if !is_super && let Some(obj) = v.as_object_mut() {
                     obj.remove("workers");
                     obj.remove("leader_status");
+                    // 本机 platform 快照同门禁（display-only，supervisor 启动期自
+                    // config_dir/config.yaml 快照；特权面拓扑不对非 superadmin 暴露）。
+                    obj.remove("platform");
                 }
                 return Json(serde_json::json!({"code": 0, "msg": "ok", "data": v}))
                     .into_response();

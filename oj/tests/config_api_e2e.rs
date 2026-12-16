@@ -157,6 +157,12 @@ async fn only_js_config_store_connect(
 }
 
 fn boot(dsn: &str, api_dir: &Path, port: u16) -> Guard {
+    boot_in(dsn, api_dir, port, None)
+}
+
+/// `OJ_CONFIG_DIR` 变体：DSN 模式 config_dir 解析链 CLI > env > cwd——测试经 env 注入
+/// config_dir，使本机 config.yaml（platform 等 LOCAL_ONLY 段的宿主）落在用例 tmp 内。
+fn boot_in(dsn: &str, api_dir: &Path, port: u16, config_dir: Option<&Path>) -> Guard {
     // macOS 无 PDEATHSIG：上一用例的孤儿 worker 可能仍持有共享监听口（排空至多
     // 5s+）——先精确清残留 PID，再等端口可绑定（有界，不 sleep 猜）。
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -181,14 +187,18 @@ fn boot(dsn: &str, api_dir: &Path, port: u16) -> Guard {
     }
     let log = std::fs::File::create(api_dir.parent().unwrap().join("serve.log"))
         .expect("create serve log");
-    let child = Command::new(env!("CARGO_BIN_EXE_oj"))
-        .args([
-            "serve",
-            "-c",
-            dsn,
-            "--api-path",
-            &api_dir.display().to_string(),
-        ])
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_oj"));
+    cmd.args([
+        "serve",
+        "-c",
+        dsn,
+        "--api-path",
+        &api_dir.display().to_string(),
+    ]);
+    if let Some(d) = config_dir {
+        cmd.env("OJ_CONFIG_DIR", d);
+    }
+    let child = cmd
         .stdout(log.try_clone().expect("dup log"))
         .stderr(log)
         .spawn()
@@ -867,19 +877,26 @@ async fn given_superadmin_writes_when_query_audit_then_trail_has_actor_generatio
 {
     // 上游需求（oj-module audit doc）BDD：CLI/curl 直写也留服务端流水；非 superadmin
     // GET 元数据不可见。页面侧 system/config-audit 自此降级为老站点兼容层。
-    // Given: DSN 模式 + auth（superadmin=7 / user=2）
-    let (_tmp, dsn, api, port) = dsn_fixture("audit", 19961, 1, "v1", json!([])).await;
-    let _g = boot(&dsn, &api, port);
+    // Given: DSN 模式 + auth（superadmin=7 / user=2）+ 本机 config.yaml 携 platform 段
+    //（LOCAL_ONLY 不入库——platform 展示走启动期 config_dir/config.yaml 快照）。
+    let (tmp, dsn, api, port) = dsn_fixture("audit", 19961, 1, "v1", json!([])).await;
+    std::fs::write(
+        tmp.0.join("config.yaml"),
+        "platform:\n  modules: [_plat]\n  root: platform-root\n  trusted_paths: [extra]\n",
+    )
+    .expect("write local config.yaml");
+    let _g = boot_in(&dsn, &api, port, Some(&tmp.0));
     wait_http(port, Duration::from_secs(30)).await;
     let sa = token("7", &["superadmin"]);
     let user = token("2", &["user"]);
 
-    // 场景：元数据读门禁 —— 非 superadmin GET 字段省略 workers/leader_status，
+    // 场景：元数据读门禁 —— 非 superadmin GET 字段省略 workers/leader_status/platform，
     // doc（脱敏）与 generation 保留（页面只读视图依赖）；superadmin 全量对照。
     let (st, v) = cfg_get(port, Some(&user)).await;
     assert_eq!(st, 200, "{v}");
     assert!(v["data"].get("workers").is_none(), "{v}");
     assert!(v["data"].get("leader_status").is_none(), "{v}");
+    assert!(v["data"].get("platform").is_none(), "{v}");
     assert_eq!(
         v["data"]["doc"]["auth"]["jwt_secret"],
         json!("******"),
@@ -890,6 +907,23 @@ async fn given_superadmin_writes_when_query_audit_then_trail_has_actor_generatio
     assert_eq!(st_sa, 200, "{v_sa}");
     assert!(v_sa["data"]["workers"].is_array(), "{v_sa}");
     assert_eq!(v_sa["data"]["leader_status"], json!("ok"), "{v_sa}");
+
+    // 场景：本机 platform 段快照（display-only）——superadmin 可见、与本机 YAML 逐字段一致。
+    assert_eq!(
+        v_sa["data"]["platform"]["modules"],
+        json!(["_plat"]),
+        "{v_sa}"
+    );
+    assert_eq!(
+        v_sa["data"]["platform"]["root"],
+        json!("platform-root"),
+        "{v_sa}"
+    );
+    assert_eq!(
+        v_sa["data"]["platform"]["trusted_paths"],
+        json!(["extra"]),
+        "{v_sa}"
+    );
 
     // 场景：服务端审计 —— superadmin PUT（整份脱敏 doc 回写，掩码段走还原路径）
     // 成功后流水可查：action/actor/generation/sha256 与 GET 对账，patch 为脱敏形态。
