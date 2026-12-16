@@ -512,8 +512,8 @@ async fn given_superadmin_when_put_masked_doc_back_then_secret_restored_and_all_
         "{v3}"
     );
 
-    // 防护（评审 #4）：?wait=0 暂存禁改段（fs——LOCAL_ONLY；platform 自下一版起
-    // 转表管理段、已可写）→ 400 且不入账（CAS 不卡死）
+    // 防护（评审 #4）：?wait=0 暂存禁改段（fs——LOCAL_ONLY；platform 已转表管理段、
+    // 可写）→ 400 且不入账（CAS 不卡死）
     let (st_pf, v_pf) = cfg_write(
         port,
         "PUT",
@@ -911,7 +911,7 @@ async fn given_superadmin_writes_when_query_audit_then_trail_has_actor_generatio
     assert!(v_sa["data"]["workers"].is_array(), "{v_sa}");
     assert_eq!(v_sa["data"]["leader_status"], json!("ok"), "{v_sa}");
 
-    // 场景：platform 升级自播种 + 表管理（下一版转段）——superadmin doc 可见基线
+    // 场景：platform 升级自播种 + 表管理（已转表管理段）——superadmin doc 可见基线
     //（与本机 YAML 逐字段一致），随后 PUT 改 platform → doc 反映（web 可增加与修改）。
     assert_eq!(
         v_sa["data"]["doc"]["platform"]["trusted_paths"],
@@ -989,6 +989,68 @@ async fn given_superadmin_writes_when_query_audit_then_trail_has_actor_generatio
         .find(|r| r["action"] == "revert")
         .expect("revert row");
     assert_eq!(rv_row["sections"], json!("vars"), "{rv_row}");
+
+    // 场景：pending.platform 对非 superadmin 同样省略（doc.platform 已摘，暂存态同口径）
+    let (st_sp, v_sp) = cfg_write(
+        port,
+        "PUT",
+        "?wait=0",
+        &sa,
+        r#"{"patch":{"platform":{"trusted_paths":["extra"]}}}"#,
+    )
+    .await;
+    assert_eq!(st_sp, 202, "{v_sp}");
+    let (st_up, v_up) = cfg_get(port, Some(&user)).await;
+    assert_eq!(st_up, 200, "{v_up}");
+    assert!(
+        v_up["data"]["pending"].get("platform").is_none(),
+        "pending.platform must be stripped for non-superadmin: {v_up}"
+    );
+    let (_, v_psa) = cfg_get(port, Some(&sa)).await;
+    assert_eq!(
+        v_psa["data"]["pending"]["platform"]["trusted_paths"],
+        json!(["extra"]),
+        "superadmin sees pending.platform: {v_psa}"
+    );
+
+    // 场景：在途 staged rollout 存在时 rollback 仍成功（不再被 stage_sections 409 卡死）、
+    // 清 pending 且表回到上一代；previous_doc 轮转。
+    let (st_rb, v_rb) = cfg_write(port, "POST", "?rollback=1", &sa, "").await;
+    assert_eq!(st_rb, 200, "{v_rb}");
+    let (_, v_after_rb) = cfg_get(port, Some(&sa)).await;
+    assert_eq!(
+        v_after_rb["data"]["apply_status"],
+        json!("idle"),
+        "{v_after_rb}"
+    );
+    assert_eq!(
+        v_after_rb["data"]["doc"]["vars"]["MARK"],
+        json!("v1"),
+        "rollback returns to previous doc: {v_after_rb}"
+    );
+    let store = only_js_config_store_connect(&DbBackendRegistry::builtin(), &dsn, &tmp.0).await;
+    let table_doc = store.load_active_doc().await.unwrap().unwrap();
+    assert_eq!(
+        table_doc["vars"]["MARK"],
+        json!("v1"),
+        "rollback writes table back: {table_doc}"
+    );
+    // 场景：POST 触发（空 body）→ reload 审计行（actor=reload_api，sections=applied）
+    let (st_tr, v_tr) = cfg_write(port, "POST", "?force=1", &sa, "").await;
+    assert_eq!(st_tr, 200, "{v_tr}");
+    let (st_a3, v_a3) = cfg_write(port, "GET", "/audit", &sa, "").await;
+    assert_eq!(st_a3, 200, "{v_a3}");
+    let rows3 = v_a3["data"].as_array().expect("audit rows");
+    assert!(
+        rows3
+            .iter()
+            .any(|r| r["action"] == "reload" && r["actor"] == "reload_api"),
+        "POST trigger must leave reload audit row: {rows3:?}"
+    );
+    assert!(
+        rows3.iter().any(|r| r["action"] == "rollback"),
+        "rollback must leave audit row: {rows3:?}"
+    );
 
     // 场景：审计查询门禁 —— 非 superadmin 403（写门禁同源 gate_superadmin）
     let (st_u, v_u) = cfg_write(port, "GET", "/audit", &user, "").await;

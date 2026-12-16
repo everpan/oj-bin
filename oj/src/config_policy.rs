@@ -39,8 +39,8 @@ pub const WRITABLE_SECTIONS: &[&str] = &[
     "db_access",
     "db_client",
     "db_session",
-    // platform 自下一版起转表管理段（用户裁定 2026-12-16）：superadmin 可经表配置在线
-    // 维护特权面拓扑（modules/root/trusted_paths/exec）——LOCAL_ONLY 写门禁对其解除；
+    // platform 为表管理段（用户裁定 2026-12-16）：superadmin 可经表配置在线维护特权面
+    // 拓扑（modules/root/trusted_paths/exec）——LOCAL_ONLY 写门禁对其解除；
     // 形状校验仍在装配期（deny_unknown_fields），坏段 reload 3 连败自动回滚兜底。
     "platform",
     "db_export",
@@ -385,21 +385,16 @@ mod tests {
     #[test]
     fn given_forbidden_section_when_validate_writable_then_rejected() {
         // Given: 本机禁改段、CLI --config 自身段、未知段与合法段
-        for bad in [
-            "platform",
-            "fs",
-            "secrets",
-            "plugins_dir",
-            "mounts",
-            "unknown",
-        ] {
+        for bad in ["fs", "secrets", "plugins_dir", "mounts", "unknown"] {
             assert!(validate_writable_section(bad, Some("db")).is_err(), "{bad}");
         }
         assert!(validate_writable_section("db", Some("db")).is_err());
+        // platform 已转表管理段（用户裁定 2026-12-16）可写，但仍不得作为 --config 自身段
+        assert!(validate_writable_section("platform", Some("platform")).is_err());
 
         // When / Then: 白名单内业务/基础设施段放行
         for ok in [
-            "vars", "auth", "server", "plugins", "tasks", "predict", "vector",
+            "vars", "auth", "server", "plugins", "tasks", "predict", "vector", "platform",
         ] {
             assert!(validate_writable_section(ok, Some("db")).is_ok(), "{ok}");
         }

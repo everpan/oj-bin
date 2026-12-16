@@ -28,7 +28,7 @@ pub struct AuditRow {
     pub patch: Option<Value>,
 }
 /// 仅允许本机 YAML 持有、禁止入库或被表配置改写的段。
-/// `platform` 自下一版起移出本名单、转为常规表管理段（用户裁定 2026-12-16：web 表单
+/// `platform` 已移出本名单、转为常规表管理段（用户裁定 2026-12-16：web 表单
 /// 可增加与修改；特权面拓扑由 superadmin 会话在线维护，首次引导仍由本机 yaml 播种，
 /// 老站点升级由 supervisor 启动期自播种兜底——见 supervisor boot seed_platform_if_absent）。
 pub const LOCAL_ONLY_SECTIONS: &[&str] = &["fs", "secrets", "plugins_dir", "mounts"];
@@ -517,7 +517,9 @@ fn new_rollout_id() -> String {
 fn new_audit_id() -> String {
     static SEQ: AtomicU64 = AtomicU64::new(1);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    format!("ca-{}-{}-{seq}", now_millis(), std::process::id())
+    // pid/seq 定宽零填充：字典序（ORDER BY id DESC）= 时间序，seq 跨位数（9→10）也不会
+    // 让旧行排到新行之前。
+    format!("ca-{}-{:010}-{:010}", now_millis(), std::process::id(), seq)
 }
 
 #[cfg(test)]

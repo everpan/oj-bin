@@ -196,6 +196,11 @@ impl Supervisor {
                     }
                 }
             }
+            // 空 patch 且无在途暂存（纯 force 触发）：无需开 CAS 账——否则
+            // stage_sections 生成空 rollout，commit_rollout 查无行报错 500。
+            if eff_patch.is_empty() {
+                staged_rollout = None;
+            }
             staged_rollout_slot = staged_rollout;
             let dsn_section = self.args.config.as_deref();
             let (cand, cfg) =
@@ -295,13 +300,19 @@ impl Supervisor {
         let new_target = next_cfg.server.effective_worker_processes();
         let rollout_id = if let Some(store) = &self.store {
             // reload 触发（patch 为空）且已有 staged 账 → 沿用既有 rollout_id，
-            // 成功后 commit 清账；否则为本次 patch 新开账。
+            // 成功后 commit 清账；否则为本次 patch 新开账（无待写段则不开账）。
             match staged_rollout_slot.take() {
                 Some(ro) => Some(ro),
-                None => match store.stage_sections(None, &patch, actor).await {
-                    Ok(ro) => Some(ro),
-                    Err(e) => return (409, Value::String(e), None),
-                },
+                None => {
+                    if patch.is_empty() {
+                        None
+                    } else {
+                        match store.stage_sections(None, &patch, actor).await {
+                            Ok(ro) => Some(ro),
+                            Err(e) => return (409, Value::String(e), None),
+                        }
+                    }
+                }
             }
         } else {
             None

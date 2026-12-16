@@ -115,9 +115,12 @@ pub(crate) async fn handle_config(
                 if !is_super && let Some(obj) = v.as_object_mut() {
                     obj.remove("workers");
                     obj.remove("leader_status");
-                    // platform 特权面拓扑（下一版起表管理段）不对非 superadmin 暴露。
-                    if let Some(doc_obj) = obj.get_mut("doc").and_then(|d| d.as_object_mut()) {
-                        doc_obj.remove("platform");
+                    // platform 特权面拓扑（表管理段）不对非 superadmin 暴露——active 与
+                    // pending（暂存态同口径）一并摘除。
+                    for key in ["doc", "pending"] {
+                        if let Some(sec_obj) = obj.get_mut(key).and_then(|d| d.as_object_mut()) {
+                            sec_obj.remove("platform");
+                        }
                     }
                 }
                 return Json(serde_json::json!({"code": 0, "msg": "ok", "data": v}))

@@ -235,45 +235,84 @@ impl Supervisor {
                         None,
                     );
                 };
-                let rollback_from_sha = redacted_sha256(&self.doc);
+                // 回滚前先清掉在途 staged 账：rollback 是「放弃全部未提交改动、回到上一
+                // 代」，in-flight 暂存（如 ?wait=0 后）若不清，stage_sections 会恒 409
+                // 且 pending 残留让 GET 与表状态分叉。
+                let from_doc = self.doc.clone();
+                let rollback_from_sha = redacted_sha256(&from_doc);
                 let prev_cfg =
                     match cfg_from_doc(&prev, &self.config_dir, &self.args, self.dsn_mode) {
                         Ok(v) => v,
                         Err((c, m)) => return (c, Value::String(m), None),
                     };
+                let mut patch: Vec<(String, Option<Value>)> = Vec::new();
+                if let (Some(cur), Some(prev_obj)) = (from_doc.as_object(), prev.as_object()) {
+                    for (sec, v) in prev_obj {
+                        patch.push((sec.clone(), Some(v.clone())));
+                    }
+                    for (sec, _) in cur {
+                        if !prev_obj.contains_key(sec) {
+                            patch.push((sec.clone(), None));
+                        }
+                    }
+                }
+                // 回写 DSN 表（评审 #5：仅内存回滚会使 value_json 仍是旧值，
+                // supervisor 重启"复活"已回滚的配置，GET 与表分叉）。写表失败必须显式
+                // 报错（不能 200 撒谎让内存/表分叉），并因此不落审计行、不换代。
+                if let Some(store) = &self.store {
+                    if let Err(e) = store.revert_pending().await {
+                        return (500, Value::String(e), None);
+                    }
+                    if !patch.is_empty() {
+                        let ro = match store.stage_sections(None, &patch, "rollback").await {
+                            Ok(ro) => ro,
+                            Err(e) => return (500, Value::String(e), None),
+                        };
+                        if let Err(e) = store.commit_rollout(&ro).await {
+                            return (500, Value::String(e), None);
+                        }
+                    }
+                }
                 let target = self.target_workers;
                 let held = match self
                     .roll_slots(&prev, &prev_cfg, target, caller, events_tx, events)
                     .await
                 {
                     Ok(v) => v,
-                    Err(e) => return (500, Value::String(e), None),
-                };
-                self.doc = prev;
-                self.cfg = prev_cfg;
-                self.reload_generation += 1;
-                // 回写 DSN 表（评审 #5：仅内存回滚会使 value_json 仍是旧值，
-                // supervisor 重启"复活"已回滚的配置，GET 与表分叉）。
-                if let Some(store) = &self.store {
-                    let mut patch: Vec<(String, Option<Value>)> = Vec::new();
-                    let cur_obj = self.previous_doc.as_ref().and_then(Value::as_object);
-                    if let (Some(cur), Some(prev_obj)) = (cur_obj, self.doc.as_object()) {
-                        for (sec, v) in prev_obj {
-                            patch.push((sec.clone(), Some(v.clone())));
-                        }
-                        for (sec, _) in cur {
-                            if !prev_obj.contains_key(sec) {
-                                patch.push((sec.clone(), None));
+                    Err(e) => {
+                        // 表已写到 prev，而 roll_slots 内部已把槽回滚到 from_doc：
+                        // 补写表回 from_doc（best-effort），避免表/内存分叉。
+                        if let Some(store) = &self.store
+                            && let Some(cur_obj) = from_doc.as_object()
+                        {
+                            let back: Vec<(String, Option<Value>)> = cur_obj
+                                .iter()
+                                .map(|(k, v)| (k.clone(), Some(v.clone())))
+                                .collect();
+                            let _ = store.revert_pending().await;
+                            match store.stage_sections(None, &back, "rollback").await {
+                                Ok(ro) => {
+                                    if let Err(e2) = store.commit_rollout(&ro).await {
+                                        tracing::error!(
+                                            "rollback failure-path table restore commit failed: {e2}"
+                                        );
+                                    }
+                                }
+                                Err(e2) => tracing::error!(
+                                    "rollback failure-path table restore stage failed: {e2}"
+                                ),
                             }
                         }
+                        return (500, Value::String(e), None);
                     }
+                };
+                self.doc = prev.clone();
+                self.cfg = prev_cfg;
+                self.reload_generation += 1;
+                // previous_doc 轮转：回滚源成为新的「上一代」，支持连续 rollback 往返。
+                self.previous_doc = Some(from_doc);
+                if self.store.is_some() {
                     let sections: Vec<String> = patch.iter().map(|(s, _)| s.clone()).collect();
-                    if !patch.is_empty()
-                        && let Ok(ro) = store.stage_sections(None, &patch, "rollback").await
-                        && let Err(e) = store.commit_rollout(&ro).await
-                    {
-                        return (500, Value::String(e), held);
-                    }
                     self.record_audit(crate::config_store::AuditRow {
                         actor,
                         action: "rollback".into(),

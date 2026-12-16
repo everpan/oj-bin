@@ -6291,8 +6291,9 @@ curl -H "Authorization: Bearer $SA" \
 ./bin/oj config export --dsn "mysql://user:pw@host:3306/oj" --include-pending -o backup.json
 ```
 
-**验收点**：PUT 回包 `restart_pending` 含 `platform`/`fs` 时这两段**不**随换代生效
-（supervisor 重启才生效）；换代期间连续请求零失败、进程数 ≤ `worker_processes+1`；
+**验收点**：PUT 回包 `restart_pending` 含 `fs` 时该段**不**随换代生效（supervisor 重启才
+生效）；`platform` 为表管理段，superadmin PUT 修改随滚动换代生效（坏段由装配期形状校验
+回滚兜底）；换代期间连续请求零失败、进程数 ≤ `worker_processes+1`；
 `GET` 对密钥类字段恒 `******`；普通用户 `GET` 无 `workers`/`leader_status` 键
 （v0.2.3 元数据读门禁，仅 superadmin 可见）；写后 `audit` 流水立即可查到对应
 `action` 行、`generation` 与 GET 回包一致。

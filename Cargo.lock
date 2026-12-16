@@ -4316,7 +4316,7 @@ dependencies = [
 
 [[package]]
 name = "oj"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "async-trait",
  "axum",
@@ -4354,7 +4354,7 @@ dependencies = [
 
 [[package]]
 name = "oj-auth"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "jsonwebtoken 9.3.1",
  "oj-plugin-ffi",

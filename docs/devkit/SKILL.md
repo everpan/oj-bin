@@ -107,12 +107,15 @@ oj（only-js）是一个低代码后端框架：你用 JS/TS 写 handler，框�
   `anonymous_paths` 也在该端点 401（端点自身门禁优先）；`?wait=0` 只暂存（202），
   换代要再 POST 触发。
 - **v0.2.3 `_system/config` 读门禁与审计**：普通认证用户 `GET` 响应**没有** `workers`/
-  `leader_status` 键（进程拓扑仅 `superadmin`，字段省略非 403——页面只读视图取
-  `doc`/`generation` 不受影响）；配置改动溯源用 `GET /_system/config/audit`（superadmin，
-  `?limit=N`）——写动词/暂存/revert/rollback/触发/`oj config init` 导入全落服务端流水
-  （`actor` = JWT `sub`，回环豁免记 `loopback`），页面侧 `system/config-audit` 只是老站点
-  兼容层；审计 `patch` 落库已脱敏、`sha256` 与 GET 同口径可直接对账；**SQL 直写
-  `_oj_config` 表不产生流水**（绕开 oj 的路径审计不到，属部署纪律）。
+  `leader_status` 键，`doc.platform` 与 `pending.platform` 也一并省略（进程拓扑/特权面
+  仅 `superadmin`，字段省略非 403——页面只读视图取 `doc`/`generation` 不受影响）；
+  `platform` 段已转表管理段（superadmin PUT 可在线改、随换代生效），`fs` 仍本机禁改；
+  配置改动溯源用 `GET /_system/config/audit`（superadmin，`?limit=N`）——写动词/暂存/
+  revert/rollback/触发（含 POST 与 JS `server.reloadConfig`）/`oj config init` 导入全落
+  服务端流水（`actor` = JWT `sub`，回环豁免记 `loopback`，JS/触发记 `reload_api`），
+  页面侧 `system/config-audit` 只是老站点兼容层；审计 `patch` 落库已脱敏、`sha256` 与
+  GET 同口径可直接对账；**SQL 直写 `_oj_config` 表不产生流水**（绕开 oj 的路径审计不到，
+  属部署纪律）。
 
 
 | 症状 | 原因 |

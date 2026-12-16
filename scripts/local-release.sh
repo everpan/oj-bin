@@ -10,7 +10,8 @@ set -euo pipefail
 #   x86_64-pc-windows-msvc      cargo-xwin 交叉（clang-cl + xwin SDK）；smoke/plugins.lock/
 #                               测试本地无运行面，显式跳过留痕，CI 腿兜底
 #
-# 分步缓存（L0 工具链 → L1 registry → L2 jdbc jar → L3 三腿编译 → L4 打包 → L5 发布）：
+# 分步缓存（L0 工具链 → L1 registry → L2 jdbc jar[宿主机 gradlew shadowJar，三腿复用] →
+# L3 三腿编译 → L4 打包 → L5 发布）：
 #   L3 跳过判据 = .oj-release-cache/<triple>.key 记 `rustc-hash:lock-sha`，与现值一致且
 #   目标独有插件产物在 → 整腿编译跳过（deploy.sh 内的 xtask build 仍会执行：编译 no-op、
 #   只做归置拷贝，顺带恢复 bin/ 里可能被上一腿覆盖的主程序）。
@@ -133,6 +134,7 @@ stage "preflight（工具链逐项校验）"
 command -v rustc >/dev/null  || die "缺 rustc"
 command -v container >/dev/null || die "缺 container CLI（Apple container）"
 command -v java >/dev/null   || die "缺 JDK（jdbc 桥 jar 需要）"
+[[ -f java/jdbc-bridge/gradlew ]] || die "缺 java/jdbc-bridge/gradlew（L2 jdbc 桥 jar 构建入口）"
 command -v npm >/dev/null    || die "缺 npm"
 bsdtar --version >/dev/null 2>&1 || die "缺 bsdtar"
 need_win=0; need_linux=0
@@ -152,6 +154,17 @@ stage_done
 
 stage "L1 cargo fetch（registry 共享缓存）"
 cargo fetch --locked
+stage_done
+
+# L2：jdbc 桥 jar 一次构建、三腿复用（xtask stage_jdbc_bridge 需要
+# java/jdbc-bridge/build/libs/oj-jdbc-bridge.jar；与 CI release.yml 同款 gradlew
+# shadowJar）。jar 缺失时才重建——容器内 linux 腿无 JDK，依赖此处宿主机预产。
+stage "L2 jdbc 桥 jar（gradlew --no-daemon shadowJar）"
+JDBC_JAR="java/jdbc-bridge/build/libs/oj-jdbc-bridge.jar"
+if [[ ! -f "$JDBC_JAR" || $FORCE_BUILD == 1 ]]; then
+  (cd java/jdbc-bridge && ./gradlew --no-daemon shadowJar)
+fi
+[[ -f "$JDBC_JAR" ]] || die "L2 jdbc 桥 jar 未产出：$JDBC_JAR"
 stage_done
 
 for t in "${TRIPLES[@]}"; do

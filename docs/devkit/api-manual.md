@@ -3741,7 +3741,7 @@ mounts:
 
 | 动词 | 语义 | 成功 | 失败 |
 |---|---|---|---|
-| `GET` | 脱敏 `doc` + 元数据（`sha256`/`apply_status`/`generation`/`workers[]`/`leader_status`）。**v0.2.3 元数据读门禁**：`workers[]`（含 pid）/`leader_status` 仅 `superadmin` 可见——普通认证用户**字段省略**（`doc`/`pending`/`sha256`/`generation` 保留，只读视图不受影响） | 200 | 匿名 401（即使命中 `anonymous_paths`）；非回环且无 `auth:` 403 |
+| `GET` | 脱敏 `doc` + 元数据（`sha256`/`apply_status`/`generation`/`workers[]`/`leader_status`）。**v0.2.3 元数据读门禁**：`workers[]`（含 pid）/`leader_status` 与 `platform` 段（`doc.platform` 与暂存态 `pending.platform`）仅 `superadmin` 可见——普通认证用户**字段省略**（`doc`（脱敏）/ `pending`（脱敏）/ `sha256`/`generation` 保留，只读视图不受影响） | 200 | 匿名 401（即使命中 `anonymous_paths`）；非回环且无 `auth:` 403 |
 | `PUT` | `{"patch": {段: 值\|null}}` 或整份**脱敏 doc 回写**（`******` 占位按 masked 路径自动还原为库存原值） | 200（同步换代完成）/ `202` + `rollout_id`（`?wait=0` 仅暂存） | 匿名 401；无 `superadmin` 角色 403；YAML 模式恒 409；body 非 doc/patch 400 |
 | `DELETE ?section=<名>` | 段置空墓碑（等同 patch 值 `null`） | 200 | `auth`/`db`/`server` 保护段缺 `&confirm=reset-<名>` → 400 |
 | `POST ?revert=1` | 清除未提交暂存 | 200 | — |
@@ -3751,9 +3751,12 @@ mounts:
 
 **服务端审计（v0.2.3）**：全部写动词（PUT/DELETE/`?wait=0` 暂存/revert/rollback/POST 触发）
 成功后由 supervisor 落一行审计，操作者 `actor` 取 JWT `sub`（`<verb>:<sub>`；回环豁免记
-`loopback`）——**CLI（`oj config init` 导入记 `import` 行）、curl 直调不再绕过留痕**；
-`oj config export` 只读不记。仅 **SQL 直写** `_oj_config` 表无法审计（绕开了 oj，属部署纪律）。
-页面侧 `system/config-audit` 保留为老站点兼容层，服务端端点可用时优先。
+`loopback`；POST 触发与 JS `server.reloadConfig` 走同一 `reload` 路径，记 `reload_api`，
+其 `sections` 为本次 `applied` 清单）——**CLI（`oj config init` 导入记 `import` 行）、
+curl 直调不再绕过留痕**；`oj config export` 只读不记。仅 **SQL 直写** `_oj_config` 表无法
+审计（绕开了 oj，属部署纪律）。rollback 先清在途 staged 账再写表回滚（表/内存同步、不
+撒谎 200），且 `previous_doc` 轮转以支持连续回滚。页面侧 `system/config-audit` 保留为
+老站点兼容层，服务端端点可用时优先。
 
 **写门禁**：`auth:` 已配 → 必须验签通过且 `roles` 含 `superadmin`（匿名 401、普通用户
 403，先于任何写副作用）；未配 `auth:` → 仅回环可写（运维自举）。**角色契约（v0.2.2 显性化）**：
@@ -3762,13 +3765,17 @@ mounts:
 不进 payload」口径签发的生态方将**恒 403**，且 403 文案自带自诊线索：
 `role superadmin required (token payload roles=[...], expected ["superadmin"] in JWT payload; sign via jwt.sign roles)`。
 （角色撤销即时性 = access token TTL；更细的动态判权请在业务 handler 内自行查库。）
-**冻结契约**：`platform`/`fs` 段变更只报 `restart_pending` 且**不随换代生效**（自提权封堵）——
-supervisor 重启后才生效；其余 `restart_pending` 段（vars/db/…）随滚动换代生效。
+**特权面段语义（v0.2.3 起分化）**：`platform` 已转为**表管理段**——superadmin 可经
+`PUT {base}/_system/config` 在线维护特权面拓扑（modules/root/trusted_paths/exec），修改
+**随滚动换代生效**（非 superadmin 的 GET 摘除 `doc.platform`/`pending.platform`，坏段由
+装配期形状校验 + reload 3 连败自动回滚兜底）；`fs` 仍为 LOCAL_ONLY 本机禁改段——YAML
+修改只报 `restart_pending` 且**不随换代生效**，supervisor 重启后才生效。YAML 热更模式下
+`platform` 变更仍按受保护特权段对待（不随换代生效），表配置修改走 DSN 表管理路径生效。
 `oj config init --dsn <DSN> [--from config.yaml] [--dry-run]` 离线初始化配置表
 （无 `--from` 用内置最小配置，无需额外文件）；`oj config export --dsn <DSN>
 [--include-pending] [-o file]` 导出。
 
-**代际与可观测**：`GET {base}/_system/config` 返回 `{config_path, sha256, loaded_at, generation, modules}`（`modules` v0.1.122 起；`loaded_at` 为数值 epoch 秒，v0.1.127 起由字符串改为数值——按字符串解析该字段的消费方需适配；YAML 模式摘要；**DSN 模式**则返回 `{doc, pending, sha256, apply_status, generation, dsn_mode, …}`，`workers[]`/`leader_status`/`platform` 仅 superadmin——见上表 v0.2.3 门禁；**`platform`（下一版起转表管理段）**：`doc.platform` 逐字段展示/可写（superadmin PUT 维护特权面拓扑，非 superadmin doc 内该段省略；upgrade 站点由 supervisor 启动期自本机 config.yaml 播种基线，表值优先））；`GET {base}/_system/health` 返回 `{status:"OK", generation, config_path, cfg_sha256, loaded_at, config_age_secs, uptime_secs, pid, cpus, modules}`（诊断字段：进程/运行时信息 + 热更代际指纹，均为低敏无凭据；首次启动 `cfg_sha256` 为空，首次热更后填入；旧路径 `{base}/health` 仍可用，但会告警建议改用 `_system/health`）。**v0.2.3 `config_path` 打码**：`-c` 为 DB DSN 时，`config_path` 恒为 `scheme://user:******@host/…` 形态（health 端点匿名可访问，绝不回显明文口令；YAML 路径原样）。
+**代际与可观测**：`GET {base}/_system/config` 返回 `{config_path, sha256, loaded_at, generation, modules}`（`modules` v0.1.122 起；`loaded_at` 为数值 epoch 秒，v0.1.127 起由字符串改为数值——按字符串解析该字段的消费方需适配；YAML 模式摘要；**DSN 模式**则返回 `{doc, pending, sha256, apply_status, generation, dsn_mode, …}`，`workers[]`/`leader_status`/`platform` 仅 superadmin——见上表 v0.2.3 门禁；**`platform`（表管理段）**：`doc.platform` 逐字段展示/可写（superadmin PUT 维护特权面拓扑，非 superadmin 的 `doc` 与暂存态 `pending` 内该段省略；upgrade 站点由 supervisor 启动期自本机 config.yaml 播种基线，表值优先；写表失败只打 error 日志且不把表里没有的段塞进运行时 doc））；`GET {base}/_system/health` 返回 `{status:"OK", generation, config_path, cfg_sha256, loaded_at, config_age_secs, uptime_secs, pid, cpus, modules}`（诊断字段：进程/运行时信息 + 热更代际指纹，均为低敏无凭据；首次启动 `cfg_sha256` 为空，首次热更后填入；旧路径 `{base}/health` 仍可用，但会告警建议改用 `_system/health`）。**v0.2.3 `config_path` 打码**：`-c` 为 DB DSN 时，`config_path` 恒为 `scheme://user:******@host/…` 形态（health 端点匿名可访问，绝不回显明文口令；YAML 路径原样）。
 
 **限制（v1 边界）**：
 - 热更**复用首代已建立的连接池与插件后端**——不重建后端、不二次 `init` 插件、迁移强制 `verify`-only（dev 默认 `auto` 会打生产库，故热更路径强制 `verify`）、不重放 seed。需要新后端/新迁移的改动请走 `restart_pending` 提示并**重启进程**。
@@ -4743,8 +4750,8 @@ await db.query("select id from account where id = " + id, []);   // 禁止
 | npm 依赖不打包进 tgz | 发布物需自带 `node_modules/` |
 | 旧版本目录不自动回收 | 锁不指向即为死数据，手工删 |
 | 端口 <1024（如 778）属特权端口 | 需 root 才能 bind，用 ≥1024（默认 `9778`） |
-| `_system/config` 审计只覆盖 oj 通道的写动词（v0.2.3） | PUT/DELETE/暂存/revert/rollback/触发与 `oj config init` 导入均落 `_oj_config_audit` 服务端流水；**SQL 直写配置表不产生流水**（绕开 oj 的路径审计不到——表级写权限只给 oj 服务账号，属部署纪律）；审计 `patch` 已脱敏（无明文密钥），需要明文取证走库表 `value_json` 侧的 DB 备份链路 |
-| `_system/config` 元数据读门禁（v0.2.3） | `workers[]`（含 pid）/`leader_status` 仅 `superadmin`；普通认证用户**字段省略**（非 403）——只读 `doc`/`generation` 的消费方无感，按字段存在性判断拓扑的脚本须用 superadmin 凭据 |
+| `_system/config` 审计只覆盖 oj 通道的写动词（v0.2.3） | PUT/DELETE/暂存/revert/rollback/触发（含 POST 与 JS `server.reloadConfig`，记 `reload` 行）与 `oj config init` 导入均落 `_oj_config_audit` 服务端流水；**SQL 直写配置表不产生流水**（绕开 oj 的路径审计不到——表级写权限只给 oj 服务账号，属部署纪律）；审计 `patch` 已脱敏（无明文密钥），需要明文取证走库表 `value_json` 侧的 DB 备份链路 |
+| `_system/config` 元数据读门禁（v0.2.3） | `workers[]`（含 pid）/`leader_status` 与 `platform` 段（`doc.platform`/`pending.platform`）仅 `superadmin`；普通认证用户**字段省略**（非 403）——只读 `doc`/`generation` 的消费方无感，按字段存在性判断拓扑的脚本须用 superadmin 凭据 |
 | `config_path` 回显对 `-c DSN` 恒打码（v0.2.3） | `GET {base}/_system/health`（匿名可访问）与 `GET {base}/_system/config` 摘要回显的 `config_path` 对 DSN 形参数恒为 `scheme://user:******@host/…`——按它定位配置文件的运维路径请改用 YAML 模式或部署清单 |
 | `.tsx` / `.mts` 不转译 | 直通 V8；统一用 `.ts` |
 | 本地导入目标必须是 `.ts` | `./x.js`、`./d.json` 在产物里没有对应文件（只转译 `.ts`）→ `oj build` 直接失败 |

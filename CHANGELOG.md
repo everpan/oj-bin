@@ -16,7 +16,7 @@
 
 详见 `docs/devkit/README.md`「版本同步要求」。
 
-## 下一版（未发布）
+## v0.2.4
 
 - **`platform` 段转表管理（用户裁定 2026-12-16：web 表单可增加与修改；LOCAL_ONLY 写门禁
   对其解除）**：自 `LOCAL_ONLY_SECTIONS` 移出、加入 `WRITABLE_SECTIONS`——superadmin 可经
@@ -27,6 +27,25 @@
   supervisor 启动期检测「表缺段且本机 config.yaml 有」即自播种基线
   （`seed_section_if_absent`，表值优先绝不覆盖），特权面不随升级静默失效。
   首次引导语义不变（空表 import 本就含 platform，不再剥除）。
+  **同版修复（自 v0.2.2 起问题清单，2026-12-16）**：
+  - `platform` 写白名单单测同步（测试原仍把 platform 当禁改段，改列白名单并补
+    `--config` 自身段拒写断言）。
+  - POST 触发 / JS `server.reloadConfig` 改经与 `ConfigOp::Apply` 同一路径，补上
+    `reload` 审计落痕（此前直调 `apply_patch` 绕过审计，`reload` action 成死代码）。
+  - rollback 回写 DSN 表不再吞 `stage_sections` 错误：先清 pending、写表失败显式
+    报错不落审计不换代；`previous_doc` 轮转支持连续往返；在途 staged rollout 下
+    rollback 成功（表/内存一致）。
+  - 非 superadmin GET 同时摘除 `pending.platform`（此前只摘 `doc.platform`）。
+  - `new_audit_id` 的 pid/seq 定宽零填充，字典序恒等于时间序（跨位数不再乱序）。
+  - supervisor 启动期 platform 播种失败只打 error 日志、不再把表里不存在的段塞进
+    运行时 doc（避免内存/表分叉）。
+  - `apply_patch` 纯 force 触发（空 patch 且无在途暂存）不再空开 CAS rollout 账
+    （此前 `stage_sections` 产空 rollout → `commit_rollout` 查无行报 500，POST 触发
+    恢复可用）。
+  - `plugins/oj-auth` 升 0.1.2（v0.2.2 `Claims.roles: #[serde(default)]` 后补版本）。
+  - `scripts/local-release.sh` 补 L2 jdbc 桥 jar 构建段（宿主持有 gradlew shadowJar，
+    三腿复用）；devkit 文档中 `platform` 契约/读门禁/审计文案与 `CHANGELOG` 矛盾句同步
+    纠正。
 
 ## v0.2.3
 
@@ -101,8 +120,7 @@ stage/revert 留痕、非 superadmin 审计 403、GET 元数据省略）；`conf
   scenarios 场景 95 + SKILL 陷阱速查）。门禁语义不放宽（运维铸签入口为押后项）。
   **行为修正**：守卫侧（oj-auth 与 core crypto 同形）`roles` 缺省 `[]`——生态方用
   第三方 JWT 库签发、payload **缺** `roles` 键的 token 从误导性 401 改为 403 + 自诊
-  文案（与 `roles:[]` 同口径；`[]` 仍非 superadmin，安全面不变）。文档同步纠正：
-  普通 `POST`（空 body 触发）仅要求验签通过，不在 superadmin 写门禁内（v1 既有语义）。
+  文案（与 `roles:[]` 同口径；`[]` 仍非 superadmin，安全面不变）。
 - 补员重试穷尽退出前执行 `shutdown_all` 清场——此前带着仍持共享监听口的存活 worker
   退出，systemd/auto-restart 下一次起站 bind 失败 → 重启循环；任何停机分支均有
   原因行（`oj: supervisor exiting: …`）。

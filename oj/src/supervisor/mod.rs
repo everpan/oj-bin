@@ -208,9 +208,11 @@ impl Supervisor {
                         imported.top
                     }
                 };
-                // platform 转表管理段（下一版）升级兜底：升级前导入的表无 platform
+                // platform 转表管理段升级兜底：升级前导入的表无 platform
                 // （旧版 LOCAL_ONLY 剥除），本机 yaml 有则播种一份基线——表值优先
-                // （已存在即 no-op），保证特权面不随升级静默失效；运行时 doc 同步补上。
+                // （已存在即 no-op），保证特权面不随升级静默失效；运行时 doc 仅在
+                // 播种/表已有该段时同步补上（写表失败绝不把表里没有的段塞进内存 doc，
+                // 避免内存与表分叉）。
                 if !doc.as_object().is_some_and(|o| o.contains_key("platform")) {
                     let default_yaml = config_dir.join("config.yaml");
                     let local = std::fs::read_to_string(&default_yaml)
@@ -226,11 +228,30 @@ impl Supervisor {
                                 eprintln!(
                                     "oj: seeded platform section from local config.yaml (upgrade path)"
                                 );
+                                if let Some(obj) = doc.as_object_mut() {
+                                    obj.insert("platform".to_string(), p);
+                                }
                             }
-                            _ => {}
-                        }
-                        if let Some(obj) = doc.as_object_mut() {
-                            obj.insert("platform".to_string(), p);
+                            Ok(false) => {
+                                // 表里已有 platform（并发导入/其他实例已播种）：以表为准。
+                                match store.snapshot().await {
+                                    Ok(snap) => {
+                                        if let Some(existing) = snap.active.get("platform").cloned()
+                                            && let Some(obj) = doc.as_object_mut()
+                                        {
+                                            obj.insert("platform".to_string(), existing);
+                                        }
+                                    }
+                                    Err(e) => tracing::error!(
+                                        "platform boot-seed: re-read table failed: {e}"
+                                    ),
+                                }
+                            }
+                            Err(e) => {
+                                tracing::error!(
+                                    "platform boot-seed failed (table unchanged, platform omitted from runtime doc): {e}"
+                                );
+                            }
                         }
                     }
                 }
@@ -673,10 +694,23 @@ pub async fn run(args: ServeArgs) -> Result<(), String> {
                     force,
                     writer,
                 }) => {
+                    // 与 ConfigOp::Apply 同一路径：POST 触发 / JS server.reloadConfig
+                    // 也落 `reload` 审计流水（此前直调 apply_patch 绕过落痕）。
                     let (status, body, held) = sup
-                        .apply_patch(patch, &actor, Some((slot, pid)), force, &tx, &mut rx)
+                        .handle_config_op(
+                            serve::reload::ConfigOp::Apply {
+                                patch,
+                                actor,
+                                force,
+                                wait: true,
+                            },
+                            Some((slot, pid)),
+                            &tx,
+                            &mut rx,
+                        )
                         .await;
-                    // 先回写 ApplyResp 并 flush，再排空调用方旧槽，避免 HTTP 响应被 Drain 截断。
+                    // ApplyResp 的 body 即以 applied/restart_pending/kept_listener/generation
+                    // （unchanged 另附）为准，与 ConfigOp 响应同形——worker 侧按此解码。
                     let _ = write_frame(
                         &mut *writer.lock().await,
                         &SupToWorker::ApplyResp {
@@ -686,6 +720,7 @@ pub async fn run(args: ServeArgs) -> Result<(), String> {
                         },
                     )
                     .await;
+                    // 先回写 ApplyResp 并 flush，再排空调用方旧槽，避免 HTTP 响应被 Drain 截断。
                     if let Some(c) = held {
                         let timeout = Duration::from_secs(sup.cfg.server.drain_timeout);
                         sup.wait_drain(c, timeout, &mut rx).await;

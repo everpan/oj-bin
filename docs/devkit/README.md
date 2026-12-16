@@ -771,3 +771,9 @@ v0.1.52 为评审修复版（无新 API）：`ws.broadcast` 收二进制（与 `
 > 字段省略），v0.2 已知限制全表补三行（审计覆盖面 / 元数据读门禁 / `config_path` DSN
 > 回显打码）；`scenarios.md` 场景 95 补审计查询 curl 步骤与验收点；`SKILL.md` 陷阱速查
 > 新增 v0.2.3 条目（读门禁字段省略形态、审计溯源入口、页面侧 config-audit 降级兼容层）。
+>
+> v0.2.4 同步记录：`api-manual.md` `platform` 转表管理段（doc 与
+> 暂存态 pending 对非 superadmin 均省略；PUT 可写、随换代生效；`fs` 仍本机禁改）、
+> POST 触发/JS `server.reloadConfig` 审计记 `reload_api` `reload` 行、rollback 清
+> pending 与写表失败报错语义；`scenarios.md` 场景 95 验收点按 platform/fs 分化改写；
+> `SKILL.md` v0.2.3 读门禁与审计条目同步。
