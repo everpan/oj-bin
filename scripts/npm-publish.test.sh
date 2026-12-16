@@ -68,17 +68,32 @@ fi
 grep -q "不一致" "$TMP/err3" || { echo "FAIL: 版本门禁文案缺失"; cat "$TMP/err3"; exit 1; }
 echo "case 3 OK"
 
-echo "== case 4: OIDC 预检（无 GitHub OIDC 环境 → 必须 fail）=="
-# 官方要求：Trusted Publishing 只在 GitHub 托管 runner + id-token: write 下成立。
-# 缺 id-token 权限时 runner 不注入这两个变量——必须在动装配之前就死，而不是等 npm publish 401。
-if env -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN \
-     DIST_DIR="$TMP/dist" STAGE_DIR="$TMP/stage4" DRY_RUN=1 \
-     bash scripts/npm-publish.sh "v${VER}" 2>"$TMP/err4"; then
-  echo "FAIL: 缺 OIDC 环境未被拦下"; exit 1
+echo "== case 4: local 模式 dry-run（无 OIDC 环境 → 走 local 装配）=="
+# 双模式（2026-12-16）：OIDC 环境在 → 严格 OIDC-only；不在（本地发行）→ local 模式。
+# dry-run 下 local 模式跳过 whoami，装配照常——与 case 1 同断言面。
+# 用只含 gnu 产物的干净 dist（case 2 往 $TMP/dist 塞了 musl，会被 triple 门禁拦下）
+mkdir -p "$TMP/dist4"; cp "$TMP/dist/oj-v${VER}-${T}.tar.gz" "$TMP/dist4/"
+if ! env -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN \
+     DIST_DIR="$TMP/dist4" STAGE_DIR="$TMP/stage4" DRY_RUN=1 \
+     bash scripts/npm-publish.sh "v${VER}" >"$TMP/out4" 2>&1; then
+  echo "FAIL: local 模式 dry-run 应通过"; cat "$TMP/out4"; exit 1
 fi
-grep -q "未检测到 GitHub OIDC 环境" "$TMP/err4" || { echo "FAIL: OIDC 门禁文案缺失"; cat "$TMP/err4"; exit 1; }
-[[ ! -d "$TMP/stage4" ]] || { echo "FAIL: OIDC 门禁应在装配前拦下（stage4 不该产生）"; exit 1; }
+grep -q "local auth: skip npm whoami" "$TMP/out4" || { echo "FAIL: local 模式标记缺失"; cat "$TMP/out4"; exit 1; }
+[[ -f "$TMP/stage4/oj-$T/package.json" ]] || { echo "FAIL: local 模式装配缺失"; exit 1; }
 echo "case 4 OK"
+
+echo "== case 4b: local 模式真实发布未登录 → 必须 fail =="
+# 非 dry-run 且 npm whoami 失败（无凭据）→ 预检拦下，不进装配。
+mkdir -p "$TMP/bin-nologin"
+printf '#!/bin/sh\n[ "$1" = "-v" ] && echo 11.6.0 && exit 0\nexit 1\n' > "$TMP/bin-nologin/npm"
+chmod +x "$TMP/bin-nologin/npm"
+if env -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN \
+     PATH="$TMP/bin-nologin:$PATH" DIST_DIR="$TMP/dist7" STAGE_DIR="$TMP/stage4b" \
+     bash scripts/npm-publish.sh "v${VER}" 2>"$TMP/err4b"; then
+  echo "FAIL: local 未登录未被拦下"; exit 1
+fi
+grep -q "npm 未登录" "$TMP/err4b" || { echo "FAIL: 未登录文案缺失"; cat "$TMP/err4b"; exit 1; }
+echo "case 4b OK"
 
 echo "== case 5: 长期 token 拒绝（NODE_AUTH_TOKEN 存在 → 必须 fail）=="
 # npm CLI 在 OIDC 失败时会静默回退到 token，那样配错永远发现不了 → 直接拒绝。

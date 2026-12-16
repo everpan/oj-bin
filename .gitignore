@@ -24,3 +24,7 @@ secrets-private.pem
 
 # 静态压缩缓存目录（默认 <config_dir>/compress-cache，派生数据可整删）。
 compress-cache/
+
+# local-release（docs/2026-12-16-local-release-design.md）
+.oj-release-cache/
+target-linux/

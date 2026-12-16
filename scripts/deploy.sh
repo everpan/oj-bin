@@ -41,12 +41,26 @@ fi
 
 # 先整体取出再解析，不走管道：awk 提前 exit 会关掉管道写端，rustc 收到 SIGPIPE
 # 而死（141），在 `set -o pipefail` 下会让整条赋值失败、脚本静默退出。
+# OJ_RELEASE_TRIPLE：本地交叉打包覆盖（spec docs/2026-12-16-local-release-design.md §4.2，
+# 如 windows 腿在 mac 上经 cargo-xwin 交叉后打包）；未设时仍取 host triple，CI 行为不变。
 RUSTC_INFO="$(rustc -vV)"
-TRIPLE="$(awk '/^host: /{ print $2; exit }' <<<"$RUSTC_INFO")"
+TRIPLE="${OJ_RELEASE_TRIPLE:-$(awk '/^host: /{ print $2; exit }' <<<"$RUSTC_INFO")}"
 if [[ -z "$TRIPLE" ]]; then
-  echo "Error: 无法从 rustc -vV 解析 host triple" >&2
+  echo "Error: 无法解析 triple（rustc -vV / OJ_RELEASE_TRIPLE）" >&2
   exit 1
 fi
+if [[ "$TRIPLE" != "$(awk '/^host: /{ print $2; exit }' <<<"$RUSTC_INFO")" ]]; then
+  # 覆盖 triple ≠ host：转发给 xtask（产物按 target triple 命名/归置），并在无对应
+  # 运行面（如 mac 上产 windows zip）时允许显式跳过 smoke 门禁——该门禁由能运行产物
+  # 的平台腿（CI）兜底。
+  export OJ_XTASK_TARGET="$TRIPLE"
+fi
+
+# 主程序后缀按目标 triple（交叉打包 windows 时为 .exe）。
+EXE_SUFFIX=""
+case "$TRIPLE" in
+  *windows*) EXE_SUFFIX=".exe" ;;
+esac
 
 PACKAGE_NAME="oj-v${VERSION}-${TRIPLE}"
 TEMP_DIR="${DIST_DIR}/${PACKAGE_NAME}"
@@ -68,7 +82,7 @@ echo "Building release (oj + plugins + devkit) into bin/ ..."
 cargo xtask build
 
 # 校验产物
-BIN="${PROJECT_ROOT}/bin/${BINARY_NAME}"
+BIN="${PROJECT_ROOT}/bin/${BINARY_NAME}${EXE_SUFFIX}"
 if [[ ! -x "$BIN" ]]; then
   echo "Error: 主程序缺失或不可执行：${BIN}" >&2
   exit 1
@@ -87,10 +101,10 @@ if [[ ! -f "${DEVKIT}/api-manual.md" || ! -f "${DEVKIT}/global.d.ts" ]]; then
   exit 1
 fi
 
-# 装配：oj + plugins/<triple>/ + devkit/
+# 装配：oj[.exe] + plugins/<triple>/ + devkit/
 mkdir -p "${TEMP_DIR}/plugins" "${TEMP_DIR}/devkit"
-cp "${BIN}" "${TEMP_DIR}/${BINARY_NAME}"
-chmod +x "${TEMP_DIR}/${BINARY_NAME}"
+cp "${BIN}" "${TEMP_DIR}/${BINARY_NAME}${EXE_SUFFIX}"
+chmod +x "${TEMP_DIR}/${BINARY_NAME}${EXE_SUFFIX}"
 # 目标目录先建好再 cp -R：BSD cp 与 GNU cp 在「目标已存在」时都会落到
 # 目标/<源基名>，行为一致；反过来（目标不存在）两者语义会分叉。
 cp -R "${TRIPLE_DIR}" "${TEMP_DIR}/plugins/"
@@ -179,16 +193,29 @@ fi
 # 发布门禁（v0.1.12）：把「构建机才有的 JS 源」临时改名，用暂存二进制跑最小 `oj build`
 # —— deno_core 0.411 的 dir 形式曾把扩展 JS 的绝对路径烧进二进制，非构建机上 JsRuntime
 # 初始化即 ENOENT。任何残留的路径依赖都会在此失败；实现见 `cargo xtask smoke`。
-echo "release gate: off-build-machine smoke ..."
-if ! cargo xtask smoke --bin "${TEMP_DIR}/${BINARY_NAME}"; then
-  echo "Error: 发布门禁失败——产物依赖构建机路径，不可发布" >&2
-  exit 1
+# OJ_SKIP_SMOKE=1 仅限交叉产物无本机运行面时（如 mac 上产 windows zip，须显式设置）——
+# 该门禁由能运行产物的平台腿（CI / 容器内原生构建）兜底。
+if [[ "${OJ_SKIP_SMOKE:-0}" == "1" ]]; then
+  echo "release gate: off-build-machine smoke SKIPPED (OJ_SKIP_SMOKE=1, ${TRIPLE} 交叉产物无本机运行面)"
+else
+  echo "release gate: off-build-machine smoke ..."
+  if ! cargo xtask smoke --bin "${TEMP_DIR}/${BINARY_NAME}${EXE_SUFFIX}"; then
+    echo "Error: 发布门禁失败——产物依赖构建机路径，不可发布" >&2
+    exit 1
+  fi
 fi
 
-# 打包
-ARCHIVE_NAME="${PACKAGE_NAME}.tar.gz"
-ARCHIVE="${DIST_DIR}/${ARCHIVE_NAME}"
-tar -czf "${ARCHIVE}" -C "${DIST_DIR}" "${PACKAGE_NAME}"
+# 打包：windows triple 产 zip（与 CI deploy.bat 同形；bsdtar 显式 --format zip，无执行位
+# 概念也不影响 PE），其余 tar.gz。
+if [[ -n "$EXE_SUFFIX" ]]; then
+  ARCHIVE_NAME="${PACKAGE_NAME}.zip"
+  ARCHIVE="${DIST_DIR}/${ARCHIVE_NAME}"
+  bsdtar --format zip -cf "${ARCHIVE}" -C "${DIST_DIR}" "${PACKAGE_NAME}"
+else
+  ARCHIVE_NAME="${PACKAGE_NAME}.tar.gz"
+  ARCHIVE="${DIST_DIR}/${ARCHIVE_NAME}"
+  tar -czf "${ARCHIVE}" -C "${DIST_DIR}" "${PACKAGE_NAME}"
+fi
 rm -rf "${TEMP_DIR}"
 
 # 校验和：Linux 用 sha256sum，macOS 只有 shasum。

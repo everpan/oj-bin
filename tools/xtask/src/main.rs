@@ -70,39 +70,107 @@ fn host_triple() -> String {
         .to_string()
 }
 
+/// 发行目标 triple：`--target`（main 解析后写入 env `OJ_XTASK_TARGET`）或直接设该 env
+/// （deploy.sh 转发 `OJ_RELEASE_TRIPLE` 用）优先；缺省或与 host 相同时回落 host——
+/// 此时产物仍落 `target/release`、不加 `--target`，行为与无覆盖逐字节一致（CI 不受影响）。
+/// （spec：docs/2026-12-16-local-release-design.md §4.1）
+fn target_triple() -> String {
+    if let Ok(t) = env::var("OJ_XTASK_TARGET") {
+        let t = t.trim();
+        if !t.is_empty() && t != host_triple() {
+            return t.to_string();
+        }
+    }
+    host_triple()
+}
+
+/// 是否交叉构建（target != host）：产物源目录切到 `target/<triple>/release`，
+/// 且 plugins.lock 跳过生成（跨平台不可 dlopen 预检——CI 三腿均原生，不受影响）。
+fn is_cross() -> bool {
+    target_triple() != host_triple()
+}
+
+/// cargo 构建命令：env `OJ_CARGO_WRAPPER`（如 `xwin`）作为首个子命令前置注入
+/// （`cargo xwin build`）——交叉构建的环境注入（MSVC CRT/SDK、clang-cl）由 wrapper
+/// 统一完成，xtask 与 wrapper 走同一次 cargo 构建，避免双路径编译指纹分叉。
+fn new_cargo() -> Command {
+    let mut c = Command::new("cargo");
+    if let Ok(w) = env::var("OJ_CARGO_WRAPPER") {
+        let w = w.trim();
+        if !w.is_empty() {
+            c.arg(w);
+        }
+    }
+    c
+}
+
+/// 产物子目录：交叉时 `<target-dir>/<triple>/release`，host 时 `<target-dir>/release`。
+/// base 取 env `CARGO_TARGET_DIR`（cargo 自动尊重，xtask 取件路径须同源）——linux 腿在
+/// Apple 容器内以 `CARGO_TARGET_DIR=target-linux` 与 mac host 构建隔离各自的
+/// `target/release`，否则两平台指纹互顶、缓存永不命中；未设时回落 `<repo>/target`
+/// （行为与今日一致）。
+fn release_dir() -> PathBuf {
+    let base = env::var("CARGO_TARGET_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root().join("target"));
+    if is_cross() {
+        base.join(target_triple()).join("release")
+    } else {
+        base.join("release")
+    }
+}
+
+/// 平台可执行后缀（按 target triple 推导，替换 `cfg!(target_os)` 硬编码——交叉时
+/// 编译期平台与目标平台分叉）。
+fn exe_suffix(triple: &str) -> &'static str {
+    if triple.contains("windows") {
+        ".exe"
+    } else {
+        ""
+    }
+}
+
+/// cdylib 扩展名（按 target triple 推导）。
+fn cdylib_ext(triple: &str) -> &'static str {
+    if triple.contains("windows") {
+        ".dll"
+    } else if triple.contains("darwin") {
+        ".dylib"
+    } else {
+        ".so"
+    }
+}
+
+/// 主程序可执行文件名（按 target 平台带后缀）。
+fn oj_exe_name() -> String {
+    format!("oj{}", exe_suffix(&target_triple()))
+}
+
 fn bin_dir() -> PathBuf {
     root().join("bin")
 }
 
-/// 主程序可执行文件名（按平台带后缀）。
-fn oj_exe_name() -> String {
-    if cfg!(target_os = "windows") {
-        "oj.exe".to_string()
-    } else {
-        "oj".to_string()
-    }
-}
-
-/// 编译产物名（crate `oj-<name>` 的 rustc 产物名，`-`→`_`）。
+/// 编译产物名（crate `oj-<name>` 的 rustc 产物名，`-`→`_`；按 target triple 推导）。
 fn build_artifact_name(name: &str) -> String {
     let lib = format!("oj_{}", name.replace('-', "_"));
-    if cfg!(target_os = "windows") {
-        format!("{lib}.dll")
-    } else if cfg!(target_os = "macos") {
-        format!("lib{lib}.dylib")
+    let ext = cdylib_ext(&target_triple());
+    if ext == ".dll" {
+        format!("{lib}{ext}")
     } else {
-        format!("lib{lib}.so")
+        format!("lib{lib}{ext}")
     }
 }
 
-/// 插件存放文件名（= loader `plugin_file_name`，以 descriptor.name 为名，与产物名解耦）。
+/// 插件存放文件名（= loader `plugin_file_name`，以 descriptor.name 为名，与产物名解耦；
+/// 按 target triple 推导）。
 fn plugin_file_name(name: &str) -> String {
-    if cfg!(target_os = "windows") {
-        format!("{name}.dll")
-    } else if cfg!(target_os = "macos") {
-        format!("lib{name}.dylib")
+    let ext = cdylib_ext(&target_triple());
+    if ext == ".dll" {
+        format!("{name}{ext}")
     } else {
-        format!("lib{name}.so")
+        format!("lib{name}{ext}")
     }
 }
 
@@ -119,18 +187,22 @@ fn plugin_file_name(name: &str) -> String {
 /// 也不是发行产物（bin/ 只放 oj + 插件），排除后其余成员的归一化不受影响（xtask 未对共享
 /// 依赖启用额外 feature）。
 fn build_workspace_release() -> Result<(), String> {
-    let status = Command::new("cargo")
-        // --exclude oj-cert：独立签名工具（tools/，不随发行包、不进 bin/），无需随
-        // 每次 xtask 构建连带编译 rsa/clap 依赖树。
-        .args([
-            "build",
-            "--workspace",
-            "--exclude",
-            "xtask",
-            "--exclude",
-            "oj-cert",
-            "--release",
-        ])
+    let mut c = new_cargo();
+    // --exclude oj-cert：独立签名工具（tools/，不随发行包、不进 bin/），无需随
+    // 每次 xtask 构建连带编译 rsa/clap 依赖树。
+    c.args([
+        "build",
+        "--workspace",
+        "--exclude",
+        "xtask",
+        "--exclude",
+        "oj-cert",
+        "--release",
+    ]);
+    if is_cross() {
+        c.arg("--target").arg(target_triple());
+    }
+    let status = c
         .status()
         .map_err(|e| format!("spawn cargo build --workspace --release: {e}"))?;
     if !status.success() {
@@ -151,10 +223,10 @@ fn copy_bin(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// 编译并拷贝主程序 oj -> bin/oj。
+/// 编译并拷贝主程序 oj -> bin/oj[.exe]（交叉时源取 `target/<triple>/release`）。
 fn build_bin() -> Result<(), String> {
     build_workspace_release()?;
-    let src = root().join("target").join("release").join(oj_exe_name());
+    let src = release_dir().join(oj_exe_name());
     let dst = bin_dir().join(oj_exe_name());
     fs::create_dir_all(bin_dir()).map_err(|e| format!("mkdir {}: {e}", bin_dir().display()))?;
     copy_bin(&src, &dst)?;
@@ -163,13 +235,10 @@ fn build_bin() -> Result<(), String> {
 
 fn build_and_copy(name: &str) -> Result<(), String> {
     build_workspace_release()?;
-    let triple = host_triple();
+    let triple = target_triple();
     let dst_dir = bin_dir().join("plugins").join(&triple);
     fs::create_dir_all(&dst_dir).map_err(|e| format!("mkdir {}: {e}", dst_dir.display()))?;
-    let src = root()
-        .join("target")
-        .join("release")
-        .join(build_artifact_name(name));
+    let src = release_dir().join(build_artifact_name(name));
     let dst = dst_dir.join(plugin_file_name(name));
     copy_bin(&src, &dst)?;
     if name == "db-jdbc" {
@@ -288,6 +357,15 @@ fn copy_devkit() -> Result<(), String> {
 /// 详见 plugin_loader::PluginLoadError::ExtraPluginFile）。abi/fingerprint 取自真实加载到的
 /// 插件描述符（与运行期装配同一 `load_manifest` 入口），确保锁与产物严格一致。
 fn write_plugins_lock() -> Result<(), String> {
+    // 交叉构建（如 mac 上经 cargo-xwin 产 windows dll）：本机无法 dlopen 目标平台
+    // cdylib 做加载预检，lock 由目标平台的原生构建生成（CI 三腿均原生，不受影响）。
+    if is_cross() {
+        println!(
+            "cross build ({}) — skip plugins.lock (generated by native target build)",
+            target_triple()
+        );
+        return Ok(());
+    }
     let dir = bin_dir().join("plugins").join(host_triple());
     if !dir.is_dir() {
         return Ok(());
@@ -734,6 +812,20 @@ fn main() -> Result<(), String> {
     if args.len() < 2 {
         usage();
     }
+    // `--target <triple>`：发行目标平台（本地交叉编译用，spec
+    // docs/2026-12-16-local-release-design.md §4.1）。写入 env 供 target_triple() 统一
+    // 取值——deploy.sh 等外部编排走同名 env 直设，无需过参。
+    if let Some(i) = args.iter().position(|a| a == "--target") {
+        let v = args
+            .get(i + 1)
+            .filter(|s| !s.starts_with("--"))
+            .ok_or("xtask: --target 需要一个 triple 值（如 --target x86_64-pc-windows-msvc）")?;
+        // edition 2024 起 set_var 为 unsafe：此处仍在 main 启动期单线程、未 spawn 任何
+        // 线程，无并发读 env 的可能，安全。
+        unsafe {
+            env::set_var("OJ_XTASK_TARGET", v);
+        }
+    }
     let cmd = &args[1];
     let result: Result<(), String> = match cmd.as_str() {
         "bin" => build_bin(),
@@ -790,6 +882,18 @@ fn main() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn given_target_triple_when_deriving_names_then_matches_platform_convention() {
+        // 交叉编译命名按 target triple 推导（spec docs/2026-12-16-local-release-design.md
+        // §4.1）：产物/插件名与目标平台的 loader 约定一致，而非编译期 host 平台。
+        assert_eq!(exe_suffix("x86_64-pc-windows-msvc"), ".exe");
+        assert_eq!(exe_suffix("aarch64-apple-darwin"), "");
+        assert_eq!(exe_suffix("x86_64-unknown-linux-gnu"), "");
+        assert_eq!(cdylib_ext("x86_64-pc-windows-msvc"), ".dll");
+        assert_eq!(cdylib_ext("aarch64-apple-darwin"), ".dylib");
+        assert_eq!(cdylib_ext("x86_64-unknown-linux-gnu"), ".so");
+    }
 
     #[test]
     fn given_first_party_plugins_when_listed_then_covers_all_axes() {

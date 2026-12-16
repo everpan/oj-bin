@@ -5,11 +5,13 @@
 # 顺序:   OIDC 预检 → 平台子包逐个 publish（任一真失败即死，绝不发主包）→ 主包 → 发布后置信断言。
 # 兼容 bash 3.2（macOS 自带）：禁 declare -A / mapfile。
 #
-# 鉴权：只走 npm Trusted Publishing（OIDC，docs.npmjs.com/trusted-publishers）——
-# 账号开启 2FA 后，非交互发布只剩两条路：bypass 2FA 的 granular token（长期凭证，要轮换，
-# 且包级设了「disallow tokens」就彻底不可用）或 OIDC（无长期凭证，官方对 CI 的推荐解）。
-# 本脚本选后者：凭证由 npm CLI 用 GitHub Actions 的 OIDC id-token 现换现用，
+# 鉴权：按环境双模式（spec docs/2026-12-16-local-release-design.md §4.3）——
+# GitHub 托管 runner（OIDC 环境在）→ Trusted Publishing（OIDC，docs.npmjs.com/trusted-
+# publishers）：账号开启 2FA 后，非交互发布只剩两条路：bypass 2FA 的 granular token（长期
+# 凭证，要轮换，且包级设了「disallow tokens」就彻底不可用）或 OIDC（无长期凭证，官方对
+# CI 的推荐解）。CI 选后者：凭证由 npm CLI 用 GitHub Actions 的 OIDC id-token 现换现用，
 # 仓库里不再存 NPM_TOKEN，也就没有 token 泄漏/轮换问题。
+# 本地（OIDC 不在）→ local 模式：npm whoami 预检后按 ~/.npmrc 凭据直发。
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
@@ -25,36 +27,49 @@ if [[ "$VERSION" != "$cargo_version" ]]; then
   exit 1
 fi
 
-# ---- 1b. OIDC 预检（Trusted Publishing 前置条件，先于一切装配动作）------
-# 放到最前：OIDC 配错（缺 id-token 权限 / npm CLI 太老）在 npm publish 阶段才暴露的话，
-# 已经解包装配过一轮，报错还容易被「registry lag」的 re-view 分支误吞成已发布。
+# ---- 1b. 鉴权预检（先于一切装配动作）------
+# 放到最前：鉴权配错在 npm publish 阶段才暴露的话，已经解包装配过一轮，报错还容易被
+# 「registry lag」的 re-view 分支误吞成已发布。
+# 两种模式按环境自动分派（spec docs/2026-12-16-local-release-design.md §4.3）：
+#   - OIDC 环境（ACTIONS_ID_TOKEN_REQUEST_* 在，即 GitHub 托管 runner）→ 严格 OIDC-only
+#     路径（Trusted Publishing），行为与历史版本逐字节一致；
+#   - OIDC 不在（本地发行）→ local 模式：npm whoami 预检（凭据来自 ~/.npmrc 或
+#     NODE_AUTH_TOKEN），直发 npmjs。
 ver_ge() { # <have> <want>：x.y.z 逐段数值比较（npm -v 形如 11.6.0）
   awk -v a="$1" -v b="$2" 'BEGIN{
     split(a,x,"."); split(b,y,".")
     for(i=1;i<=3;i++){ if((x[i]+0)>(y[i]+0)) exit 0; if((x[i]+0)<(y[i]+0)) exit 1 }
     exit 0 }'
 }
-NPM_MIN=11.5.1   # 官方硬要求：Trusted Publishing 需 npm CLI ≥11.5.1 / Node ≥22.14.0
 npm_have=$(npm -v 2>/dev/null) || npm_have=""
 if [[ -z "$npm_have" ]]; then
   echo "::error::拿不到 npm 版本（npm CLI 不可用）" >&2
   exit 1
 fi
-if ! ver_ge "$npm_have" "$NPM_MIN"; then
-  echo "::error::npm CLI ${npm_have} < ${NPM_MIN}：Trusted Publishing（OIDC）要求 npm ≥ ${NPM_MIN}（Node ≥ 22.14.0）；CI 里把 setup-node 的 node-version 提到 24" >&2
-  exit 1
-fi
-# GitHub Actions 的 OIDC 环境变量由 runner 在 id-token: write 下注入；缺失即代表权限没开
-# 或不在 GitHub 托管 runner 上（self-hosted 不受 Trusted Publishing 支持）。
-if [[ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" || -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]]; then
-  echo "::error::未检测到 GitHub OIDC 环境（ACTIONS_ID_TOKEN_REQUEST_URL / ACTIONS_ID_TOKEN_REQUEST_TOKEN 为空）：本脚本只走 Trusted Publishing，需在 workflow 的 job 上加 'permissions: id-token: write'，且只能用 GitHub 托管 runner" >&2
-  exit 1
-fi
-# 长期 token 存在时 npm CLI 会在 OIDC 失败后静默回退到它——那样 OIDC 配错永远发现不了，
-# 等于白迁移。故直接拒绝。
-if [[ -n "${NODE_AUTH_TOKEN:-}" ]]; then
-  echo "::error::检测到 NODE_AUTH_TOKEN：OIDC-only 模式不带长期 token（npm 会在 OIDC 失败时静默回退到 token，配错就永远暴露不了）。请从 workflow 中移除该 env" >&2
-  exit 1
+if [[ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" && -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]]; then
+  # ---- OIDC 严格模式（CI）----
+  NPM_MIN=11.5.1   # 官方硬要求：Trusted Publishing 需 npm CLI ≥11.5.1 / Node ≥22.14.0
+  if ! ver_ge "$npm_have" "$NPM_MIN"; then
+    echo "::error::npm CLI ${npm_have} < ${NPM_MIN}：Trusted Publishing（OIDC）要求 npm ≥ ${NPM_MIN}（Node ≥ 22.14.0）；CI 里把 setup-node 的 node-version 提到 24" >&2
+    exit 1
+  fi
+  # 长期 token 存在时 npm CLI 会在 OIDC 失败后静默回退到它——那样 OIDC 配错永远发现不了，
+  # 等于白迁移。故直接拒绝。
+  if [[ -n "${NODE_AUTH_TOKEN:-}" ]]; then
+    echo "::error::检测到 NODE_AUTH_TOKEN：OIDC-only 模式不带长期 token（npm 会在 OIDC 失败时静默回退到 token，配错就永远暴露不了）。请从 workflow 中移除该 env" >&2
+    exit 1
+  fi
+else
+  # ---- local 模式（本地发行）----
+  if [[ "${DRY_RUN:-0}" == "1" ]]; then
+    echo "[dry-run] local auth: skip npm whoami"
+  else
+    if ! npm whoami >/dev/null 2>&1; then
+      echo "::error::npm 未登录：先 npm login（或 npm config set //registry.npmjs.org/:_authToken <token>）再重试" >&2
+      exit 1
+    fi
+    echo "local auth: npm whoami = $(npm whoami 2>/dev/null)"
+  fi
 fi
 
 # ---- 2. triple → os cpu（与 npm/oj/postinstall.js 的 TRIPLES 反向表交叉维护：改一边必须改另一边）

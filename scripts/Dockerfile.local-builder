@@ -1,0 +1,37 @@
+# local-release linux 腿的构建镜像（spec：docs/2026-12-16-local-release-design.md §4.4）。
+#
+# 与仓库根 Dockerfile 的 builder 依赖集逐条一致（ubuntu:20.04 = glibc 2.31 基线锚点、
+# build-essential/cmake 供 rusty_v8 链接与 rdkafka-sys 源码编译、rustup minimal stable），
+# 但**不 COPY 源码**——仓库永远经 `container run` 的 bind-mount 以实时态进入容器，
+# 镜像只承担「工具链层缓存」（apt 层 + rustup 层构建一次后永久命中）。
+#
+# 用法（scripts/local-release.sh 自动完成，手工等价命令）：
+#   container build -a amd64 -f scripts/Dockerfile.local-builder -t oj-local-builder:linux-amd64 .
+#   container run --rm --arch amd64 \
+#     --mount type=bind,source="$PWD",target=/work \
+#     --mount type=bind,source="$PWD/.oj-release-cache/linux-cargo-home",target=/usr/local/cargo \
+#     --mount type=bind,source="$PWD/.oj-release-cache/linux-rustup-home",target=/usr/local/rustup \
+#     oj-local-builder:linux-amd64 bash scripts/local-release.sh --leg linux-inner [flags...]
+#
+# 容器内构建约定（inner 腿契约，见 local-release.sh）：
+#   - CARGO_TARGET_DIR=target-linux：与 mac host 构建的 target/release 隔离（防指纹互顶）；
+#   - OJ_SKIP_TESTS 由外层 --with-tests 透传；
+#   - jdbc 桥 jar 由外层 L2 在 host 上先备好（容器内无 gradle/JDK）。
+
+FROM ubuntu:20.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        cmake \
+        curl \
+        ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:$PATH
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+    | sh -s -- -y --profile minimal --default-toolchain stable
+
+WORKDIR /work
