@@ -77,10 +77,6 @@ impl Supervisor {
                         "workers": workers,
                         "leader_status": "ok",
                         "dsn_mode": self.dsn_mode,
-                        // 本机 platform 段快照（LOCAL_ONLY，display-only；None 序列化为
-                        // null）。HTTP 层对非 superadmin 摘除（与 workers/leader_status
-                        // 同一元数据读门禁，config_api.rs）。
-                        "platform": self.local_platform,
                     }),
                     None,
                 )

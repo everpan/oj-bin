@@ -28,7 +28,10 @@ pub struct AuditRow {
     pub patch: Option<Value>,
 }
 /// 仅允许本机 YAML 持有、禁止入库或被表配置改写的段。
-pub const LOCAL_ONLY_SECTIONS: &[&str] = &["platform", "fs", "secrets", "plugins_dir", "mounts"];
+/// `platform` 自下一版起移出本名单、转为常规表管理段（用户裁定 2026-12-16：web 表单
+/// 可增加与修改；特权面拓扑由 superadmin 会话在线维护，首次引导仍由本机 yaml 播种，
+/// 老站点升级由 supervisor 启动期自播种兜底——见 supervisor boot seed_platform_if_absent）。
+pub const LOCAL_ONLY_SECTIONS: &[&str] = &["fs", "secrets", "plugins_dir", "mounts"];
 
 /// 严格缺表判定：vendor_code（MySQL 1146 / PG 42P01 / ODBC 42S02 / 达梦 -2106）
 /// 或 SQLite 明确消息；绝不按宽泛的 `category == Syntax` 猜测。
@@ -209,6 +212,53 @@ impl ConfigStore {
             .await
             .map_err(|e| format!("commit import: {e}"))?;
         Ok(imported)
+    }
+
+    /// 老站点升级自播种（platform 转表管理段，2026-12-16）：段缺席时写入一份基线值。
+    /// 供 supervisor 启动期兜底——upgrade 前导入的表无 platform（旧版 LOCAL_ONLY 剥除），
+    /// 不播种则升级后 platform 特权面静默失效。段已存在即 no-op（表值优先，绝不覆盖）。
+    pub async fn seed_section_if_absent(
+        &self,
+        section: &str,
+        value: &Value,
+        actor: &str,
+    ) -> Result<bool, String> {
+        let tx = self
+            .accessor
+            .begin()
+            .await
+            .map_err(|e| format!("begin seed: {e}"))?;
+        let rows = tx
+            .query(
+                &format!(
+                    "SELECT section FROM {CONFIG_TABLE} WHERE section = {}",
+                    self.ph(1)
+                ),
+                &[Value::String(section.to_string())],
+            )
+            .await
+            .map_err(|e| format!("check {section}: {e}"))?;
+        if !rows.is_empty() {
+            return Ok(false);
+        }
+        let text = serde_json::to_string(value).map_err(|e| format!("encode {section}: {e}"))?;
+        let now = now_millis();
+        tx.exec(
+            &format!(
+                "INSERT INTO {CONFIG_TABLE} (section, value_json, pending_json, rollout_id, updated_at, updated_by) VALUES ({}, {}, NULL, NULL, {}, {})",
+                self.ph(1), self.ph(2), self.ph(3), self.ph(4)
+            ),
+            &[
+                Value::String(section.to_string()),
+                Value::String(text),
+                Value::String(now.clone()),
+                Value::String(actor.to_string()),
+            ],
+        )
+        .await
+        .map_err(|e| format!("seed {section}: {e}"))?;
+        tx.commit().await.map_err(|e| format!("commit seed: {e}"))?;
+        Ok(true)
     }
 
     /// 全局 CAS 暂存：表内已有在途 `rollout_id` 或基线不匹配即冲突（调用方持全局锁，锁外零写）。

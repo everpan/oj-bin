@@ -138,11 +138,6 @@ pub struct Supervisor {
     dsn_mode: bool,
     doc: Value,
     cfg: Config,
-    /// DSN 模式本机 platform 段快照（display-only）：platform 是 LOCAL_ONLY 段
-    /// （禁止入库/表改写，config_store.rs LOCAL_ONLY_SECTIONS），表 doc 不含它；
-    /// 从 `config_dir/config.yaml` raw 解析（不解密——ENC[..] 保持不透明，展示
-    /// 绝不放大权限）。None = 本机无该段。YAML 模式 doc 本就含 platform，不用快照。
-    local_platform: Option<Value>,
     listener: tokio::net::TcpListener,
     target_workers: usize,
     slots: Vec<Option<WorkerSlot>>,
@@ -194,7 +189,7 @@ impl Supervisor {
                     }
                 }
                 let active = store.load_active_doc().await?;
-                let doc = match active {
+                let mut doc = match active {
                     Some(d) => d,
                     None => {
                         let default_yaml = config_dir.join("config.yaml");
@@ -213,6 +208,32 @@ impl Supervisor {
                         imported.top
                     }
                 };
+                // platform 转表管理段（下一版）升级兜底：升级前导入的表无 platform
+                // （旧版 LOCAL_ONLY 剥除），本机 yaml 有则播种一份基线——表值优先
+                // （已存在即 no-op），保证特权面不随升级静默失效；运行时 doc 同步补上。
+                if !doc.as_object().is_some_and(|o| o.contains_key("platform")) {
+                    let default_yaml = config_dir.join("config.yaml");
+                    let local = std::fs::read_to_string(&default_yaml)
+                        .ok()
+                        .and_then(|raw| serde_yaml::from_str::<serde_yaml::Value>(&raw).ok())
+                        .and_then(|v| v.get("platform").cloned());
+                    if let Some(p) = local.and_then(|v| serde_json::to_value(v).ok()) {
+                        match store
+                            .seed_section_if_absent("platform", &p, "boot-seed")
+                            .await
+                        {
+                            Ok(true) => {
+                                eprintln!(
+                                    "oj: seeded platform section from local config.yaml (upgrade path)"
+                                );
+                            }
+                            _ => {}
+                        }
+                        if let Some(obj) = doc.as_object_mut() {
+                            obj.insert("platform".to_string(), p);
+                        }
+                    }
+                }
                 (Some(store), doc, config_dir, None)
             }
         };
@@ -220,18 +241,6 @@ impl Supervisor {
             serde_json::from_value(doc.clone()).map_err(|e| format!("doc to yaml: {e}"))?;
         let mut cfg = load_cfg_from_doc(&yaml, &config_dir, "supervisor")?.config;
         serve_cmd::fold_cli_mounts(&mut cfg, &args)?;
-        // DSN 模式本机 platform 快照（GET 摘要只读展示，见结构体字段注释）：
-        // display-only，解析失败静默为 None，绝不阻塞 serve 启动。
-        let local_platform = if dsn_mode {
-            let default_yaml = config_dir.join("config.yaml");
-            std::fs::read_to_string(&default_yaml)
-                .ok()
-                .and_then(|raw| serde_yaml::from_str::<serde_yaml::Value>(&raw).ok())
-                .and_then(|v| v.get("platform").cloned())
-                .and_then(|p| serde_json::to_value(p).ok())
-        } else {
-            None
-        };
         if let Some(p) = args.cert_path.clone() {
             cfg.server.certificate_path = p;
         }
@@ -259,7 +268,6 @@ impl Supervisor {
             dsn_mode,
             doc,
             cfg,
-            local_platform,
             listener,
             target_workers,
             slots: Vec::new(),

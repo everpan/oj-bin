@@ -115,9 +115,10 @@ pub(crate) async fn handle_config(
                 if !is_super && let Some(obj) = v.as_object_mut() {
                     obj.remove("workers");
                     obj.remove("leader_status");
-                    // 本机 platform 快照同门禁（display-only，supervisor 启动期自
-                    // config_dir/config.yaml 快照；特权面拓扑不对非 superadmin 暴露）。
-                    obj.remove("platform");
+                    // platform 特权面拓扑（下一版起表管理段）不对非 superadmin 暴露。
+                    if let Some(doc_obj) = obj.get_mut("doc").and_then(|d| d.as_object_mut()) {
+                        doc_obj.remove("platform");
+                    }
                 }
                 return Json(serde_json::json!({"code": 0, "msg": "ok", "data": v}))
                     .into_response();

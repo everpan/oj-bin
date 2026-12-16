@@ -39,6 +39,10 @@ pub const WRITABLE_SECTIONS: &[&str] = &[
     "db_access",
     "db_client",
     "db_session",
+    // platform 自下一版起转表管理段（用户裁定 2026-12-16）：superadmin 可经表配置在线
+    // 维护特权面拓扑（modules/root/trusted_paths/exec）——LOCAL_ONLY 写门禁对其解除；
+    // 形状校验仍在装配期（deny_unknown_fields），坏段 reload 3 连败自动回滚兜底。
+    "platform",
     "db_export",
     "db_import",
 ];

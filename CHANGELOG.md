@@ -18,12 +18,15 @@
 
 ## 下一版（未发布）
 
-- `GET _system/config` 摘要新增 superadmin 专属只读 `platform` 块（来自 oj-module 页面侧
-  「配置管理同样展示 platform」需求）：本机 config.yaml 的 platform 段（LOCAL_ONLY——禁止
-  入库/表改写）经 supervisor 启动期快照进摘要，`modules/root/trusted_paths/exec` 逐字段
-  展示；非 superadmin 摘除（与 workers/leader_status 同一元数据读门禁）。raw 解析不 decrypt
-  （ENC[..] 保持不透明，展示不放大权限）；解析失败静默 null，绝不阻塞启动。YAML 模式 doc
-  本就含 platform（走既有脱敏面），无行为变化。
+- **`platform` 段转表管理（用户裁定 2026-12-16：web 表单可增加与修改；LOCAL_ONLY 写门禁
+  对其解除）**：自 `LOCAL_ONLY_SECTIONS` 移出、加入 `WRITABLE_SECTIONS`——superadmin 可经
+  `PUT {base}/_system/config`（整段替换/暂存/reload 全套既有机制）在线维护特权面拓扑
+  （modules/root/trusted_paths/exec），坏段 reload 仍由装配期形状校验 3 连败自动回滚兜底
+  （fail-safe 不变）。非 superadmin 的 GET doc 摘除 platform 段（与 workers/leader_status
+  同一元数据读门禁）。**升级兜底**：upgrade 前导入的表无 platform（旧版 LOCAL_ONLY 剥除），
+  supervisor 启动期检测「表缺段且本机 config.yaml 有」即自播种基线
+  （`seed_section_if_absent`，表值优先绝不覆盖），特权面不随升级静默失效。
+  首次引导语义不变（空表 import 本就含 platform，不再剥除）。
 
 ## v0.2.3
 

@@ -512,13 +512,14 @@ async fn given_superadmin_when_put_masked_doc_back_then_secret_restored_and_all_
         "{v3}"
     );
 
-    // 防护（评审 #4）：?wait=0 暂存禁改段（platform）→ 400 且不入账（CAS 不卡死）
+    // 防护（评审 #4）：?wait=0 暂存禁改段（fs——LOCAL_ONLY；platform 自下一版起
+    // 转表管理段、已可写）→ 400 且不入账（CAS 不卡死）
     let (st_pf, v_pf) = cfg_write(
         port,
         "PUT",
         "?wait=0",
         &superadmin,
-        r#"{"patch":{"platform":{"modules":["x"]}}}"#,
+        r#"{"patch":{"fs":{"root":"/x"}}}"#,
     )
     .await;
     assert_eq!(st_pf, 400, "{v_pf}");
@@ -878,25 +879,27 @@ async fn given_superadmin_writes_when_query_audit_then_trail_has_actor_generatio
     // 上游需求（oj-module audit doc）BDD：CLI/curl 直写也留服务端流水；非 superadmin
     // GET 元数据不可见。页面侧 system/config-audit 自此降级为老站点兼容层。
     // Given: DSN 模式 + auth（superadmin=7 / user=2）+ 本机 config.yaml 携 platform 段
-    //（LOCAL_ONLY 不入库——platform 展示走启动期 config_dir/config.yaml 快照）。
+    //（fixture 表无 platform——验证 boot 升级自播种：表缺段且本机 yaml 有 → 播种基线）。
     let (tmp, dsn, api, port) = dsn_fixture("audit", 19961, 1, "v1", json!([])).await;
     std::fs::write(
         tmp.0.join("config.yaml"),
-        "platform:\n  modules: [_plat]\n  root: platform-root\n  trusted_paths: [extra]\n",
+        "platform:\n  trusted_paths: [extra]\n",
     )
     .expect("write local config.yaml");
+    // trusted_paths 装配期校验路径存在性（canonicalize fail-fast）——目录须真实存在。
+    std::fs::create_dir_all(tmp.0.join("extra")).expect("mkdir trusted path");
     let _g = boot_in(&dsn, &api, port, Some(&tmp.0));
     wait_http(port, Duration::from_secs(30)).await;
     let sa = token("7", &["superadmin"]);
     let user = token("2", &["user"]);
 
-    // 场景：元数据读门禁 —— 非 superadmin GET 字段省略 workers/leader_status/platform，
-    // doc（脱敏）与 generation 保留（页面只读视图依赖）；superadmin 全量对照。
+    // 场景：元数据读门禁 —— 非 superadmin GET 字段省略 workers/leader_status，
+    // doc 内 platform 段（特权面拓扑）同样省略；superadmin 全量对照。
     let (st, v) = cfg_get(port, Some(&user)).await;
     assert_eq!(st, 200, "{v}");
     assert!(v["data"].get("workers").is_none(), "{v}");
     assert!(v["data"].get("leader_status").is_none(), "{v}");
-    assert!(v["data"].get("platform").is_none(), "{v}");
+    assert!(v["data"]["doc"].get("platform").is_none(), "{v}");
     assert_eq!(
         v["data"]["doc"]["auth"]["jwt_secret"],
         json!("******"),
@@ -908,32 +911,31 @@ async fn given_superadmin_writes_when_query_audit_then_trail_has_actor_generatio
     assert!(v_sa["data"]["workers"].is_array(), "{v_sa}");
     assert_eq!(v_sa["data"]["leader_status"], json!("ok"), "{v_sa}");
 
-    // 场景：本机 platform 段快照（display-only）——superadmin 可见、与本机 YAML 逐字段一致。
+    // 场景：platform 升级自播种 + 表管理（下一版转段）——superadmin doc 可见基线
+    //（与本机 YAML 逐字段一致），随后 PUT 改 platform → doc 反映（web 可增加与修改）。
     assert_eq!(
-        v_sa["data"]["platform"]["modules"],
-        json!(["_plat"]),
-        "{v_sa}"
-    );
-    assert_eq!(
-        v_sa["data"]["platform"]["root"],
-        json!("platform-root"),
-        "{v_sa}"
-    );
-    assert_eq!(
-        v_sa["data"]["platform"]["trusted_paths"],
+        v_sa["data"]["doc"]["platform"]["trusted_paths"],
         json!(["extra"]),
         "{v_sa}"
     );
 
     // 场景：服务端审计 —— superadmin PUT（整份脱敏 doc 回写，掩码段走还原路径）
     // 成功后流水可查：action/actor/generation/sha256 与 GET 对账，patch 为脱敏形态。
+    // 同一 PUT 顺带改 platform（trusted_paths 增项）——表管理段可写直证。
     let mut put_doc = v_sa["data"]["doc"].clone();
     put_doc["vars"]["MARK"] = json!("v2");
+    put_doc["platform"]["trusted_paths"] = json!(["extra", "."]);
     let (st_put, v_put) = cfg_write(port, "PUT", "", &sa, &put_doc.to_string()).await;
     assert_eq!(st_put, 200, "{v_put}");
     let gen_put = v_put["data"]["generation"]
         .as_u64()
         .expect("generation in put body");
+    let (_, v_plat) = cfg_get(port, Some(&sa)).await;
+    assert_eq!(
+        v_plat["data"]["doc"]["platform"]["trusted_paths"],
+        json!(["extra", "."]),
+        "{v_plat}"
+    );
 
     let (st_a, v_a) = cfg_write(port, "GET", "/audit", &sa, "").await;
     assert_eq!(st_a, 200, "{v_a}");
