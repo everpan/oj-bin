@@ -16,6 +16,19 @@
 
 详见 `docs/devkit/README.md`「版本同步要求」。
 
+## v0.2.5
+
+- **修复：glibc 打包形态 supervisor/worker 子进程 spawn 丢双闸门（0.2.104→0.2.205 部署
+  升级实测 P0，OJ-10 同类回归）**：打包形态下进程映像是随包 ld-linux，worker spawn 路径
+  直接 `Command::new(current_exe())` + serve 参数 → `ld-linux serve -c …` 把子命令当共享
+  对象，`oj serve` 报 `slot 0 exited before Ready`（前台与 `--daemon` 皆失败；DSN 模式
+  无 `OJ_SUPERVISOR=off` 逃生口，站点完全起不来）。修复：`spawn_worker` 复用 daemon
+  re-exec 的同一套解析（`worker_reexec_cmd`：随包 `ld-linux --library-path <bin>/lib
+  <bin>/oj.bin` 前缀 + serve 参数；非打包形态 env 缺省原样 current_exe 直通，行为不变）。
+  布局异常（有 `OJ_BUNDLED_LD` 但 oj.bin 与启动器都不在）→ fail-fast 点名「bundled-form
+  layout broken」，不再静默回落 current_exe 死得不明不白。回归测试覆盖 YAML 与 DSN 两
+  种配置模式的 worker argv 双闸门前缀（真实 glibc 打包布局腿由发布管线覆盖）。
+
 ## v0.2.4
 
 - **`platform` 段转表管理（用户裁定 2026-12-16：web 表单可增加与修改；LOCAL_ONLY 写门禁

@@ -23,6 +23,10 @@ pub const DEFAULT_API_PREFIX: &str = "/v1/api";
 
 mod daemon;
 pub(crate) use daemon::{daemon_ready, daemonize};
+// daemon_reexec_cmd 是 #[cfg(unix)] 项（打包形态双闸门只有 unix 有）；无门控再导出在
+// Windows 编译下 E0432（000a57f3 同类坑）。消费方 supervisor/unix.rs 本身 cfg(unix)。
+#[cfg(unix)]
+pub(crate) use daemon::daemon_reexec_cmd;
 mod hot_reload;
 pub(crate) use hot_reload::{diff_configs, serve_hot_reload_branch};
 mod ojinfo;

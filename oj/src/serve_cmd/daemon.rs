@@ -90,6 +90,11 @@ pub(crate) fn daemon_reexec_cmd() -> Result<std::process::Command, String> {
                 return Ok(std::process::Command::new(launcher));
             }
         }
+        // 打包形态布局异常 → fail-fast 点名（OJ-10 风格，v0.2.5）：回落 current_exe()
+        // 在打包形态下 = ld-linux 自己，`ld 加载 ld` / `ld serve …` 死得不明不白。
+        return Err(format!(
+            "bundled-form layout broken: OJ_BUNDLED_LD={ld:?} but neither <bin>/oj.bin nor <bin>/oj launcher exists next to it — cannot re-exec"
+        ));
     }
     let exe = std::env::current_exe().map_err(|e| format!("daemon: current_exe: {e}"))?;
     Ok(bundled_reexec_cmd(&exe))

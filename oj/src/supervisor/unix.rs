@@ -114,15 +114,14 @@ pub fn init_subreaper() {
     }
 }
 
-/// 在独立进程组 spawn 一个 worker：仅清除监听 FD 与该 worker 控制 FD 的 `CLOEXEC`，
-/// 其余继承 FD（含 `--daemon` 就绪写端）保持 `CLOEXEC`，`setpgid(0,0)` 隔离进程组。
-pub fn spawn_worker(
-    args: &ServeArgs,
-    listen_fd: RawFd,
-    ctrl_fd: RawFd,
-) -> io::Result<tokio::process::Child> {
-    let exe = std::env::current_exe()?;
-    let mut cmd = std::process::Command::new(exe);
+/// worker 子进程命令（unix）：复用 daemon re-exec 的同一套双闸门解析（OJ-10 同类
+/// 回归，v0.2.5 修复）：打包形态下进程映像是随包 ld-linux（`current_exe()` 指向它），
+/// 直接拿它当 program → `ld-linux serve -c …` 把子命令当共享对象，glibc 发行版
+/// `oj serve` 起不来。此处经 `daemon_reexec_cmd` 得到「随包 ld + --library-path +
+/// oj.bin」前缀，再拼 serve 参数；非打包形态 env 缺省原样 current_exe 直通。
+pub fn worker_reexec_cmd(args: &ServeArgs) -> io::Result<std::process::Command> {
+    let mut cmd =
+        crate::serve_cmd::daemon_reexec_cmd().map_err(|e| io::Error::other(e.to_string()))?;
     cmd.arg("serve");
     if let Some(c) = &args.config {
         cmd.arg("-c").arg(c);
@@ -151,6 +150,17 @@ pub fn spawn_worker(
     if args.console_log {
         cmd.arg("--console-log");
     }
+    Ok(cmd)
+}
+
+/// 在独立进程组 spawn 一个 worker：仅清除监听 FD 与该 worker 控制 FD 的 `CLOEXEC`，
+/// 其余继承 FD（含 `--daemon` 就绪写端）保持 `CLOEXEC`，`setpgid(0,0)` 隔离进程组。
+pub fn spawn_worker(
+    args: &ServeArgs,
+    listen_fd: RawFd,
+    ctrl_fd: RawFd,
+) -> io::Result<tokio::process::Child> {
+    let mut cmd = worker_reexec_cmd(args)?;
     cmd.stdin(Stdio::null())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())

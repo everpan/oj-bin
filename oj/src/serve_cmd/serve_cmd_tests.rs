@@ -195,6 +195,129 @@ fn daemon_reexec_cmd_falls_back_to_launcher_when_ojbin_missing() {
     );
 }
 
+/// OJ-10 同类回归（v0.2.5，0.2.104→0.2.205 升级实测 P0）：supervisor/worker spawn
+/// 必须复用 daemon re-exec 的同一套双闸门解析。打包形态下进程映像是随包 ld-linux
+/// （current_exe() = ld-linux），直接 `Command::new(current_exe())` + serve 参数 →
+/// `ld-linux serve -c …` 把 serve 当共享对象，glibc 发行版 `oj serve` 完全起不来。
+/// YAML 与 DSN 两种配置模式都覆盖（spawn 形状相同，仅 -c 值不同）。
+#[cfg(unix)]
+#[test]
+fn worker_reexec_cmd_prefers_bundled_ld_with_ojbin() {
+    let _g = ENV_LOCK.lock().unwrap();
+    let t = tmpdir("worker-reexec");
+    let bin_dir = t.0.join("bin");
+    let ld = bin_dir.join("lib").join("ld-linux-x86-64.so.2");
+    std::fs::create_dir_all(ld.parent().unwrap()).unwrap();
+    std::fs::write(&ld, b"").unwrap();
+    let oj_bin = bin_dir.join("oj.bin");
+    std::fs::write(&oj_bin, b"").unwrap();
+    // Safety: 单测独占进程内 oj 私有 env 键，设值后立即断言并清理（ENV_LOCK 串行化）。
+    unsafe {
+        std::env::set_var("OJ_BUNDLED_LD", &ld);
+        std::env::set_var("OJ_BUNDLED_LIB", bin_dir.join("lib"));
+    }
+    // DSN 配置模式。
+    let args = crate::args::ServeArgs {
+        config: Some("mysql://u:p@h:3306/oj".into()),
+        ..Default::default()
+    };
+    let c = crate::supervisor::unix::worker_reexec_cmd(&args).unwrap();
+    let mut got: Vec<_> = c.get_args().collect();
+    let cfg_dsn = got.split_off(3);
+    assert_eq!(
+        got,
+        [
+            std::ffi::OsStr::new("--library-path"),
+            bin_dir.join("lib").as_os_str(),
+            oj_bin.as_os_str(),
+        ],
+        "worker spawn 必须带随包 ld 双闸门前缀"
+    );
+    assert_eq!(
+        cfg_dsn,
+        [
+            std::ffi::OsStr::new("serve"),
+            std::ffi::OsStr::new("-c"),
+            std::ffi::OsStr::new("mysql://u:p@h:3306/oj"),
+        ]
+    );
+    // YAML 配置模式。
+    let args = crate::args::ServeArgs {
+        config: Some("./config-release.yaml".into()),
+        ..Default::default()
+    };
+    let c = crate::supervisor::unix::worker_reexec_cmd(&args).unwrap();
+    // Safety: 同上，收尾清理。
+    unsafe {
+        std::env::remove_var("OJ_BUNDLED_LD");
+        std::env::remove_var("OJ_BUNDLED_LIB");
+    }
+    assert_eq!(c.get_program(), ld.as_os_str());
+    let got: Vec<_> = c.get_args().collect();
+    assert_eq!(
+        &got[3..],
+        [
+            std::ffi::OsStr::new("serve"),
+            std::ffi::OsStr::new("-c"),
+            std::ffi::OsStr::new("./config-release.yaml"),
+        ]
+    );
+}
+
+/// 非打包形态（env 缺省）→ 原样 current_exe + serve 参数（行为不变）。
+#[cfg(unix)]
+#[test]
+fn worker_reexec_cmd_passthrough_without_bundled_env() {
+    let _g = ENV_LOCK.lock().unwrap();
+    // Safety: 单测独占进程内 oj 私有 env 键（ENV_LOCK 串行化）。
+    unsafe {
+        std::env::remove_var("OJ_BUNDLED_LD");
+        std::env::remove_var("OJ_BUNDLED_LIB");
+    }
+    let args = crate::args::ServeArgs {
+        config: Some("c.yaml".into()),
+        ..Default::default()
+    };
+    let c = crate::supervisor::unix::worker_reexec_cmd(&args).unwrap();
+    assert_eq!(
+        c.get_program(),
+        std::env::current_exe().unwrap().as_os_str()
+    );
+    let got: Vec<_> = c.get_args().collect();
+    assert_eq!(
+        got,
+        [
+            std::ffi::OsStr::new("serve"),
+            std::ffi::OsStr::new("-c"),
+            std::ffi::OsStr::new("c.yaml"),
+        ]
+    );
+}
+
+/// 打包形态布局异常（oj.bin 与启动器都不在）→ fail-fast 点名，绝不静默回落
+/// `current_exe()`（= ld-linux）：`ld-linux serve …` 或 `ld 加载 ld` 都死得不明不白。
+#[cfg(unix)]
+#[test]
+fn daemon_reexec_cmd_fail_fast_when_bundled_layout_broken() {
+    let _g = ENV_LOCK.lock().unwrap();
+    let t = tmpdir("daemon-reexec-broken");
+    let ld = t.0.join("lib").join("ld-linux-x86-64.so.2");
+    std::fs::create_dir_all(ld.parent().unwrap()).unwrap();
+    std::fs::write(&ld, b"").unwrap();
+    // Safety: 单测独占进程内 oj 私有 env 键（ENV_LOCK 串行化）。
+    unsafe {
+        std::env::set_var("OJ_BUNDLED_LD", &ld);
+        std::env::set_var("OJ_BUNDLED_LIB", t.0.join("lib"));
+    }
+    let e = daemon_reexec_cmd().unwrap_err();
+    // Safety: 同上，收尾清理。
+    unsafe {
+        std::env::remove_var("OJ_BUNDLED_LD");
+        std::env::remove_var("OJ_BUNDLED_LIB");
+    }
+    assert!(e.contains("bundled"), "fail-fast 须点名打包形态: {e}");
+}
+
 /// 就绪管道裁决（进程内管道模拟子进程的四种结局）：
 /// `ok` → Ok；EOF 前有字节 → Died(真因)；EOF 无字节（未及回传即死）→ Died("")；
 /// 写端开着不写（活着但没就绪）→ 超时 Starting。
