@@ -5,7 +5,10 @@
 
 use super::*;
 use only_js::bridge::Bus;
+use only_js::bridge::InMemoryKV;
+use only_js::bridge::blob::BlobRegistry;
 use only_js::bridge::platform::PlatformGrant;
+use only_js::bridge::{ModuleCtx, NamedRegistry, SchemaRegistry, SqlGuard, StableState};
 use std::collections::BTreeMap;
 
 /// 最小 StableState（仅 platform 授权 + 旧代装配；其余字段全空）——

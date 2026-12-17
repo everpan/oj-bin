@@ -1,6 +1,11 @@
 //! `query` 的测试模块：经 `#[path]` 挂在 `query::tests`，断言全走 Bridge JS 面。
 
+use super::super::db::Dialect;
+use super::super::{BridgeResult, DataAccessor};
+use super::cond::Qv;
 use super::*;
+use deno_error::JsErrorBox;
+use sea_query::{Alias, Expr, ExprTrait};
 
 /// 执行路由矩阵（F1 回归钉子）：**Select 在 mysql 上绝不能进 LastId 两步
 /// 分支**——returning 为空会在 `returning[0]` 越界 panic（v0.1.65 实锤，

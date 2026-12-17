@@ -1,5 +1,7 @@
 use super::*;
 use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::Mutex;
 
 /// 红线守护：bootstrap.js 必须 7-bit ASCII——deno_core 对 extension 代码做
 /// 硬校验，注释里的非 ASCII 也会让整个 bridge 注册失败（全路由 500）。

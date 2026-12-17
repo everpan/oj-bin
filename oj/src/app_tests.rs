@@ -1,4 +1,9 @@
 use super::*;
+use crate::serve_cmd::Registries;
+use only_js::config;
+use only_js::config::Config;
+use serve::routes;
+use std::path::PathBuf;
 
 // ---- MCP 装配防线（spec 2026-10-30 R7/R9） ----
 

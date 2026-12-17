@@ -72,10 +72,20 @@ fn raw_sql_op_exits_are_pinned() {
         "op_db_tx_commit",
         "op_db_tx_rollback",
     ];
-    let src = include_str!("mod.rs");
+    // 拆分后 extension 注册面分布在 mod.rs / state.rs / run_chain.rs / sessions.rs：
+    // 守卫意图不变——全部 db op 必须登记在 bridge extension 可见文本内。
+    let src = format!(
+        "{}{}{}{}",
+        include_str!("mod.rs"),
+        include_str!("state.rs"),
+        include_str!("run_chain.rs"),
+        include_str!("sessions.rs"),
+    );
     let mut found: Vec<&str> = Vec::new();
     for line in src.lines() {
-        let t = line.trim();
+        // 拆分后注册行带 `super::` 前缀（run_chain/state 内 `super::db::op_db_*`），
+        // 归一化后再按 `module::op` 扫描，守卫口径不变。
+        let t = line.trim().strip_prefix("super::").unwrap_or(line.trim());
         let Some((module, op)) = t.split_once("::") else {
             continue;
         };
