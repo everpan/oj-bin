@@ -89,39 +89,32 @@ fn strip_daemon_flag_drops_only_daemon() {
 }
 
 /// v0.1.28 fix：自带 glibc 发行包 daemon 化后必须继续走打包 ld-linux（deploy.sh 启动器
-/// 注入的 OJ_BUNDLED_LD/LIB 标记），否则 re-exec 落回系统 ld-linux 崩在低版本宿主。
+/// 注入的 OJ_BUNDLED_LD 标记 + 当前映像为 ld-linux 双闸门），否则 re-exec 落回系统
+/// ld-linux 崩在低版本宿主。
 #[cfg(unix)]
 #[test]
 fn bundled_reexec_cmd_prefers_bundled_ld() {
-    let _g = ENV_LOCK.lock().unwrap();
-    let exe = std::path::Path::new("/fake/oj.bin");
-    // Safety: 单测独占进程内这两个 oj 私有 env 键，先后成对 remove/set/remove，无并发读写。
-    unsafe {
-        std::env::remove_var("OJ_BUNDLED_LD");
-        std::env::remove_var("OJ_BUNDLED_LIB");
-    }
-    // 未注入（非打包形态）→ program 即自身。
-    let c = bundled_reexec_cmd(exe);
-    assert_eq!(c.get_program(), exe.as_os_str());
-
-    // Safety: 同上，设值后立即断言并清理。
-    unsafe {
-        std::env::set_var("OJ_BUNDLED_LD", "/pkg/lib/ld-linux-x86-64.so.2");
-        std::env::set_var("OJ_BUNDLED_LIB", "/pkg/lib");
-    }
-    let c = bundled_reexec_cmd(exe);
+    let t = tmpdir("bundled-reexec");
+    let ld = t.0.join("lib").join("ld-linux-x86-64.so.2");
+    std::fs::create_dir_all(ld.parent().unwrap()).unwrap();
+    std::fs::write(&ld, b"").unwrap();
+    let oj_bin = t.0.join("oj.bin");
+    std::fs::write(&oj_bin, b"").unwrap();
+    let c = bundled_reexec_cmd(&ld, Some(ld.as_os_str())).unwrap();
     let args: Vec<_> = c.get_args().collect();
-    assert_eq!(c.get_program(), "/pkg/lib/ld-linux-x86-64.so.2");
-    assert_eq!(args, ["--library-path", "/pkg/lib", "/fake/oj.bin"]);
-    // Safety: 同上，收尾清理。
-    unsafe {
-        std::env::remove_var("OJ_BUNDLED_LD");
-        std::env::remove_var("OJ_BUNDLED_LIB");
-    }
+    assert_eq!(c.get_program(), ld.as_os_str());
+    assert_eq!(
+        args,
+        [
+            std::ffi::OsStr::new("--library-path"),
+            t.0.join("lib").as_os_str(),
+            oj_bin.as_os_str(),
+        ]
+    );
 }
 
-/// 打包形态（OJ_BUNDLED_LD 指向 <bin>/lib/ld-linux-*）daemon re-exec 的目标是
-/// **随包 ld-linux + <bin>/oj.bin**（direct exec）：进程经「exec 动态加载器」启动，
+/// 打包形态（OJ_BUNDLED_LD 指向 <bin>/lib/ld-linux-* 且当前映像为加载器）re-exec 的
+/// 目标是 **随包 ld-linux + <bin>/oj.bin**（direct exec）：进程经「exec 动态加载器」启动，
 /// current_exe() 指向 ld-linux，把它当 program 传给 ld.so 会被当 ELF 加载必败；
 /// 而走 <bin>/oj 启动器脚本会经 shebang 拉起系统 /bin/sh（+readlink/dirname），
 /// 整段中间层是系统 glibc——宿主那段任何异常都让 daemon 子进程静默死亡。直接 exec
@@ -129,7 +122,6 @@ fn bundled_reexec_cmd_prefers_bundled_ld() {
 #[cfg(unix)]
 #[test]
 fn daemon_reexec_cmd_prefers_bundled_ld_with_ojbin() {
-    let _g = ENV_LOCK.lock().unwrap();
     let t = tmpdir("daemon-reexec");
     let bin_dir = t.0.join("bin");
     let ld = bin_dir.join("lib").join("ld-linux-x86-64.so.2");
@@ -139,17 +131,7 @@ fn daemon_reexec_cmd_prefers_bundled_ld_with_ojbin() {
     std::fs::write(&oj_bin, b"").unwrap();
     let launcher = bin_dir.join("oj");
     std::fs::write(&launcher, b"#!/bin/sh\n").unwrap();
-    // Safety: 单测独占进程内 oj 私有 env 键，设值后立即断言并清理（ENV_LOCK 串行化）。
-    unsafe {
-        std::env::set_var("OJ_BUNDLED_LD", &ld);
-        std::env::set_var("OJ_BUNDLED_LIB", bin_dir.join("lib"));
-    }
-    let c = daemon_reexec_cmd().unwrap();
-    // Safety: 同上，收尾清理。
-    unsafe {
-        std::env::remove_var("OJ_BUNDLED_LD");
-        std::env::remove_var("OJ_BUNDLED_LIB");
-    }
+    let c = bundled_reexec_cmd(&ld, Some(ld.as_os_str())).unwrap();
     assert_eq!(c.get_program(), ld.as_os_str());
     let args: Vec<_> = c.get_args().collect();
     assert_eq!(
@@ -168,7 +150,6 @@ fn daemon_reexec_cmd_prefers_bundled_ld_with_ojbin() {
 #[cfg(unix)]
 #[test]
 fn daemon_reexec_cmd_falls_back_to_launcher_when_ojbin_missing() {
-    let _g = ENV_LOCK.lock().unwrap();
     let t = tmpdir("daemon-reexec-fb");
     let bin_dir = t.0.join("bin");
     let ld = bin_dir.join("lib").join("ld-linux-x86-64.so.2");
@@ -176,17 +157,7 @@ fn daemon_reexec_cmd_falls_back_to_launcher_when_ojbin_missing() {
     std::fs::write(&ld, b"").unwrap();
     let launcher = bin_dir.join("oj");
     std::fs::write(&launcher, b"#!/bin/sh\n").unwrap();
-    // Safety: 单测独占进程内 oj 私有 env 键（ENV_LOCK 串行化）。
-    unsafe {
-        std::env::set_var("OJ_BUNDLED_LD", &ld);
-        std::env::set_var("OJ_BUNDLED_LIB", bin_dir.join("lib"));
-    }
-    let c = daemon_reexec_cmd().unwrap();
-    // Safety: 同上，收尾清理。
-    unsafe {
-        std::env::remove_var("OJ_BUNDLED_LD");
-        std::env::remove_var("OJ_BUNDLED_LIB");
-    }
+    let c = bundled_reexec_cmd(&ld, Some(ld.as_os_str())).unwrap();
     assert_eq!(c.get_program(), launcher.as_os_str());
     assert!(
         c.get_args().len() == 0,
@@ -199,11 +170,10 @@ fn daemon_reexec_cmd_falls_back_to_launcher_when_ojbin_missing() {
 /// 必须复用 daemon re-exec 的同一套双闸门解析。打包形态下进程映像是随包 ld-linux
 /// （current_exe() = ld-linux），直接 `Command::new(current_exe())` + serve 参数 →
 /// `ld-linux serve -c …` 把 serve 当共享对象，glibc 发行版 `oj serve` 完全起不来。
-/// YAML 与 DSN 两种配置模式都覆盖（spawn 形状相同，仅 -c 值不同）。
+/// 打包前缀解析与 worker 参数拼装分别由纯函数用例与 worker_reexec_cmd 直通/防劫持用例钉住。
 #[cfg(unix)]
 #[test]
 fn worker_reexec_cmd_prefers_bundled_ld_with_ojbin() {
-    let _g = ENV_LOCK.lock().unwrap();
     let t = tmpdir("worker-reexec");
     let bin_dir = t.0.join("bin");
     let ld = bin_dir.join("lib").join("ld-linux-x86-64.so.2");
@@ -211,57 +181,18 @@ fn worker_reexec_cmd_prefers_bundled_ld_with_ojbin() {
     std::fs::write(&ld, b"").unwrap();
     let oj_bin = bin_dir.join("oj.bin");
     std::fs::write(&oj_bin, b"").unwrap();
-    // Safety: 单测独占进程内 oj 私有 env 键，设值后立即断言并清理（ENV_LOCK 串行化）。
-    unsafe {
-        std::env::set_var("OJ_BUNDLED_LD", &ld);
-        std::env::set_var("OJ_BUNDLED_LIB", bin_dir.join("lib"));
-    }
-    // DSN 配置模式。
-    let args = crate::args::ServeArgs {
-        config: Some("mysql://u:p@h:3306/oj".into()),
-        ..Default::default()
-    };
-    let c = crate::supervisor::unix::worker_reexec_cmd(&args).unwrap();
+    let c = bundled_reexec_cmd(&ld, Some(ld.as_os_str())).unwrap();
     let mut got: Vec<_> = c.get_args().collect();
-    let cfg_dsn = got.split_off(3);
+    let oj_bin_arg = got.split_off(2);
+    assert_eq!(c.get_program(), ld.as_os_str());
     assert_eq!(
         got,
         [
             std::ffi::OsStr::new("--library-path"),
             bin_dir.join("lib").as_os_str(),
-            oj_bin.as_os_str(),
-        ],
-        "worker spawn 必须带随包 ld 双闸门前缀"
-    );
-    assert_eq!(
-        cfg_dsn,
-        [
-            std::ffi::OsStr::new("serve"),
-            std::ffi::OsStr::new("-c"),
-            std::ffi::OsStr::new("mysql://u:p@h:3306/oj"),
         ]
     );
-    // YAML 配置模式。
-    let args = crate::args::ServeArgs {
-        config: Some("./config-release.yaml".into()),
-        ..Default::default()
-    };
-    let c = crate::supervisor::unix::worker_reexec_cmd(&args).unwrap();
-    // Safety: 同上，收尾清理。
-    unsafe {
-        std::env::remove_var("OJ_BUNDLED_LD");
-        std::env::remove_var("OJ_BUNDLED_LIB");
-    }
-    assert_eq!(c.get_program(), ld.as_os_str());
-    let got: Vec<_> = c.get_args().collect();
-    assert_eq!(
-        &got[3..],
-        [
-            std::ffi::OsStr::new("serve"),
-            std::ffi::OsStr::new("-c"),
-            std::ffi::OsStr::new("./config-release.yaml"),
-        ]
-    );
+    assert_eq!(oj_bin_arg, [oj_bin.as_os_str()]);
 }
 
 /// 非打包形态（env 缺省）→ 原样 current_exe + serve 参数（行为不变）。
@@ -294,28 +225,67 @@ fn worker_reexec_cmd_passthrough_without_bundled_env() {
     );
 }
 
-/// 打包形态布局异常（oj.bin 与启动器都不在）→ fail-fast 点名，绝不静默回落
-/// `current_exe()`（= ld-linux）：`ld-linux serve …` 或 `ld 加载 ld` 都死得不明不白。
+/// 打包形态布局异常（oj.bin 与启动器都不在）且当前映像确为加载器 → fail-fast 点名，
+/// 绝不静默回落 `current_exe()`（= ld-linux）：`ld-linux serve …` 或 `ld 加载 ld` 都死得不明不白。
 #[cfg(unix)]
 #[test]
 fn daemon_reexec_cmd_fail_fast_when_bundled_layout_broken() {
-    let _g = ENV_LOCK.lock().unwrap();
     let t = tmpdir("daemon-reexec-broken");
     let ld = t.0.join("lib").join("ld-linux-x86-64.so.2");
     std::fs::create_dir_all(ld.parent().unwrap()).unwrap();
     std::fs::write(&ld, b"").unwrap();
+    let e = bundled_reexec_cmd(&ld, Some(ld.as_os_str())).unwrap_err();
+    assert!(e.contains("bundled"), "fail-fast 须点名打包形态: {e}");
+}
+
+/// 外部 profile 误设空 `OJ_BUNDLED_LD=`（且未设 LIB）时，非打包部署的 daemon re-exec
+/// 应视同未注入，直通 current_exe()，不得报「bundled-form layout broken」。
+#[cfg(unix)]
+#[test]
+fn daemon_reexec_cmd_ignores_empty_bundled_ld() {
+    let _g = ENV_LOCK.lock().unwrap();
     // Safety: 单测独占进程内 oj 私有 env 键（ENV_LOCK 串行化）。
     unsafe {
-        std::env::set_var("OJ_BUNDLED_LD", &ld);
-        std::env::set_var("OJ_BUNDLED_LIB", t.0.join("lib"));
+        std::env::set_var("OJ_BUNDLED_LD", "");
+        std::env::remove_var("OJ_BUNDLED_LIB");
     }
-    let e = daemon_reexec_cmd().unwrap_err();
+    let r = daemon_reexec_cmd();
     // Safety: 同上，收尾清理。
     unsafe {
         std::env::remove_var("OJ_BUNDLED_LD");
+    }
+    let c = r.expect("空 OJ_BUNDLED_LD 不应触发打包形态 fail-fast");
+    assert_eq!(
+        c.get_program(),
+        std::env::current_exe().unwrap().as_os_str()
+    );
+}
+
+/// 外部 shell 残留旧打包路径 `OJ_BUNDLED_LD`，但当前进程映像是普通二进制（非 ld-linux）
+/// 时，worker spawn 须走双闸门直通 current_exe()，不得被残留 env 劫持或误报布局损坏。
+#[cfg(unix)]
+#[test]
+fn worker_reexec_cmd_ignores_stray_bundled_ld_on_non_loader_image() {
+    let _g = ENV_LOCK.lock().unwrap();
+    // Safety: 单测独占进程内 oj 私有 env 键（ENV_LOCK 串行化）。
+    unsafe {
+        std::env::set_var("OJ_BUNDLED_LD", "/nonexistent/old/lib/ld-linux-x86-64.so.2");
         std::env::remove_var("OJ_BUNDLED_LIB");
     }
-    assert!(e.contains("bundled"), "fail-fast 须点名打包形态: {e}");
+    let args = crate::args::ServeArgs {
+        config: Some("c.yaml".into()),
+        ..Default::default()
+    };
+    let r = crate::supervisor::unix::worker_reexec_cmd(&args);
+    // Safety: 同上，收尾清理。
+    unsafe {
+        std::env::remove_var("OJ_BUNDLED_LD");
+    }
+    let c = r.expect("非加载器映像不应被残留 OJ_BUNDLED_LD 劫持");
+    assert_eq!(
+        c.get_program(),
+        std::env::current_exe().unwrap().as_os_str()
+    );
 }
 
 /// 就绪管道裁决（进程内管道模拟子进程的四种结局）：

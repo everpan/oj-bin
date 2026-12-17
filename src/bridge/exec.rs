@@ -1032,7 +1032,8 @@ fn resolve_oj_command(
 }
 
 /// 进程映像是否为 glibc / musl 动态加载器（`ld-linux*` / `ld-*.so*`）。
-fn is_loader_image(exe: &std::path::Path) -> bool {
+/// 供 `"oj"` token 解析与 `oj` daemon/worker re-exec 共用同一双闸门判定。
+pub fn is_loader_image(exe: &std::path::Path) -> bool {
     let Some(name) = exe.file_name().map(|n| n.to_string_lossy()) else {
         return false;
     };

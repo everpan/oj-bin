@@ -64,24 +64,38 @@ pub(crate) fn daemonize() -> Result<(), String> {
     }
 }
 
-/// daemon re-exec 命令（unix）：打包形态（`OJ_BUNDLED_LD` 指向 `<bin>/lib/ld-linux-*`）
-/// → **直接 exec 随包 ld-linux + `<bin>/oj.bin`**。刻意不走 `<bin>/oj 启动器脚本`：
-/// 脚本经 kernel shebang 拉起**系统 /bin/sh**，DIR 计算还要 fork 子 shell exec
-/// `readlink`/`dirname`——整段中间层都是系统 glibc，宿主这段任何异常（sh 变体 /
-/// coreutils 缺失 / exec 受限）都让 daemon 子进程死得悄无声息（stdio 已指 /dev/null）。
-/// 直接 exec 后子进程从 fork 后第一个 exec 起全程跑随包 glibc，链条零系统组件。
-/// `<bin>/oj.bin` 缺失（异常布局）→ 回退启动器脚本（它自会重放 ld 链）；非打包形态
-/// （env 缺省）→ 原样 re-exec 自身（bundled_reexec_cmd 直通分支）。
+/// daemon re-exec 命令（unix）：与 worker spawn 共用 [`bundled_reexec_cmd`] 双闸门解析。
 #[cfg(unix)]
 pub(crate) fn daemon_reexec_cmd() -> Result<std::process::Command, String> {
-    if let Some(ld) = std::env::var_os("OJ_BUNDLED_LD") {
-        let ld = std::path::PathBuf::from(ld);
+    let exe = std::env::current_exe().map_err(|e| format!("daemon: current_exe: {e}"))?;
+    bundled_reexec_cmd(&exe, std::env::var_os("OJ_BUNDLED_LD").as_deref())
+}
+
+/// 构造 daemon / worker re-exec 命令（双闸门：非空 `OJ_BUNDLED_LD` **且** `exe` 确为
+/// 加载器映像 `ld-linux*` / `ld-*.so*`）→ **直接 exec 随包 ld-linux + `<bin>/oj.bin`**。
+/// 刻意不走 `<bin>/oj 启动器脚本`：脚本经 kernel shebang 拉起**系统 /bin/sh**，DIR 计算
+/// 还要 fork 子 shell exec `readlink`/`dirname`——整段中间层都是系统 glibc，宿主这段任何
+/// 异常（sh 变体 / coreutils 缺失 / exec 受限）都让子进程死得悄无声息。
+/// 打包形态下进程经 `exec ld-linux` 启动，`current_exe()` 指向 ld-linux；空 env、非打包
+/// 形态或外部残留 `OJ_BUNDLED_LD`（普通二进制映像）均直通 `exe`。
+/// 双闸门命中但 `<bin>/oj.bin` 缺失 → 回退启动器脚本（它自会重放 ld 链）；两者皆缺
+/// → fail-fast 点名，不静默回落 `current_exe()`（那会把 ld-linux 当程序重放 OJ-10）。
+#[cfg(unix)]
+pub(crate) fn bundled_reexec_cmd(
+    exe: &std::path::Path,
+    bundled_ld: Option<&std::ffi::OsStr>,
+) -> Result<std::process::Command, String> {
+    if let Some(ld) = bundled_ld
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .filter(|_| only_js::bridge::exec::is_loader_image(exe))
+    {
         // <bin>/lib/ld-linux-* → <bin>；oj.bin 与 lib/ 都与 ld 同级布局（deploy.sh）。
         if let Some(bin_dir) = ld.parent().and_then(|p| p.parent()) {
             let oj_bin = bin_dir.join("oj.bin");
             if oj_bin.is_file() {
                 let lib = ld.parent().expect("ld has a parent dir").to_path_buf();
-                let mut c = std::process::Command::new(ld);
+                let mut c = std::process::Command::new(&ld);
                 c.arg("--library-path").arg(lib).arg(oj_bin);
                 return Ok(c);
             }
@@ -90,31 +104,11 @@ pub(crate) fn daemon_reexec_cmd() -> Result<std::process::Command, String> {
                 return Ok(std::process::Command::new(launcher));
             }
         }
-        // 打包形态布局异常 → fail-fast 点名（OJ-10 风格，v0.2.5）：回落 current_exe()
-        // 在打包形态下 = ld-linux 自己，`ld 加载 ld` / `ld serve …` 死得不明不白。
         return Err(format!(
             "bundled-form layout broken: OJ_BUNDLED_LD={ld:?} but neither <bin>/oj.bin nor <bin>/oj launcher exists next to it — cannot re-exec"
         ));
     }
-    let exe = std::env::current_exe().map_err(|e| format!("daemon: current_exe: {e}"))?;
-    Ok(bundled_reexec_cmd(&exe))
-}
-
-/// 构造 daemon re-exec 命令：打包形态（env 齐）→ 打包 ld-linux + --library-path + 程序路径；
-/// 否则 → 直接 re-exec 自身。
-#[cfg(unix)]
-pub(crate) fn bundled_reexec_cmd(exe: &std::path::Path) -> std::process::Command {
-    match (
-        std::env::var_os("OJ_BUNDLED_LD"),
-        std::env::var_os("OJ_BUNDLED_LIB"),
-    ) {
-        (Some(ld), Some(lib)) => {
-            let mut c = std::process::Command::new(ld);
-            c.arg("--library-path").arg(lib).arg(exe);
-            c
-        }
-        _ => std::process::Command::new(exe),
-    }
+    Ok(std::process::Command::new(exe))
 }
 
 /// re-exec 参数剥离 --daemon（长旗标独占，无短形式，精确匹配即安全）。

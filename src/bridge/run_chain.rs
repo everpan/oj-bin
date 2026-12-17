@@ -57,19 +57,13 @@ impl Bridge {
     /// 全量命名 DB + 模块加载器构造（oj server 专用路径，T10/T11 装配消费）。
     /// extras：可选能力（blob/es）单一扩展点。
     pub fn with_dbs_and_loader(
-        mut dbs: HashMap<String, Arc<dyn DataAccessor>>,
+        dbs: HashMap<String, Arc<dyn DataAccessor>>,
         kv: Arc<dyn KVStore>,
         registry: SchemaRegistry,
         inspect: bool,
         loader: Option<Arc<super::module_loader::LoaderShared>>,
         extras: Extras,
     ) -> Self {
-        // 防御：无 "default" 键时取任一实例补位（JS 侧 db = DB("default")）。
-        if !dbs.contains_key("default")
-            && let Some(first) = dbs.values().next().cloned()
-        {
-            dbs.insert("default".to_string(), first);
-        }
         let stable = StableState::from_extras(dbs, kv, loader, registry, extras);
         // mail 结果回调（HostContext.deliver，无状态 extern "C"）经进程级弱引用路由到本后端：
         // 存结果 + 本地扇出。未配置 mail 时不挂（上送被明确丢弃并告警）。

@@ -114,11 +114,11 @@ pub fn init_subreaper() {
     }
 }
 
-/// worker 子进程命令（unix）：复用 daemon re-exec 的同一套双闸门解析（OJ-10 同类
-/// 回归，v0.2.5 修复）：打包形态下进程映像是随包 ld-linux（`current_exe()` 指向它），
-/// 直接拿它当 program → `ld-linux serve -c …` 把子命令当共享对象，glibc 发行版
-/// `oj serve` 起不来。此处经 `daemon_reexec_cmd` 得到「随包 ld + --library-path +
-/// oj.bin」前缀，再拼 serve 参数；非打包形态 env 缺省原样 current_exe 直通。
+/// worker 子进程命令（unix）：复用 [`daemon_reexec_cmd`](crate::serve_cmd::daemon_reexec_cmd)
+/// 的双闸门解析（非空 `OJ_BUNDLED_LD` 且 `current_exe()` 为 ld-linux 映像）：打包形态下
+/// 进程映像是随包 ld-linux，直接 `Command::new(current_exe())` + serve 参数 →
+/// `ld-linux serve -c …` 把子命令当共享对象，glibc 发行版 `oj serve` 起不来。非打包形态
+/// 或外部残留 `OJ_BUNDLED_LD`（普通二进制映像）直通 `current_exe()`。
 pub fn worker_reexec_cmd(args: &ServeArgs) -> io::Result<std::process::Command> {
     let mut cmd =
         crate::serve_cmd::daemon_reexec_cmd().map_err(|e| io::Error::other(e.to_string()))?;
