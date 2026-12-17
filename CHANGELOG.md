@@ -16,6 +16,24 @@
 
 详见 `docs/devkit/README.md`「版本同步要求」。
 
+## v0.2.6
+
+- **修复：daemon / worker re-exec 双闸门补严（空 `OJ_BUNDLED_LD=` 与残留路径误伤）**：
+  `daemon_reexec_cmd` 原仅凭 `OJ_BUNDLED_LD` 存在即进打包分支——外部 profile 设空
+  `OJ_BUNDLED_LD=` 会让非打包部署的 `oj serve --daemon` 误报 `bundled-form layout broken`
+  退出；supervisor worker spawn 复用该路径时未校验当前进程映像，shell 残留旧打包路径
+  `OJ_BUNDLED_LD` 可能劫持普通二进制的 worker 启动。现统一收敛到 `bundled_reexec_cmd`
+  双闸门：非空 `OJ_BUNDLED_LD` **且** `current_exe()` 为加载器映像（复用
+  `only_js::bridge::exec::is_loader_image`）才走随包 ld-linux 重执行，其余一律直通
+  当前可执行文件；打包分支改为注入映像路径的纯函数回归用例。
+- **重构：五大巨型文件与四大巨型函数拆分降圈复杂度（无用户可见 API 变更）**：
+  `db_import` / `query` / `app` / `mod` / `oj-blob-s3` 五文件拆分子模块；
+  `build_select_stmt`、`op_db_query_build`、`build_statement`、`with_dbs_and_loader`、
+  `assemble_backend` 按相位拆分；新增 `StableState::from_extras` 作为 Bridge 池与
+  `App::assemble_backend` 唯一构造点（根 `StableState` 与 Bridge 一致补齐 `default`
+  库兜底并移除调用侧重复检查）；`query/` 与 `app/` 内部项可见性收窄为 `pub(super)`。
+  全量 workspace release 2452 用例 0 失败。
+
 ## v0.2.5
 
 - **修复：glibc 打包形态 supervisor/worker 子进程 spawn 丢双闸门（0.2.104→0.2.205 部署

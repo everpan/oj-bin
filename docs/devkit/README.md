@@ -777,3 +777,8 @@ v0.1.52 为评审修复版（无新 API）：`ws.broadcast` 收二进制（与 `
 > POST 触发/JS `server.reloadConfig` 审计记 `reload_api` `reload` 行、rollback 清
 > pending 与写表失败报错语义；`scenarios.md` 场景 95 验收点按 platform/fs 分化改写；
 > `SKILL.md` v0.2.3 读门禁与审计条目同步。
+>
+> v0.2.5 / v0.2.6 同步记录：无用户可见 API 变更（v0.2.5 修复 glibc 打包形态 worker spawn；
+> v0.2.6 为内部巨型文件/函数拆分 + daemon/worker re-exec 双闸门与空/残留 `OJ_BUNDLED_LD`
+> 边界修复，行为与 §「exec / 命令解析」既有双闸门契约一致），`api-manual.md` /
+> `scenarios.md` / `SKILL.md` 无需变更。
