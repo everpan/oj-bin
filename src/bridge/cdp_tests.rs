@@ -281,6 +281,16 @@ fn chrome_real_legs_launch_navigate_evaluate_pdf_close() {
     assert!(!pdf.is_empty(), "PDF 非空");
     assert_eq!(&pdf[..5], b"%PDF-", "PDF 头");
 
+    mgr.set_device_metrics(
+        id,
+        serde_json::json!({ "width": 794, "height": 1123, "deviceScaleFactor": 2, "mobile": false }),
+    )
+    .expect("setViewport");
+    let png = mgr
+        .capture_screenshot(id, serde_json::json!({ "format": "png" }))
+        .expect("screenshot");
+    assert!(png.starts_with(&[0x89, b'P', b'N', b'G']), "PNG 魔数头");
+
     mgr.close_target(id).expect("close target");
     mgr.shutdown_join();
     assert!(
@@ -543,7 +553,10 @@ fn chrome_global_evaluate_roundtrip() {
                     await chrome.setScriptExecutionDisabled(true);
                     await chrome.setScriptExecutionDisabled(false);
                     const pdf = await chrome.printToPDF({});
-                    json.ok({ v, pdfHead: String.fromCharCode(...pdf.slice(0, 5)) });
+                    await chrome.setViewport({ width: 794, height: 1123, deviceScaleFactor: 2, mobile: false });
+                    const png = await chrome.screenshot({ format: "png" });
+                    const pngHead = String.fromCharCode(...png.slice(1, 4));
+                    json.ok({ v, pdfHead: String.fromCharCode(...pdf.slice(0, 5)), pngHead });
                 })();
                 "#,
                 RequestInfo::default(),
@@ -555,6 +568,7 @@ fn chrome_global_evaluate_roundtrip() {
         v["data"].clone()
     });
     assert_eq!(v["v"], 2, "evaluate 应 resolve JSON 值: {v}");
+    assert_eq!(v["pngHead"], "PNG", "screenshot 应 resolve PNG Uint8Array: {v}");
     assert_eq!(
         v["pdfHead"], "%PDF-",
         "printToPDF 应 resolve Uint8Array: {v}"

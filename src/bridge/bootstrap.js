@@ -201,6 +201,8 @@ import {
   op_chrome_navigate,
   op_chrome_evaluate,
   op_chrome_print_pdf,
+  op_chrome_screenshot,
+  op_chrome_set_viewport,
   op_chrome_set_script_disabled,
   op_vars_get,
   op_ws_send,
@@ -2377,8 +2379,8 @@ globalThis.__ojWorkerDispatch = async (seq) => {
 // surface ChromeError messages; this glue rethrows them as the frozen envelope
 // {error:true, kind:"chrome", message} so handlers branch on kind instead of
 // parsing strings. evaluate resolves the JSON value (page exceptions reject
-// with the exception text); printToPDF resolves a Uint8Array; navigate /
-// setScriptExecutionDisabled resolve undefined.
+// with the exception text); printToPDF / screenshot resolve a Uint8Array;
+// navigate / setViewport / setScriptExecutionDisabled resolve undefined.
 function chromeFail(e) {
   throw { error: true, kind: "chrome", message: String((e && e.message) || e) };
 }
@@ -2393,6 +2395,14 @@ globalThis.chrome = {
     try {
       return await op_chrome_print_pdf(opts === undefined || opts === null ? null : opts);
     } catch (e) { chromeFail(e); }
+  },
+  screenshot: async (opts) => {
+    try {
+      return await op_chrome_screenshot(opts === undefined || opts === null ? null : opts);
+    } catch (e) { chromeFail(e); }
+  },
+  setViewport: async (opts) => {
+    try { await op_chrome_set_viewport(opts === undefined || opts === null ? null : opts); } catch (e) { chromeFail(e); }
   },
   setScriptExecutionDisabled: async (disabled) => {
     try { await op_chrome_set_script_disabled(disabled === true); } catch (e) { chromeFail(e); }

@@ -1,0 +1,2 @@
+# Cargo 构建产物；原型 dylib 不入仓（docs/19 §5：不安装进主 plugins 目录）。
+/target/

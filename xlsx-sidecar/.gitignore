@@ -1,0 +1,5 @@
+# Cargo build output. Only the prebuilt release binary is tracked (shipped to users).
+/target/*
+!/target/release/
+/target/release/*
+!/target/release/xlsx-sidecar

@@ -1,0 +1,23 @@
+[package]
+name = "oj-xlsx-sheet"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+# cdylib = 插件产物；rlib = 让 tests/ 直接调用 dispatch_core 做双跑对拍。
+# Cargo 禁 lib 名带连字符，产物为 liboj_xlsx_sheet.dylib；入 plugins_dir 时由
+# cargo xtask plugin xlsx-sheet 按 oj 命名契约归置为 libxlsx-sheet.dylib。
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# 引擎适配层只依赖上游框架骨架；op 门禁/信封/自暂存全在上游维护。
+oj-plugin-ffi = { path = "../../oj-plugin-ffi" }
+oj-sheet-framework = { path = "../oj-sheet-framework" }
+# single-thread：recalc 内联返回，handle_line 恒返回 Some。
+xlsx-sidecar = { path = "../../xlsx-sidecar", features = ["single-thread"] }
+
+[dev-dependencies]
+# 双跑对拍 harness 用：构造请求/信封断言与 base64 夹具。
+serde_json = "1"
+base64 = "0.23"

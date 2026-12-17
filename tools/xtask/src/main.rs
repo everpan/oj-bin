@@ -38,6 +38,7 @@ const PLUGINS: &[&str] = &[
     "mail",
     "ldap",
     "predict",
+    "xlsx-sheet",
 ];
 
 /// 以绝对路径声明扩展 JS 的依赖 crate（与根 crate `build.rs` 的 `CRATES` 同步）。

@@ -1417,7 +1417,50 @@ impl ChromeManager {
         Ok(bytes)
     }
 
-    /// 脚本执行开关（对应消费侧 /export/pdf 的 javaScriptEnabled:false）。
+    /// 当前 tab 截图（opts 原样透传 Page.captureScreenshot params；captureBeyondViewport
+    /// 由调用方显式给出，支持文档坐标 clip 截取视口外元素）。
+    pub fn capture_screenshot(&self, inst: u64, opts: Value) -> Result<Vec<u8>, ChromeError> {
+        self.ensure_alive(inst)?;
+        let session = self.ensure_session(inst)?;
+        let params = if opts.is_null() { json!({}) } else { opts };
+        let v = self.rpc(
+            inst,
+            "Page.captureScreenshot",
+            params,
+            Some(&session),
+            PDF_DEADLINE,
+        )?;
+        let data = v
+            .get("data")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ChromeError::Transport("chrome: screenshot missing data".into()))?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .map_err(|e| ChromeError::Transport(format!("chrome: screenshot base64: {e}")))?;
+        if bytes.len() as u64 > MAX_PDF_BYTES {
+            return Err(ChromeError::PayloadOverLimit {
+                got: bytes.len() as u64,
+                limit: MAX_PDF_BYTES,
+            });
+        }
+        Ok(bytes)
+    }
+
+    /// 当前 tab 视口覆盖（opts 原样透传 Emulation.setDeviceMetricsOverride params：
+    /// width/height/deviceScaleFactor/mobile）。
+    pub fn set_device_metrics(&self, inst: u64, opts: Value) -> Result<(), ChromeError> {
+        self.ensure_alive(inst)?;
+        let session = self.ensure_session(inst)?;
+        let params = if opts.is_null() { json!({}) } else { opts };
+        self.rpc(
+            inst,
+            "Emulation.setDeviceMetricsOverride",
+            params,
+            Some(&session),
+            RPC_DEADLINE,
+        )?;
+        Ok(())
+    }
     /// 真 Chrome 冒烟核实：disable 后 Runtime.evaluate 仍可用，页面脚本不执行。
     pub fn set_script_execution_disabled(
         &self,
@@ -1567,6 +1610,40 @@ pub async fn op_chrome_print_pdf(
     tokio::task::spawn_blocking(move || {
         let inst = mgr.ensure_active()?;
         mgr.print_to_pdf(inst, opts)
+    })
+    .await
+    .map_err(|e| JsErrorBox::generic(format!("chrome: blocking pool: {e}")))?
+    .map_err(|e| JsErrorBox::generic(e.to_string()))
+}
+
+/// `chrome.screenshot(opts?)`：opts 原样透传 Page.captureScreenshot params；
+/// resolve PNG/JPEG Uint8Array。
+#[op2]
+#[buffer]
+pub async fn op_chrome_screenshot(
+    state: Rc<RefCell<OpState>>,
+    #[serde] opts: serde_json::Value,
+) -> Result<Vec<u8>, JsErrorBox> {
+    let mgr = chrome_mgr(&state.borrow())?;
+    tokio::task::spawn_blocking(move || {
+        let inst = mgr.ensure_active()?;
+        mgr.capture_screenshot(inst, opts)
+    })
+    .await
+    .map_err(|e| JsErrorBox::generic(format!("chrome: blocking pool: {e}")))?
+    .map_err(|e| JsErrorBox::generic(e.to_string()))
+}
+
+/// `chrome.setViewport(opts)`：opts 原样透传 Emulation.setDeviceMetricsOverride params。
+#[op2]
+pub async fn op_chrome_set_viewport(
+    state: Rc<RefCell<OpState>>,
+    #[serde] opts: serde_json::Value,
+) -> Result<(), JsErrorBox> {
+    let mgr = chrome_mgr(&state.borrow())?;
+    tokio::task::spawn_blocking(move || {
+        let inst = mgr.ensure_active()?;
+        mgr.set_device_metrics(inst, opts)
     })
     .await
     .map_err(|e| JsErrorBox::generic(format!("chrome: blocking pool: {e}")))?

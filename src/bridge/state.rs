@@ -893,6 +893,8 @@ deno_core::extension!(
         super::cdp::op_chrome_navigate,
         super::cdp::op_chrome_evaluate,
         super::cdp::op_chrome_print_pdf,
+        super::cdp::op_chrome_screenshot,
+        super::cdp::op_chrome_set_viewport,
         super::cdp::op_chrome_set_script_disabled,
         super::node_compat::op_nc_digest,
         super::node_compat::op_nc_hmac,
