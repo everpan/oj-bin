@@ -148,21 +148,10 @@ mod legacy_view;
 mod mounts;
 mod worker_init;
 
-// 以下 glob 的使用者主要是 tests 的 `use super::*`（rustc unused 分析不追
-// glob 链，故显式 allow）；lib 侧经类型/函数路径直呼，不依赖 glob。
-#[allow(unused_imports)]
-pub(crate) use assemble::*;
 pub use assemble::{
     assemble_backend, build_ldap_backend, build_mail_backend, drain_mail_backend, ext_boot_spec,
 };
-#[allow(unused_imports)]
-pub(crate) use gates::*;
-#[allow(unused_imports)]
-pub(crate) use legacy_view::*;
-#[allow(unused_imports)]
-pub(crate) use mounts::*;
-#[allow(unused_imports)]
-pub(crate) use worker_init::*;
+pub(crate) use mounts::resolve_mounts;
 
 #[cfg(test)]
 #[path = "app_tests.rs"]

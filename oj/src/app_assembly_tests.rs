@@ -3,6 +3,7 @@
 //! - 抢注拦截：热装特权名模块必须 fail-fast（点名），已部署的平台模块不误伤；
 //! - 空锁门：冷启动空锁 = 忘跑 `oj build`（Err）；复用路径空锁 = 合法卸载全部（Ok）。
 
+use super::assemble::*;
 use super::*;
 use only_js::bridge::Bus;
 use only_js::bridge::InMemoryKV;

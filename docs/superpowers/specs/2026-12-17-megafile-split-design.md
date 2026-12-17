@@ -201,6 +201,43 @@
 - 拆分途中发现的第三处巨型函数（≤50 行余量）是否顺手拆（判断标准：拆后可读性明显提升
   且不扩测试面）。
 
+## 专项批次实现记录（2026-12-17 第二轮：巨函数相位拆分 + DRY + 可见性收窄）
+
+实施计划：`docs/superpowers/plans/2026-12-17-megafile-split-functions.md`。
+
+- **③ query 巨函数清零**：
+  - `select.rs`：`build_select_stmt` 339 → 21 行主流程 + 四相位 `resolve_select_ctx` /
+    `apply_select_columns` / `apply_select_joins` / `apply_select_tail`（最大 172 行）。
+  - `verb.rs`：`op_db_query_build` 315 → 52 行主流程 + 四相位 `prepare_query_build` /
+    `exec_quota_and_timeout` / `execute_query_route` / `settle_query_quota`；
+    `build_statement` 200 → 26 行按动词分派 + `build_insert_stmt` / `build_update_stmt` /
+    `build_delete_stmt`。
+  - 生产 DRY 合并点：三处重复的错误画像+结构化错误还原提取为 `trace_query_error`，
+    两处 `Exec::Owned` 回滚提取为 `rollback_owned`。
+  - 保留 `resolve_target` + `Exec` 绑定在 `op_db_query_build` 内（`Exec::Pool` 借用局部
+    `target`，拆出函数需改 `ActiveTx` 为 `Arc<Mutex>`，裁决不动跨模块结构）。
+- **④⑤ StableState 单一构造点 + assemble_backend 相位拆分**：
+  - `state.rs`：`Extras` 派生 `Clone`；新增 `StableState::from_extras(dbs, kv, loader, registry, extras)`
+    作为 Bridge 池与 `App::assemble_backend` 的唯一构造点。
+  - `run_chain.rs`：`with_dbs_and_loader` 197 → 44 行（default 兜底 → `from_extras` →
+    mail deliver → KillSwitch/RuntimePool）。
+  - `assemble.rs`：`assemble_backend` 804 → ~130 行编排 + `AssembleScope` 收参 +
+    四相位 `assemble_plugins_and_kv` / `assemble_data_plane` / `assemble_messaging` /
+    `assemble_policy_registries`；DRY 合并点：原 260 行闭包影子绑定 + `Extras` 字面量 +
+    手写 `StableState` 字面量收敛为单一 `extras` 累积（四相位边装配边写入，`work` 在
+    `WorkerManager` 建成后回填，`make_bridge_of` 克隆模板并覆盖 `tasks_flag`/`work`）。
+- **可见性收窄（deferred minor 闭环）**：
+  - `query/*.rs` 内部项 `pub(crate)` → `pub(super)`（子模块直接 `use super::<sub>::*`）；
+    仅 `escape_like`/`to_qv`/`lookup`/`build_sql`/`value_to_json`/`op_db_query_build`/
+    `op_db_query_sql` 经 `query.rs` 精确 `pub(crate) use` 供 bridge 兄弟模块消费。
+  - `app/*.rs` 内部项 `pub(crate)` → `pub(super)`；仅 `resolve_mounts` 保留 `pub(crate)`
+    （`ResolvedMountKind::api` 为 `pub`，供 `serve_cmd` 经公开返回类型调用）。
+  - 删除 `query.rs` / `app.rs` 全部 9 处 `#[allow(unused_imports)] pub(crate) use ...::*`；
+    测试文件仅补子模块 `use` 行（`query_tests.rs` +1、`app_tests.rs` +1、
+    `app_assembly_tests.rs` +1），正文断言零改动。
+- **门禁**：fmt ✓ / workspace clippy `-D warnings` ✓ / workspace `cargo test --release`
+  2451 passed 0 failed（`only-js` 1351、`query` 138、`oj` lib 396 + e2e 71 与基线逐条一致）。
+
 ## 验收清单
 
 - [x] 5 文件全部完成，无 `#[allow(clippy::too_many_lines)]` 残留于这些文件

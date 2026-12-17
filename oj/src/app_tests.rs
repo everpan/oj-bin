@@ -1,4 +1,5 @@
 use super::*;
+use super::{assemble::*, gates::*, legacy_view::*, mounts::*};
 use crate::serve_cmd::Registries;
 use only_js::config;
 use only_js::config::Config;

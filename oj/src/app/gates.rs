@@ -6,7 +6,7 @@ use serve::routes;
 
 /// 表归属守卫模式（§5.3，装配第 10 步）：`warn`（默认，违规仅告警）| `deny`（违规拒绝）；
 /// 非法值 fail-fast。
-pub(crate) fn ownership_deny_of(cfg: &Config) -> Result<bool, String> {
+pub(super) fn ownership_deny_of(cfg: &Config) -> Result<bool, String> {
     match cfg.server.ownership_guard.as_deref() {
         None | Some("warn") => Ok(false),
         Some("deny") => Ok(true),
@@ -18,7 +18,7 @@ pub(crate) fn ownership_deny_of(cfg: &Config) -> Result<bool, String> {
 
 /// 多租户 SQL 防护模式（tenant.sql_guard）：enable=false 而 guard 非 Off → warn
 /// （防误以为已防护）；非法值已在 config 反序列化期 fail-fast。
-pub(crate) fn sql_guard_of(cfg: &Config) -> SqlGuard {
+pub(super) fn sql_guard_of(cfg: &Config) -> SqlGuard {
     let g = cfg.tenant.sql_guard;
     if !cfg.tenant.enable && g != SqlGuard::Off {
         eprintln!(
@@ -35,7 +35,7 @@ pub(crate) fn sql_guard_of(cfg: &Config) -> SqlGuard {
 /// 留痕并跳过该挂载（其 /mcp 请求期 -32603 的既有行为不变，REST 不受影响）；
 /// 只有「裁剪后的实际暴露集里净化名恰为元工具保留名」才拒启（fail-fast 意图
 /// 收窄到保留名本身：被白名单排除的模块不参与校验——不暴露就不该阻断启动）。
-pub(crate) fn scan_reserved_tool_names(
+pub(super) fn scan_reserved_tool_names(
     tables: &[(String, routes::RouteTable)],
     modules: Option<&Vec<String>>,
 ) -> Result<(), String> {
@@ -66,7 +66,7 @@ pub(crate) fn scan_reserved_tool_names(
 
 /// 迁移门禁取值（§4.6，装配与 HTTP 层共用）：dev（ts）默认 auto，release 默认 verify；
 /// `migrate_on_start: off` 为逃生门；非法值在 HTTP 层 match 处 fail-fast。
-pub(crate) fn migrate_gate_of(cfg: &Config, ts: bool) -> &str {
+pub(super) fn migrate_gate_of(cfg: &Config, ts: bool) -> &str {
     cfg.server
         .migrate_on_start
         .as_deref()
@@ -81,7 +81,7 @@ pub(crate) fn migrate_gate_of(cfg: &Config, ts: bool) -> &str {
 /// 无保护）；用 [`serve::path_matches`] 对全部已注册路由 pattern 试匹配，命中 0 条 → 拒并
 /// 点名 pattern 与路由数。匹配集 = 各 api 挂载路由表全键（保留路径 /health、/plugins 与 WS
 /// 挂载不经 run_route、不消费 route_timeouts，天然不在集合内——只命中它们的配置会被拒）。
-pub(crate) fn validate_route_timeouts(
+pub(super) fn validate_route_timeouts(
     patterns: &[String],
     route_keys: &[String],
 ) -> Result<(), String> {
@@ -112,7 +112,7 @@ pub(crate) fn validate_route_timeouts(
 /// auth 插件且未显式 `allow_anonymous` → 拒启。否则端点匿名暴露全路由的机器可读
 /// 目录 + 调用面，比业务路由自身的暴露面更糟（机器可枚举、广告化）。两端口径
 /// 必须一致：/rpc 与 /mcp 共用执行链，暴露面相同。
-pub(crate) fn validate_mcp_gate(
+pub(super) fn validate_mcp_gate(
     gate: &impl GateLike,
     what: &str,
     auth_present: bool,
@@ -128,7 +128,7 @@ pub(crate) fn validate_mcp_gate(
 }
 
 /// McpCfg/RpcCfg 的门控公共形状（避免为两条配置各写一份校验）。
-pub(crate) trait GateLike {
+pub(super) trait GateLike {
     fn enabled(&self) -> bool;
     fn allow_anonymous(&self) -> bool;
 }
@@ -157,7 +157,7 @@ impl GateLike for config::RpcCfg {
 /// 已把「redis 未配置」回落成内置 InMemoryKV——插件在位但 cfg.redis 没配目标
 /// profile 时，真实后端仍是进程本地锁/CAS，跨实例协调会假成功（评审 finding）。
 /// 反过来，配置存在却无 kv 插件会更早在 `connect_kv` fail-fast，故此处只需看配置。
-pub(crate) fn kv_is_distributed(cfg: &Config, redis_key: &str) -> bool {
+pub(super) fn kv_is_distributed(cfg: &Config, redis_key: &str) -> bool {
     cfg.redis.contains_key(redis_key)
 }
 
@@ -165,7 +165,7 @@ pub(crate) fn kv_is_distributed(cfg: &Config, redis_key: &str) -> bool {
 /// rooms_cluster 装配门禁（REF-04，v0.1.140）：两个「假集群」悬崖——本地 broker 中继
 /// 永远出不了进程；内存 KV 的 lock/CAS 进程本地，跨实例协调假成功。缺一启动拒绝，
 /// 错误信息点名条件 + 修法 + 单实例提示（供 `rooms_cluster_gate` 单测断言文案）。
-pub(crate) fn rooms_cluster_gate(
+pub(super) fn rooms_cluster_gate(
     broker_kind: &str,
     kv_backed_by_redis: bool,
 ) -> Result<(), String> {

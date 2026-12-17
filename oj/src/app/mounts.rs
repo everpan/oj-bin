@@ -17,7 +17,7 @@ use serve::routes;
 /// `server.static` → serve 侧选项（v0.1.116 OJ-9/10）。装配期 fail-fast：quality/level
 /// 越界、policy 非法；cache_dir 三态解析（未配置=config_dir/compress-cache、显式 ""=关、
 /// 其余相对 → 相对 config_dir，`logs_dir` 同款）。compression=false → layer None（关）。
-pub(crate) fn static_opts_of(
+pub(super) fn static_opts_of(
     sc: &config::StaticConf,
     config_dir: &std::path::Path,
 ) -> Result<(Option<serve::StaticLayerOpts>, serve::CachePolicy), String> {
@@ -85,7 +85,7 @@ pub(crate) fn static_opts_of(
     ))
 }
 
-pub(crate) fn validate_html_meta_handler(
+pub(super) fn validate_html_meta_handler(
     cfg: &Config,
     tables: &[(String, routes::RouteTable)],
 ) -> Result<(), String> {
@@ -122,7 +122,7 @@ pub(crate) fn validate_html_meta_handler(
 }
 
 /// 静态目录绝对化 + canonicalize（缺失/非目录 → fail-fast）。
-pub(crate) fn static_dir(config_dir: &Path, r: &str) -> Result<PathBuf, String> {
+pub(super) fn static_dir(config_dir: &Path, r: &str) -> Result<PathBuf, String> {
     let p = Path::new(r);
     let p = if p.is_absolute() {
         p.to_path_buf()
@@ -155,7 +155,7 @@ pub enum ResolvedMountKind {
 }
 
 impl ResolvedMountKind {
-    pub(crate) fn api(&self) -> Option<(&Path, bool)> {
+    pub fn api(&self) -> Option<(&Path, bool)> {
         match self {
             ResolvedMountKind::Api { dir, ts } => Some((dir, *ts)),
             _ => None,
@@ -244,7 +244,7 @@ pub(crate) fn resolve_mounts(
 
 /// 证书加载 + 校验 + 热加载 watcher（装配第 21 步）。启动期 `Expired`（宽限已过）→ 拒启；
 /// `Grace` 只告警；运行中过期由 watcher 切状态（handle 内仅限制 GET），服务不中断。
-pub(crate) fn load_cert_with_watcher(
+pub(super) fn load_cert_with_watcher(
     cfg: &Config,
     config_dir: &Path,
 ) -> Result<(SharedCertStatus, SharedCertValidUntil), String> {

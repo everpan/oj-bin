@@ -9,7 +9,7 @@ use super::super::registry::SchemaRegistry;
 /// 过滤操作符（类型化枚举，拒绝未知 `$op`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum Op {
+pub(super) enum Op {
     Eq,
     Ne,
     Gt,
@@ -29,23 +29,23 @@ pub(crate) enum Op {
 /// 单条过滤条件（列名 + 操作符 + 值；subquery 见 Phase 8——值/子查询互斥在编译期报）。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Cond {
-    pub(crate) field: String,
-    pub(crate) op: Op,
+pub(super) struct Cond {
+    pub(super) field: String,
+    pub(super) op: Op,
     #[serde(default)]
-    pub(crate) value: Option<Value>,
+    pub(super) value: Option<Value>,
     #[serde(default)]
     /// LIKE 的 ESCAPE 转义符（单个字符，缺省 `\`）。只影响 `like` 与语义化模糊 op。
-    pub(crate) escape: Option<String>,
+    pub(super) escape: Option<String>,
     #[serde(default)]
-    pub(crate) subquery: Option<Box<QueryReq>>,
+    pub(super) subquery: Option<Box<QueryReq>>,
 }
 
 /// 嵌套条件树（对齐 xorm And/Or/Not）。不用 untagged（serde 在 untagged 内
 /// deny_unknown_fields 不生效，{field,op,value,or:[...]} 会被静默降级为 Leaf）——
 /// 手写 Deserialize 按键唯一分发，多余键显式报错。
 #[derive(Debug, Clone)]
-pub(crate) enum CondTree {
+pub(super) enum CondTree {
     Leaf(Cond),
     And(Vec<CondTree>),
     Or(Vec<CondTree>),
@@ -102,10 +102,10 @@ impl<'de> Deserialize<'de> for CondTree {
 
 /// 排序项。
 #[derive(Debug, Clone, Deserialize)]
-pub(crate) struct OrderBy {
-    pub(crate) field: String,
+pub(super) struct OrderBy {
+    pub(super) field: String,
     #[serde(default)]
-    pub(crate) dir: Option<String>,
+    pub(super) dir: Option<String>,
 }
 
 /// 表引用：`name` 是 registry 真名（归属守卫 / 租户判定 / 列类型查询一律用它），
@@ -116,20 +116,20 @@ pub(crate) struct OrderBy {
 /// 以及 `scoped("t as u")` → `reg.get` 为 None → **租户条件完全不注入**。
 /// 类型化后入口只解析一次，此后两个用途在类型上就分开了（v0.1.81）。
 #[derive(Debug, Clone)]
-pub(crate) struct TableRef {
-    pub(crate) name: String,
-    pub(crate) alias: Option<String>,
+pub(super) struct TableRef {
+    pub(super) name: String,
+    pub(super) alias: Option<String>,
 }
 
 impl TableRef {
     /// SQL 侧表标识：有别名则用别名（FROM 已渲染成 `t AS u`），否则用真名。
-    pub(crate) fn sql_name(&self) -> &str {
+    pub(super) fn sql_name(&self) -> &str {
         self.alias.as_deref().unwrap_or(&self.name)
     }
 }
 
 /// FROM：有别名渲染 `t AS u`，否则逐字节保持现状（v0.1.81）。
-pub(crate) fn from_or_as(q: &mut SelectStatement, t: &TableRef) {
+pub(super) fn from_or_as(q: &mut SelectStatement, t: &TableRef) {
     match &t.alias {
         Some(a) => {
             q.from_as(Alias::new(&t.name), Alias::new(a));
@@ -141,7 +141,7 @@ pub(crate) fn from_or_as(q: &mut SelectStatement, t: &TableRef) {
 }
 
 /// JOIN：与 `from_or_as` 同形（别名可缺席），ON 子句原样带入。
-pub(crate) fn join_or_as(
+pub(super) fn join_or_as(
     q: &mut SelectStatement,
     kind: sea_query::JoinType,
     t: &TableRef,
@@ -200,7 +200,7 @@ impl<'de> Deserialize<'de> for TableRef {
 /// `"t as u"` → `("t", Some("u"))`。
 /// **只认「空格 as 空格」单一形态**——表名里含 "as" 子串（如 `cast_as`）不会被误切，
 /// 且形态唯一可避免因 `as`/`AS`/多空格产生的解析分歧。
-pub(crate) fn split_table_alias(s: &str) -> (String, Option<String>) {
+pub(super) fn split_table_alias(s: &str) -> (String, Option<String>) {
     match s.split_once(" as ") {
         Some((t, a)) if !t.is_empty() && !a.is_empty() => (t.to_string(), Some(a.to_string())),
         _ => (s.to_string(), None),
@@ -210,7 +210,7 @@ pub(crate) fn split_table_alias(s: &str) -> (String, Option<String>) {
 /// join 种类（right 不做：sqlite 旧版本不支持且无用例）。
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum JoinKind {
+pub(super) enum JoinKind {
     #[default]
     Inner,
     Left,
@@ -224,7 +224,7 @@ pub(crate) enum JoinKind {
 /// `{left, right, op}` 这种自以为能写 op 的形态会被**静默降级**成列对列（旧实现
 /// 正是靠 derive + deny_unknown_fields 挡住的，改枚举不能把这个保障丢掉）。
 #[derive(Debug, Clone)]
-pub(crate) enum OnPair {
+pub(super) enum OnPair {
     Cols { left: String, right: String },
     Val { left: String, op: Op, value: Value },
 }
@@ -294,23 +294,23 @@ impl<'de> Deserialize<'de> for OnPair {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub(crate) struct Join {
-    pub(crate) table: TableRef,
+pub(super) struct Join {
+    pub(super) table: TableRef,
     #[serde(default)]
-    pub(crate) kind: JoinKind,
-    pub(crate) on: Vec<OnPair>,
+    pub(super) kind: JoinKind,
+    pub(super) on: Vec<OnPair>,
     /// 多租户防护注入（apply_tenant 无条件覆盖——fromJSON 喂入的 JS 预设值不可信；
     /// build_select_stmt 消费）。
     /// 进 ON 子句而非 WHERE——LEFT JOIN 注入 WHERE 会静默变 INNER JOIN（评审 P2-9）。
     /// 类型是 `Value`（v0.1.24）：列类型为数值时注入的就是数值/大整数标记。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) tenant_id: Option<Value>,
+    pub(super) tenant_id: Option<Value>,
 }
 
 /// 查询动词（serde default = select，旧线格式零迁移）。
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum Verb {
+pub(super) enum Verb {
     #[default]
     Select,
     Insert,
@@ -321,7 +321,7 @@ pub(crate) enum Verb {
 /// 聚合函数（类型化枚举，非自由字符串——红线）。
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum AggFn {
+pub(super) enum AggFn {
     Count,
     Sum,
     Avg,
@@ -332,16 +332,16 @@ pub(crate) enum AggFn {
 /// 聚合列参数（deny_unknown_fields 拒绝多余键）。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct AggSpec {
+pub(super) struct AggSpec {
     #[serde(rename = "fn")]
-    pub(crate) r#fn: AggFn,
+    pub(super) r#fn: AggFn,
     #[serde(default)]
-    pub(crate) field: Option<String>,
+    pub(super) field: Option<String>,
     #[serde(rename = "as", default)]
-    pub(crate) r#as: Option<String>,
+    pub(super) r#as: Option<String>,
     /// count(distinct col)（v0.1.82）：仅 count 消费；其余聚合带此键显式拒绝。
     #[serde(default)]
-    pub(crate) distinct: bool,
+    pub(super) distinct: bool,
 }
 
 /// 字面量列 `{lit: <value>, as: <alias>}`（v0.1.81）：给结果集补一列常量，
@@ -349,41 +349,41 @@ pub(crate) struct AggSpec {
 /// 值走绑定参数；三方言对裸参数的容忍度不同，故按方言决定是否套 CAST。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct LitSpec {
-    pub(crate) lit: Value,
+pub(super) struct LitSpec {
+    pub(super) lit: Value,
     #[serde(rename = "as")]
-    pub(crate) r#as: String,
+    pub(super) r#as: String,
 }
 
 /// case 列 `{case:{when,else?}, as}`（searched case only；then/else 只允许 JSON 值，
 /// 走绑定参数）。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct CaseSpec {
-    pub(crate) case: CaseBody,
+pub(super) struct CaseSpec {
+    pub(super) case: CaseBody,
     #[serde(rename = "as")]
-    pub(crate) r#as: String,
+    pub(super) r#as: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct CaseBody {
-    pub(crate) when: Vec<CaseWhen>,
+pub(super) struct CaseBody {
+    pub(super) when: Vec<CaseWhen>,
     #[serde(default, rename = "else")]
-    pub(crate) r#else: Option<Value>,
+    pub(super) r#else: Option<Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct CaseWhen {
-    pub(crate) cond: CondTree,
-    pub(crate) then: Value,
+pub(super) struct CaseWhen {
+    pub(super) cond: CondTree,
+    pub(super) then: Value,
 }
 
 /// 窗口函数（frame 不做）。
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum WinFn {
+pub(super) enum WinFn {
     RowNumber,
     Rank,
     DenseRank,
@@ -392,21 +392,21 @@ pub(crate) enum WinFn {
 /// 窗口列 `{window:{fn, partition_by?, order_by?}, as}`。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct WindowSpec {
-    pub(crate) window: WindowBody,
+pub(super) struct WindowSpec {
+    pub(super) window: WindowBody,
     #[serde(rename = "as")]
-    pub(crate) r#as: String,
+    pub(super) r#as: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct WindowBody {
+pub(super) struct WindowBody {
     #[serde(rename = "fn")]
-    pub(crate) r#fn: WinFn,
+    pub(super) r#fn: WinFn,
     #[serde(default)]
-    pub(crate) partition_by: Vec<String>,
+    pub(super) partition_by: Vec<String>,
     #[serde(default)]
-    pub(crate) order_by: Vec<OrderBy>,
+    pub(super) order_by: Vec<OrderBy>,
 }
 
 /// select 列：列名（可限定 "t.col"）、聚合 {fn, field?, as?}、case 列 {case, as}、
@@ -415,7 +415,7 @@ pub(crate) struct WindowBody {
 /// "did not match any variant"，unknown variant 文案不可见）；对象键互不重叠
 /// （fn / case / window），按键分发精确且保留各 spec 的原生报错。
 #[derive(Debug, Clone)]
-pub(crate) enum ColSpec {
+pub(super) enum ColSpec {
     Name(String),
     /// `select(["*"])` 的全列形态（v0.1.81）：展开为 registry 全列，
     /// 与「不写 select」同义，只允许单独出现。
@@ -464,7 +464,7 @@ impl<'de> Deserialize<'de> for ColSpec {
 }
 
 /// 别名形状纵深校验（发射只经 Alias::new 引号包裹，正则再挡一层）。
-pub(crate) fn check_alias(a: &str) -> Result<(), JsErrorBox> {
+pub(super) fn check_alias(a: &str) -> Result<(), JsErrorBox> {
     let ok = !a.is_empty()
         && a.bytes()
             .enumerate()
@@ -478,72 +478,72 @@ pub(crate) fn check_alias(a: &str) -> Result<(), JsErrorBox> {
 
 /// 一次查询构建请求（结构化，非 SQL 字符串）。
 #[derive(Debug, Clone, Deserialize)]
-pub(crate) struct QueryReq {
+pub(super) struct QueryReq {
     /// 目标命名库（bootstrap 的 queryBuilder 填入；缺省 default）。
     #[serde(default = "default_db")]
-    pub(crate) db: String,
-    pub(crate) table: TableRef,
+    pub(super) db: String,
+    pub(super) table: TableRef,
     #[serde(default)]
-    pub(crate) verb: Verb,
+    pub(super) verb: Verb,
     #[serde(default)]
-    pub(crate) values: Vec<serde_json::Map<String, Value>>,
+    pub(super) values: Vec<serde_json::Map<String, Value>>,
     #[serde(default)]
-    pub(crate) sets: serde_json::Map<String, Value>,
+    pub(super) sets: serde_json::Map<String, Value>,
     /// insert 返回列（白名单列；默认空 = 与既有行为一致，只回受影响行数）。
     /// pg/sqlite 渲染 sea-query `RETURNING` 单语句取回；mysql 无 RETURNING，
     /// 由 op 侧在同一目标（事务会话或池）上两步取 `LAST_INSERT_ID()`。
     #[serde(default)]
-    pub(crate) returning: Vec<String>,
+    pub(super) returning: Vec<String>,
     #[serde(default)]
-    pub(crate) joins: Vec<Join>,
+    pub(super) joins: Vec<Join>,
     #[serde(default)]
-    pub(crate) columns: Vec<ColSpec>,
+    pub(super) columns: Vec<ColSpec>,
     #[serde(default)]
-    pub(crate) distinct: bool,
+    pub(super) distinct: bool,
     #[serde(default)]
-    pub(crate) group_by: Vec<String>,
+    pub(super) group_by: Vec<String>,
     #[serde(default)]
-    pub(crate) having: Option<CondTree>,
+    pub(super) having: Option<CondTree>,
     #[serde(default)]
-    pub(crate) conditions: Vec<CondTree>,
+    pub(super) conditions: Vec<CondTree>,
     #[serde(default)]
-    pub(crate) order_by: Vec<OrderBy>,
+    pub(super) order_by: Vec<OrderBy>,
     #[serde(default)]
-    pub(crate) limit: Option<u32>,
+    pub(super) limit: Option<u32>,
     #[serde(default)]
-    pub(crate) offset: Option<u32>,
+    pub(super) offset: Option<u32>,
     #[serde(default)]
-    pub(crate) unions: Vec<UnionArm>,
+    pub(super) unions: Vec<UnionArm>,
     #[serde(default)]
-    pub(crate) with: Vec<CteReq>,
+    pub(super) with: Vec<CteReq>,
     /// 幂等插入（v0.1.81）：主键冲突时跳过而非报错。
     /// 渲染形态按方言 × （VALUES | fromSelect) 分派，见 `ignore_strategy`（v0.1.128）。
     #[serde(default)]
-    pub(crate) or_ignore: bool,
+    pub(super) or_ignore: bool,
     /// 显式整表清空（v0.1.82）：verb=delete + 无 where，渲染 `DELETE FROM t`（三方言通用；
     /// sqlite 无 TRUNCATE 语句，sea-query 的 TruncateStatement 反而不可移植）。仅 delete
     /// 承载（update 带 truncate 报错）；用户自带 where 在 op 入口 `validate_truncate` 拒绝
     /// （必须在租户注入前——注入的 `tenant_id = ?` 叶是引擎写的，不是用户的）。
     #[serde(default)]
-    pub(crate) truncate: bool,
+    pub(super) truncate: bool,
     /// insert 的数据源改为一条 select（v0.1.81）：与 `values` 互斥。
     #[serde(default)]
-    pub(crate) from_select: Option<Box<QueryReq>>,
+    pub(super) from_select: Option<Box<QueryReq>>,
     /// `from_select` 路径下的目标列清单（必须与源 select 输出列数一致）。
     #[serde(default)]
-    pub(crate) insert_cols: Vec<String>,
+    pub(super) insert_cols: Vec<String>,
     /// 语句级租户覆盖（需求 #8.5，链方法 `forTenant(id)`）：本语句以该租户 id
     /// 注入 tenant_id 条件——**只换注入值，不关闭防护**（结构化条件照常生效，
     /// 写侧校验照常）。字段随 QueryReq 逐语句传递，不碰 ReqState，故同请求
     /// 其他语句仍注入当前租户、toSQL 与 run 天然一致。id 必须服务端派生（红线）。
     /// 只许出现在**顶层**语句；嵌套 req 带此键由 `reject_nested_tenant` 拒绝。
     #[serde(default)]
-    pub(crate) tenant_id: Option<String>,
+    pub(super) tenant_id: Option<String>,
 }
 
 /// orIgnore 的方言 × 形态分派（v0.1.128 统一入口）：新方言 / 新形态只改这张表。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum IgnoreStrategy {
+pub(super) enum IgnoreStrategy {
     /// sea-query on_conflict：sqlite/pg 的 VALUES、pg 的 fromSelect。
     OnConflictDoNothing,
     /// 生成串前缀补丁：sqlite fromSelect——upsert 子句只能跟 VALUES，但冲突
@@ -557,7 +557,7 @@ pub(crate) enum IgnoreStrategy {
 }
 
 /// 分派表：方言是必需的——`lit` 的 CAST 形态与 `orIgnore` 的方言分派都要它。
-pub(crate) fn ignore_strategy(d: Dialect, from_select: bool) -> IgnoreStrategy {
+pub(super) fn ignore_strategy(d: Dialect, from_select: bool) -> IgnoreStrategy {
     match (d, from_select) {
         (Dialect::Sqlite, true) => IgnoreStrategy::SqliteOrIgnorePrefix,
         (Dialect::MySql, true) => IgnoreStrategy::MySqlInsertIgnorePrefix,
@@ -566,7 +566,7 @@ pub(crate) fn ignore_strategy(d: Dialect, from_select: bool) -> IgnoreStrategy {
     }
 }
 
-pub(crate) fn default_db() -> String {
+pub(super) fn default_db() -> String {
     "default".into()
 }
 
@@ -615,7 +615,7 @@ impl QueryLimits {
     }
 
     /// 归一化：显式 limit → clamp 到 max_limit；未给 → default_limit。返回实际生效值。
-    pub(crate) fn applied(&self, explicit: Option<u32>) -> u32 {
+    pub(super) fn applied(&self, explicit: Option<u32>) -> u32 {
         match explicit {
             // Ord::min 全路径限定：sea-query 的 ExprTrait 也为 u32 提供了 min。
             Some(l) => Ord::min(l, self.max_limit),
@@ -628,9 +628,9 @@ impl QueryLimits {
 /// 方言是必需的——`lit` 的 CAST 形态与 `orIgnore` 的方言分派都要它，
 /// 而它们可能出现在任意嵌套层（子查询 / CTE / union 成员），不能只在顶层可见。
 #[derive(Clone, Copy)]
-pub(crate) struct Build<'a> {
-    pub(crate) reg: &'a SchemaRegistry,
-    pub(crate) dialect: Dialect,
+pub(super) struct Build<'a> {
+    pub(super) reg: &'a SchemaRegistry,
+    pub(super) dialect: Dialect,
 }
 
 use super::cond::*;

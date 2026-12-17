@@ -6,7 +6,7 @@
 // boot_runtime / spawn_runtime 供池外入口（oj test 运行时 / worker 线程）复用。
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use deno_core::error::CoreError;
 use deno_core::{JsRuntime, ModuleSpecifier};
@@ -15,7 +15,6 @@ use super::db::DataAccessor;
 use super::http::RequestInfo;
 use super::kv::KVStore;
 use super::loader::HandlerStore;
-use super::named_registry::NamedRegistry;
 use super::registry::SchemaRegistry;
 
 use super::sessions::*;
@@ -71,172 +70,7 @@ impl Bridge {
         {
             dbs.insert("default".to_string(), first);
         }
-        // 跨请求事务会话：配置与注册表分开接（装配层可注入已存在的注册表，
-        // 使热更前后同源——会话是进程级资源，不能因一次 reload 就重开表）。
-        let db_session_cfg = extras
-            .db_session
-            .clone()
-            .unwrap_or_else(|| Arc::new(super::db_policy::DbSessionSection::default()));
-        let audit_section = extras.audit_section.clone().unwrap_or_default();
-        let audit_store = extras
-            .audit
-            .clone()
-            .unwrap_or_else(|| Arc::new(super::audit::AuditStore::new(&audit_section)));
-        let tx_sessions = extras.tx_sessions.clone().unwrap_or_else(|| {
-            Arc::new(super::db_session::TxSessionRegistry::new(
-                (*db_session_cfg).clone(),
-                audit_store.clone(),
-            ))
-        });
-        let exec_sessions = extras.exec_sessions.clone().unwrap_or_default();
-        let export_section = extras.export_section.clone().unwrap_or_default();
-        let export_registry = extras
-            .export_registry
-            .clone()
-            .unwrap_or_else(|| Arc::new(super::db_export::ExportRegistry::new(&export_section)));
-        let import_section = extras.import_section.clone().unwrap_or_default();
-        let import_registry = extras
-            .import_registry
-            .clone()
-            .unwrap_or_else(|| Arc::new(super::db_import::ImportRegistry::new(&import_section)));
-        let mgmt_section = extras
-            .mgmt_section
-            .clone()
-            .unwrap_or_else(|| Arc::new(super::db_policy::MgmtSection::default()));
-        let mgmt_axes = extras
-            .mgmt_axes
-            .clone()
-            .unwrap_or_else(|| Arc::new(HashMap::new()));
-        let mgmt = extras.mgmt.clone().unwrap_or_else(|| {
-            Arc::new(super::mgmt::MgmtRegistry::new(
-                mgmt_section.max_entries,
-                mgmt_section.max_per_owner,
-            ))
-        });
-        let predict_section = extras.predict_section.clone().unwrap_or_default();
-        let predict_axes = extras
-            .predict_axes
-            .clone()
-            .unwrap_or_else(|| Arc::new(HashMap::new()));
-        let predict_cancelled = extras
-            .predict_cancelled
-            .clone()
-            .unwrap_or_else(|| Arc::new(super::predict::CancelledTicketRegistry::new()));
-        let vector_section = extras.vector_section.clone().unwrap_or_default();
-        let vector_axes = extras
-            .vector_axes
-            .clone()
-            .unwrap_or_else(|| Arc::new(HashMap::new()));
-        let vector_progress = extras
-            .vector_progress
-            .clone()
-            .unwrap_or_else(|| Arc::new(super::vector::VectorProgressRegistry::new()));
-        let secret_keys = extras.secret_keys.clone();
-        // 缺省（oj test / 嵌入式直构造）= disabled()：register 族全部
-        // not_supported / plugin_missing，静态后端不受影响。
-        let blob_dynamic = extras
-            .blob_dynamic
-            .clone()
-            .unwrap_or_else(super::blob_dynamic::BlobDynamicRegistry::disabled);
-        let blob_upload_limits = extras
-            .blob_upload_limits
-            .unwrap_or((1024 * 1024 * 1024, 5 * 1024 * 1024 * 1024));
-        // 每代装配槽：装配层穿参（Extras.assembly，跨 Bridge 单实例）优先；
-        // 缺省 = registry 参数 + Extras fallback 字段包初代（oj test / 嵌入式形态）。
-        let assembly: AssemblySlot = match extras.assembly.clone() {
-            Some(slot) => slot,
-            None => Arc::new(std::sync::RwLock::new(Arc::new(PerGenAssembly {
-                registry: Arc::new(registry),
-                modules: extras.modules.clone(),
-                sql_guard: extras.sql_guard,
-                ownership_deny: extras.ownership_deny,
-                allow_as_tenant: extras.allow_as_tenant,
-            }))),
-        };
-        let stable = Arc::new(StableState {
-            kv,
-            dbs,
-            assembly,
-            loader,
-            module_index: extras.module_index,
-            seq_ensured: std::sync::Mutex::new(std::collections::HashSet::new()),
-            blobs: extras
-                .blobs
-                .unwrap_or_else(|| Arc::new(super::blob::BlobRegistry::new())),
-            bus: extras
-                .bus
-                .unwrap_or_else(|| Arc::new(super::bus::Bus::new())),
-            es: extras.es,
-            plugins: extras.plugins,
-            db_override: extras.db_override,
-            query_limits: extras.query_limits,
-            sql_trace: extras.sql_trace,
-            boot: extras.boot,
-            input_contracts: extras.input_contracts,
-            jwt: extras.jwt,
-            oidc: extras.oidc,
-            sso: extras.sso,
-            kafkas: extras
-                .kafkas
-                .unwrap_or_else(|| Arc::new(NamedRegistry::new())),
-            rabbits: extras
-                .rabbits
-                .unwrap_or_else(|| Arc::new(NamedRegistry::new())),
-            tasks_flag: extras.tasks_flag,
-            sql_memo: Mutex::new(HashMap::new()),
-            mail: extras.mail,
-            ldap: extras.ldap,
-            db_access: extras.db_access.unwrap_or_default(),
-            db_client: extras.db_client.unwrap_or_default(),
-            db_session: db_session_cfg,
-            client_dbs: extras
-                .client_dbs
-                .unwrap_or_else(|| Arc::new(super::client_db::ClientDbRegistry::new(16))),
-            tx_sessions,
-            audit_section,
-            audit: audit_store,
-            exec_sessions,
-            export_section,
-            export_registry,
-            import_section,
-            import_registry,
-            mgmt_section,
-            mgmt_axes,
-            mgmt,
-            predict_section,
-            predict_axes,
-            predict_cancelled,
-            vector_section,
-            vector_axes,
-            vector_progress,
-            secret_keys,
-            blob_dynamic,
-            blob_upload_limits,
-            db_access_rt: extras
-                .db_access_rt
-                .unwrap_or_else(|| Arc::new(Mutex::new(HashMap::new()))),
-            db_backend: extras
-                .db_backend
-                .unwrap_or_else(|| Arc::new(super::db_backend::DbBackendRegistry::builtin())),
-            config_dir: extras
-                .config_dir
-                .unwrap_or_else(|| Arc::new(std::path::PathBuf::from("."))),
-            vars: extras.vars,
-            js_heap_limit: extras.js_heap_limit,
-            fs: extras.fs,
-            platform: extras.platform,
-            exec: extras.exec,
-            reload: extras.reload,
-            dispatch: extras
-                .dispatch
-                .unwrap_or_else(|| Arc::new(super::dispatch_bridge::DispatchSlot::new())),
-            generic_axes: extras.generic_axes.unwrap_or_default(),
-            oj_info: extras
-                .oj_info
-                .unwrap_or_else(|| Arc::new(serde_json::json!({}))),
-            work: extras.work,
-            chrome: extras.chrome,
-        });
+        let stable = StableState::from_extras(dbs, kv, loader, registry, extras);
         // mail 结果回调（HostContext.deliver，无状态 extern "C"）经进程级弱引用路由到本后端：
         // 存结果 + 本地扇出。未配置 mail 时不挂（上送被明确丢弃并告警）。
         if let Some(m) = &stable.mail {

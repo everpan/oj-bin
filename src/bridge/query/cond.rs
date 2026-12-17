@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use deno_error::JsErrorBox;
-pub(crate) use sea_query::{Alias, Expr, ExprTrait, LikeExpr, SimpleExpr, Value as Qv};
+pub(super) use sea_query::{Alias, Expr, ExprTrait, LikeExpr, SimpleExpr, Value as Qv};
 use serde_json::Value;
 
 use super::super::db::Dialect;
@@ -48,14 +48,14 @@ pub(crate) fn to_qv(v: &Value) -> Qv {
 ///
 /// 单一职责：分类只回答「这个 op 是什么形态」，编译谓词由 `Op::apply` 负责。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OpClass {
+pub(super) enum OpClass {
     Compare,
     Pattern,
     Nullary,
 }
 
 /// LIKE 默认转义符。
-pub(crate) const LIKE_ESCAPE: char = '\\';
+pub(super) const LIKE_ESCAPE: char = '\\';
 
 /// 把值里的 LIKE 元字符（`%` / `_` / 转义符自身）转成字面量。
 /// 顺序要紧：先处理转义符本身，否则 `a\b` 会漏掉反斜杠的元语义。
@@ -79,7 +79,7 @@ pub(crate) fn escape_like(s: &str, esc: char) -> String {
 ///
 /// 字面列能承载的值形态（v0.1.81）：标量，或大整数标记对象（`toBigInt()` 的产物，
 /// 它本身就是标量的载体）。对象/数组一律不算 —— 它们会被串成 `{"a":1}` 这种文本。
-pub(crate) fn lit_is_scalar(v: &Value) -> bool {
+pub(super) fn lit_is_scalar(v: &Value) -> bool {
     v.is_null()
         || matches!(v, Value::String(_) | Value::Bool(_) | Value::Number(_))
         || oj_plugin_ffi::jsint::marker_i64(v).is_some()
@@ -94,7 +94,7 @@ pub(crate) fn lit_is_scalar(v: &Value) -> bool {
 /// `could not determine data type of parameter $1`，必须保持 CAST。lit 只出现在
 /// select 列清单（`ColSpec::Lit` 仅此一处），直接源的顶层列必有目标列上下文；
 /// 嵌套子查询由调用点传 false 保持 CAST（推断只覆盖直接源顶层列清单）。
-pub(crate) fn lit_expr(v: &Value, dialect: Dialect, insert_src: bool) -> SimpleExpr {
+pub(super) fn lit_expr(v: &Value, dialect: Dialect, insert_src: bool) -> SimpleExpr {
     let e = Expr::val(to_qv(v));
     match dialect {
         Dialect::Sqlite => e,
@@ -111,7 +111,7 @@ pub(crate) fn lit_expr(v: &Value, dialect: Dialect, insert_src: bool) -> SimpleE
 /// （`Binary(col, Like, Binary(pattern, Escape, esc))`）。反过来的
 /// `Binary(Binary(col, Like, pattern), Escape, esc)` 会被 sea-query 的括号化渲染成
 /// `(col LIKE ?) ESCAPE ?` —— 语法错误。
-pub(crate) fn like_pred<T: ExprTrait>(t: T, pattern: &str, esc: char) -> SimpleExpr {
+pub(super) fn like_pred<T: ExprTrait>(t: T, pattern: &str, esc: char) -> SimpleExpr {
     let rhs = Expr::val(pattern.to_string())
         .binary(sea_query::BinOper::Escape, Expr::val(esc.to_string()));
     t.binary(sea_query::BinOper::Like, rhs)
@@ -119,7 +119,7 @@ pub(crate) fn like_pred<T: ExprTrait>(t: T, pattern: &str, esc: char) -> SimpleE
 
 impl Op {
     /// 该 op 的线上名字（`{op: "<name>"}` 里写的那个），报错文案用它。
-    pub(crate) fn name(self) -> &'static str {
+    pub(super) fn name(self) -> &'static str {
         match self {
             Op::Eq => "eq",
             Op::Ne => "ne",
@@ -136,7 +136,7 @@ impl Op {
         }
     }
 
-    pub(crate) fn class(self) -> OpClass {
+    pub(super) fn class(self) -> OpClass {
         match self {
             Op::Eq | Op::Ne | Op::Gt | Op::Gte | Op::Lt | Op::Lte | Op::In | Op::Like => {
                 OpClass::Compare
@@ -148,7 +148,7 @@ impl Op {
 
     /// 比较类 op 编译为谓词（`col <op> <value>`），值必填。
     /// 只服务 join ON 语境（那里没有 `escape` 字段，一律用默认转义符）。
-    pub(crate) fn apply<T: ExprTrait>(self, t: T, val: &Value) -> Result<SimpleExpr, JsErrorBox> {
+    pub(super) fn apply<T: ExprTrait>(self, t: T, val: &Value) -> Result<SimpleExpr, JsErrorBox> {
         let esc = LIKE_ESCAPE;
         Ok(match (self, val) {
             (Op::Eq, v) => t.eq(Expr::val(to_qv(v))),
@@ -180,7 +180,7 @@ impl Op {
 
 /// 取 LIKE 转义符：缺省 `\`；给了就必须是**单个**字符（多字符会被静默截断成第一个，
 /// 宁可报错）。
-pub(crate) fn escape_char_of(c: &Cond) -> Result<char, JsErrorBox> {
+pub(super) fn escape_char_of(c: &Cond) -> Result<char, JsErrorBox> {
     match &c.escape {
         None => Ok(LIKE_ESCAPE),
         Some(s) => {
@@ -198,7 +198,7 @@ pub(crate) fn escape_char_of(c: &Cond) -> Result<char, JsErrorBox> {
 
 /// op 编译为谓词表达式（泛化：左操作数可为任意 ExprTrait——having 别名展开复用）。
 /// `value` 为 None 时按 op 分派：eq/ne 取 NULL 右值、isnull 无值，其余报「needs value」。
-pub(crate) fn apply_op<T: ExprTrait>(t: T, c: &Cond) -> Result<SimpleExpr, JsErrorBox> {
+pub(super) fn apply_op<T: ExprTrait>(t: T, c: &Cond) -> Result<SimpleExpr, JsErrorBox> {
     let val = &c.value;
     let rhs = |v: &Value| Expr::val(to_qv(v));
     let esc = escape_char_of(c)?;
@@ -259,7 +259,7 @@ pub(crate) fn apply_op<T: ExprTrait>(t: T, c: &Cond) -> Result<SimpleExpr, JsErr
 }
 
 /// Cond 值的文本形态（数值/布尔等非字符串按 JSON 文本，与既有行为一致）。
-pub(crate) fn text_of(v: &Value) -> String {
+pub(super) fn text_of(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
         other => other.to_string(),
@@ -267,13 +267,13 @@ pub(crate) fn text_of(v: &Value) -> String {
 }
 
 /// 表来源：真实表（registry）或 CTE 虚拟表（声明列）。
-pub(crate) enum TableSrc<'a> {
+pub(super) enum TableSrc<'a> {
     Real(&'a TableDef),
     Cte(&'a [String]),
 }
 
 impl TableSrc<'_> {
-    pub(crate) fn has_column(&self, col: &str) -> bool {
+    pub(super) fn has_column(&self, col: &str) -> bool {
         match self {
             TableSrc::Real(t) => t.has_column(col),
             TableSrc::Cte(cols) => cols.iter().any(|c| c == col),
@@ -281,7 +281,7 @@ impl TableSrc<'_> {
     }
 
     /// 真实表按注册表类型判定；CTE 列无类型信息，声明即可排序。
-    pub(crate) fn is_sortable(&self, col: &str) -> bool {
+    pub(super) fn is_sortable(&self, col: &str) -> bool {
         match self {
             TableSrc::Real(t) => t.is_sortable(col),
             TableSrc::Cte(cols) => cols.iter().any(|c| c == col),
@@ -289,7 +289,7 @@ impl TableSrc<'_> {
     }
 
     /// 全列名（select 省略 columns 时的展开清单）。
-    pub(crate) fn col_names(&self) -> Vec<&str> {
+    pub(super) fn col_names(&self) -> Vec<&str> {
         match self {
             TableSrc::Real(t) => t.columns.keys().map(|s| s.as_str()).collect(),
             TableSrc::Cte(cols) => cols.iter().map(|s| s.as_str()).collect(),
@@ -298,18 +298,18 @@ impl TableSrc<'_> {
 }
 
 /// 限定列解析上下文（select/where/orderBy/groupBy/having/join on 六处共用）。
-pub(crate) struct ColCtx<'a> {
-    pub(crate) base_name: &'a str,
-    pub(crate) base: TableSrc<'a>,
-    pub(crate) joins: Vec<(&'a str, TableSrc<'a>)>,
+pub(super) struct ColCtx<'a> {
+    pub(super) base_name: &'a str,
+    pub(super) base: TableSrc<'a>,
+    pub(super) joins: Vec<(&'a str, TableSrc<'a>)>,
     /// 顶层 with 声明（未参与 FROM 的直接引用也可解析列——由 SQL 侧报错兜底）。
-    pub(crate) ctes: Vec<(&'a str, TableSrc<'a>)>,
+    pub(super) ctes: Vec<(&'a str, TableSrc<'a>)>,
 }
 
 impl ColCtx<'_> {
     /// 列引用 → 所属表来源：`"t.col"` 表段 ∈ {基表} ∪ {join 表} ∪ {CTE 名}，
     /// 列段对该来源校验；非限定仅解析基表（不查 join 表——天然拒绝歧义，强制全限定名）。
-    pub(crate) fn table_of(&self, col: &str, site: &str) -> Result<&TableSrc<'_>, JsErrorBox> {
+    pub(super) fn table_of(&self, col: &str, site: &str) -> Result<&TableSrc<'_>, JsErrorBox> {
         match col.split_once('.') {
             Some((t, c)) => {
                 let ts = if t == self.base_name {
@@ -337,13 +337,13 @@ impl ColCtx<'_> {
         }
     }
 
-    pub(crate) fn check_col(&self, col: &str, site: &str) -> Result<(), JsErrorBox> {
+    pub(super) fn check_col(&self, col: &str, site: &str) -> Result<(), JsErrorBox> {
         self.table_of(col, site).map(|_| ())
     }
 }
 
 /// 列引用 → ColumnRef（qualified → (table, col) 元组；join on 的列对列等值也用它）。
-pub(crate) fn col_ref(col: &str) -> sea_query::ColumnRef {
+pub(super) fn col_ref(col: &str) -> sea_query::ColumnRef {
     match col.split_once('.') {
         Some((t, c)) => (Alias::new(t), Alias::new(c)).into(),
         None => Alias::new(col).into(),
@@ -352,18 +352,18 @@ pub(crate) fn col_ref(col: &str) -> sea_query::ColumnRef {
 
 /// 列引用 → 列表达式。
 /// 注：sea-query 1.0 起 `SimpleExpr` 即 `Expr` 的类型别名，无需转换。
-pub(crate) fn col_simple_expr(col: &str) -> SimpleExpr {
+pub(super) fn col_simple_expr(col: &str) -> SimpleExpr {
     Expr::col(col_ref(col))
 }
 
-pub(crate) const COND_LEAF_MAX: usize = 64;
+pub(super) const COND_LEAF_MAX: usize = 64;
 
 /// 单个 CASE 列的 when 子句上限。
-pub(crate) const CASE_WHEN_MAX: usize = 16;
+pub(super) const CASE_WHEN_MAX: usize = 16;
 
 /// 嵌套 select 通用约束（site 用于报错定位：subquery/exists/union/cte）。
 /// with 的禁带判断由 Task 18 落地字段后补上（unions 已落地）。
-pub(crate) fn validate_nested(req: &QueryReq, depth: u8, site: &str) -> Result<(), JsErrorBox> {
+pub(super) fn validate_nested(req: &QueryReq, depth: u8, site: &str) -> Result<(), JsErrorBox> {
     if depth >= REQ_NEST_MAX {
         return Err(JsErrorBox::generic(format!(
             "{site}: nested select too deep"
@@ -391,7 +391,7 @@ pub(crate) fn validate_nested(req: &QueryReq, depth: u8, site: &str) -> Result<(
 
 /// 叶子内的子查询编译（where/having 叶子共用）：无 subquery → None。
 /// op ∈ in/eq/ne/gt/gte/lt/lte；value 与 subquery 互斥；isnull/like 不接受。
-pub(crate) fn leaf_subquery(
+pub(super) fn leaf_subquery(
     c: &Cond,
     ctx: &ColCtx<'_>,
     bx: Build<'_>,
@@ -443,7 +443,7 @@ pub(crate) fn leaf_subquery(
 
 /// 条件树 → SimpleExpr（树形递归一份，叶子解析由 site 注入；exists 臂由调用方注入——
 /// 子查询编译需要 reg/嵌套层数，闭包捕获而非泛化参数）。
-pub(crate) fn cond_expr_generic(
+pub(super) fn cond_expr_generic(
     t: &CondTree,
     leaf: &mut dyn FnMut(&Cond) -> Result<SimpleExpr, JsErrorBox>,
     exists: &mut dyn FnMut(&QueryReq) -> Result<SimpleExpr, JsErrorBox>,
@@ -493,7 +493,7 @@ pub(crate) fn cond_expr_generic(
 
 /// 条件树 → SimpleExpr（where 叶子：白名单列，限定列经 ColCtx 支持联表；
 /// sel_depth 为嵌套 select 层数，随子查询/exists 递归 +1）。
-pub(crate) fn cond_expr(
+pub(super) fn cond_expr(
     t: &CondTree,
     ctx: &ColCtx<'_>,
     bx: Build<'_>,
@@ -526,7 +526,7 @@ pub(crate) fn cond_expr(
 
 /// 条件树 → SimpleExpr（having 叶子：白名单列优先，未命中查聚合别名台账展开——
 /// PG 不允许 HAVING 引用 select 输出别名，展开消灭方言分叉；subquery/exists 同 where）。
-pub(crate) fn cond_expr_having(
+pub(super) fn cond_expr_having(
     t: &CondTree,
     ctx: &ColCtx<'_>,
     aliases: &HashMap<String, SimpleExpr>,

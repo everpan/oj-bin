@@ -15,12 +15,27 @@ use super::verb::*;
 /// INSERT 的 fromSelect 调用点传 true；所有嵌套边界（compare/exists 子查询、
 /// union 成员、CTE 查询）传 false——pg 的目标列类型推断只覆盖直接源顶层列清单。
 /// 不单独 build（参数由 sea-query 跨整棵语句树统一收集）。
-pub(crate) fn build_select_stmt(
+pub(super) fn build_select_stmt(
     req: &QueryReq,
     bx: Build<'_>,
     depth: u8,
     insert_src: bool,
 ) -> Result<SelectStatement, JsErrorBox> {
+    let ctx = resolve_select_ctx(req, bx)?;
+    let mut q = Query::select();
+    // 聚合别名台账（alias → 原表达式），having 展开用（Task 11）。
+    let mut agg_aliases: HashMap<String, SimpleExpr> = HashMap::new();
+    apply_select_columns(&mut q, req, &ctx, bx, depth, insert_src, &mut agg_aliases)?;
+    if req.distinct {
+        q.distinct();
+    }
+    apply_select_joins(&mut q, req, &ctx)?;
+    apply_select_tail(&mut q, req, &ctx, bx, depth, &agg_aliases)?;
+    Ok(q)
+}
+
+/// 解析基表与 join 表（CTE 名遮蔽同名真实表；自 join 未起别名 / 别名撞车 / 空 on 在此拒绝）。
+fn resolve_select_ctx<'a>(req: &'a QueryReq, bx: Build<'a>) -> Result<ColCtx<'a>, JsErrorBox> {
     // CTE 虚拟表集合（本层 with 声明；嵌套层 validate_nested 已保证为空）。
     // WITH 名遮蔽同名真实表（SQL 语义）；CTE 名跳过 registry 解析。
     let cte_cols = |name: &str| {
@@ -68,15 +83,24 @@ pub(crate) fn build_select_stmt(
         }
         join_defs.push((j.table.sql_name(), resolve(&j.table.name)?));
     }
-    let ctx = ColCtx {
+    Ok(ColCtx {
         base_name: req.table.sql_name(),
         base,
         joins: join_defs,
         ctes,
-    };
-    let mut q = Query::select();
-    // 聚合别名台账（alias → 原表达式），having 展开用（Task 11）。
-    let mut agg_aliases: HashMap<String, SimpleExpr> = HashMap::new();
+    })
+}
+
+/// 投影列装配：全列 / 显式列 / 字面量 / 聚合（含 distinct）/ CASE / 窗口函数。
+fn apply_select_columns(
+    q: &mut SelectStatement,
+    req: &QueryReq,
+    ctx: &ColCtx<'_>,
+    bx: Build<'_>,
+    depth: u8,
+    insert_src: bool,
+    agg_aliases: &mut HashMap<String, SimpleExpr>,
+) -> Result<(), JsErrorBox> {
     // `select(["*"])`：与「不写 select」同义（展开 registry 全列）。
     // 与显式列混用 / 与 join 混用一律拒绝——SQL 里的 `*` 在 join 下会把两表列
     // 全捞出来（同名 id 撞名），与「基表全列」不是一回事，宁可报错也不猜（v0.1.81）。
@@ -196,7 +220,7 @@ pub(crate) fn build_select_stmt(
                     // 所有 when 共享每棵条件树 64 叶预算（F-3：原每 when 独立预算）。
                     let mut leaves = 0usize;
                     for w in &c.case.when {
-                        let e = cond_expr(&w.cond, &ctx, bx, depth, 1, &mut leaves)?;
+                        let e = cond_expr(&w.cond, ctx, bx, depth, 1, &mut leaves)?;
                         case = case.case(
                             sea_query::Condition::all().add(e),
                             Expr::val(to_qv(&w.then)),
@@ -236,11 +260,17 @@ pub(crate) fn build_select_stmt(
             }
         }
     }
-    if req.distinct {
-        q.distinct();
-    }
+    Ok(())
+}
+
+/// FROM 与 JOIN 装配（ON 列对/值条件 + 多租户防护注入）。
+fn apply_select_joins(
+    q: &mut SelectStatement,
+    req: &QueryReq,
+    ctx: &ColCtx<'_>,
+) -> Result<(), JsErrorBox> {
     // FROM：有别名渲染 `t AS u`，否则逐字节保持现状（v0.1.81）。
-    from_or_as(&mut q, &req.table);
+    from_or_as(q, &req.table);
     for j in &req.joins {
         let mut on = sea_query::Condition::all();
         for p in &j.on {
@@ -270,11 +300,23 @@ pub(crate) fn build_select_stmt(
             JoinKind::Inner => sea_query::JoinType::InnerJoin,
             JoinKind::Left => sea_query::JoinType::LeftJoin,
         };
-        join_or_as(&mut q, jt, &j.table, on);
+        join_or_as(q, jt, &j.table, on);
     }
+    Ok(())
+}
+
+/// WHERE / GROUP BY / HAVING / ORDER BY / 分页 / UNION 臂装配。
+fn apply_select_tail(
+    q: &mut SelectStatement,
+    req: &QueryReq,
+    ctx: &ColCtx<'_>,
+    bx: Build<'_>,
+    depth: u8,
+    agg_aliases: &HashMap<String, SimpleExpr>,
+) -> Result<(), JsErrorBox> {
     let mut leaves = 0usize;
     for c in &req.conditions {
-        q.and_where(cond_expr(c, &ctx, bx, depth, 1, &mut leaves)?);
+        q.and_where(cond_expr(c, ctx, bx, depth, 1, &mut leaves)?);
     }
     for g in &req.group_by {
         ctx.check_col(g, "groupBy")?;
@@ -287,7 +329,7 @@ pub(crate) fn build_select_stmt(
     }
     if let Some(h) = &req.having {
         let mut leaves = 0;
-        let e = cond_expr_having(h, &ctx, &agg_aliases, bx, depth, 1, &mut leaves)?;
+        let e = cond_expr_having(h, ctx, agg_aliases, bx, depth, 1, &mut leaves)?;
         let mut cond = sea_query::Condition::all();
         cond = cond.add(e);
         q.cond_having(cond);
@@ -348,13 +390,13 @@ pub(crate) fn build_select_stmt(
             q.union(ty, member);
         }
     }
-    Ok(q)
+    Ok(())
 }
 
 /// 顶层 WITH 装配（build_select_stmt 不做 with 判断——嵌套嵌入只需要 SelectStatement；
 /// SelectStatement::with 消费 self 返回 WithQuery，由 build_statement 的 Select 臂包装）。
 /// name/columns 过别名形状校验；成员过 validate_nested（禁 with/unions/非 select）。
-pub(crate) fn build_with_clause(
+pub(super) fn build_with_clause(
     req: &QueryReq,
     bx: Build<'_>,
     depth: u8,

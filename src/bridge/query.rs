@@ -13,17 +13,9 @@ mod select;
 mod types;
 mod verb;
 
-pub(crate) use cond::*;
-// 这三个 glob 的使用者是 query_tests 的 `use super::*`（rustc 的 unused 分析
-// 不追 glob 链，故显式 allow）；lib 侧仅 query::QueryLimits 被外用。
-#[allow(unused_imports)]
-pub(crate) use guards::*;
-#[allow(unused_imports)]
-pub(crate) use select::*;
+pub(crate) use cond::{escape_like, to_qv};
 pub use types::QueryLimits;
-#[allow(unused_imports)]
-pub(crate) use types::*;
-pub(crate) use verb::*;
+pub(crate) use verb::{build_sql, lookup, op_db_query_build, op_db_query_sql, value_to_json};
 
 #[cfg(test)]
 #[path = "query_tests.rs"]

@@ -11,7 +11,7 @@ use super::super::registry::SchemaRegistry;
 use super::types::*;
 use super::verb::*;
 
-pub(crate) fn registry(state: &Rc<RefCell<OpState>>) -> Result<Arc<SchemaRegistry>, JsErrorBox> {
+pub(super) fn registry(state: &Rc<RefCell<OpState>>) -> Result<Arc<SchemaRegistry>, JsErrorBox> {
     Ok(state
         .borrow()
         .borrow::<super::super::ReqState>()
@@ -27,7 +27,7 @@ pub(crate) fn registry(state: &Rc<RefCell<OpState>>) -> Result<Arc<SchemaRegistr
 /// op 前置守卫（两个 op 共用）：主表与 join 表 check_table（命中本层 CTE 名则跳过——
 /// 虚拟表无归属）；条件树（含 having）内所有子查询/exists 的嵌套 req 递归过守卫；
 /// 每个 cte.query 递归过守卫。
-pub(crate) fn guard_req(state: &Rc<RefCell<OpState>>, req: &QueryReq) -> Result<(), JsErrorBox> {
+pub(super) fn guard_req(state: &Rc<RefCell<OpState>>, req: &QueryReq) -> Result<(), JsErrorBox> {
     // 归属守卫只认**真名**：别名一旦混进来，`owner_of("t as u")` 查不到条目 →
     // 返回 None → judge 直接放行，守卫在 deny 模式下也会失效（v0.1.81 修）。
     let cte_name = |n: &str| req.with.iter().any(|c| c.name == n);
@@ -74,7 +74,7 @@ pub(crate) fn guard_req(state: &Rc<RefCell<OpState>>, req: &QueryReq) -> Result<
 /// 同构）。独立递归而不塞进 guard_req/apply_tenant——那两份是历史上漂移过的镜像
 /// 递归，且本检查与 sql_guard 档位无关（apply_tenant_guard 在 Off 档提前 return，
 /// 塞进去 Off 档会静默放行）。两个构造器 op 在反序列化后、guard_req 前各调一次。
-pub(crate) fn reject_nested_tenant(req: &QueryReq) -> Result<(), JsErrorBox> {
+pub(super) fn reject_nested_tenant(req: &QueryReq) -> Result<(), JsErrorBox> {
     for c in &req.conditions {
         reject_nested_tenant_tree(c)?;
     }
@@ -101,7 +101,7 @@ pub(crate) fn reject_nested_tenant(req: &QueryReq) -> Result<(), JsErrorBox> {
 }
 
 /// 单个嵌套 req 的判定：自带 tenant_id → 拒；否则继续向下递归。
-pub(crate) fn reject_nested_one(sub: &QueryReq) -> Result<(), JsErrorBox> {
+pub(super) fn reject_nested_one(sub: &QueryReq) -> Result<(), JsErrorBox> {
     if sub.tenant_id.is_some() {
         return Err(JsErrorBox::generic(
             "tenant guard: forTenant is only valid on the top-level statement",
@@ -111,7 +111,7 @@ pub(crate) fn reject_nested_one(sub: &QueryReq) -> Result<(), JsErrorBox> {
 }
 
 /// 条件树遍历，嵌套 req 递归 reject_nested_tenant（形状照抄 guard_nested）。
-pub(crate) fn reject_nested_tenant_tree(t: &CondTree) -> Result<(), JsErrorBox> {
+pub(super) fn reject_nested_tenant_tree(t: &CondTree) -> Result<(), JsErrorBox> {
     match t {
         CondTree::Leaf(c) => {
             if let Some(sub) = &c.subquery {
@@ -131,7 +131,7 @@ pub(crate) fn reject_nested_tenant_tree(t: &CondTree) -> Result<(), JsErrorBox> 
 }
 
 /// 条件树遍历，嵌套 req 递归 guard_req。
-pub(crate) fn guard_nested(state: &Rc<RefCell<OpState>>, t: &CondTree) -> Result<(), JsErrorBox> {
+pub(super) fn guard_nested(state: &Rc<RefCell<OpState>>, t: &CondTree) -> Result<(), JsErrorBox> {
     match t {
         CondTree::Leaf(c) => {
             if let Some(sub) = &c.subquery {
@@ -154,7 +154,7 @@ pub(crate) fn guard_nested(state: &Rc<RefCell<OpState>>, t: &CondTree) -> Result
 /// op_db_query_sql 两 op 同步注入——toSQL 产物离开 AST 后经 db.query 直跑时防护才成立）。
 /// 形状递归照抄 guard_req：joins/条件树子查询/exists/union 臂/cte/case-when 全覆盖。
 /// tid=None：Deny 对受约束表 Err；Warn 告警放行（软过渡，不注入）。system=请求级逃生口。
-pub(crate) fn apply_tenant(
+pub(super) fn apply_tenant(
     req: &mut QueryReq,
     reg: &SchemaRegistry,
     tid: Option<&str>,
@@ -304,7 +304,7 @@ pub(crate) fn apply_tenant(
 ///
 /// 该值同时用于：select/update/delete 的注入条件、insert 的强制写、join 的 ON 条件
 /// ——三处必须同型，否则 PG 会在数值列上撞 `bigint = text`。
-pub(crate) fn tenant_value(
+pub(super) fn tenant_value(
     reg: &SchemaRegistry,
     table: &str,
     tid: &str,
@@ -330,7 +330,7 @@ pub(crate) fn tenant_value(
 }
 
 /// 条件树遍历，嵌套 req 递归 apply_tenant（与 guard_nested 同构镜像演进）。
-pub(crate) fn apply_tenant_tree(
+pub(super) fn apply_tenant_tree(
     t: &mut CondTree,
     reg: &SchemaRegistry,
     tid: Option<&str>,
@@ -363,7 +363,7 @@ pub(crate) fn apply_tenant_tree(
 /// `DB_TENANT_OVERRIDE`（顶层每语句一次；run() 与 toSQL() 各调一次本函数，
 /// 各记一条）。system 请求内覆盖为 no-op（system = 全关，域内无租户概念），
 /// 不报错但打 warn——防「asSystem 后误加 forTenant 期望恢复限定」的过曝方向。
-pub(crate) fn apply_tenant_guard(
+pub(super) fn apply_tenant_guard(
     state: &Rc<RefCell<OpState>>,
     req: &mut QueryReq,
     reg: &SchemaRegistry,

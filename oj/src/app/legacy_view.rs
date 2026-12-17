@@ -27,7 +27,7 @@ use only_js::config::{self, Config};
 /// 要严格一层」的人工确认。
 ///
 /// `routes` = 路由表 pattern 的去 base 视图（`{param}` 段已归一为 `*`，见 `anon_view_of_route`）。
-pub(crate) fn warn_legacy_tail_wildcards(cfg: &Config, routes: &[String]) {
+pub(super) fn warn_legacy_tail_wildcards(cfg: &Config, routes: &[String]) {
     for (what, legacy) in migration_warn_entries(cfg, routes) {
         eprintln!(
             "warn: {what} 的 {} 条尾 \"/*\" 条目 {legacy:?}：改写为 \"…/**\" 会多命中\
@@ -42,7 +42,7 @@ pub(crate) fn warn_legacy_tail_wildcards(cfg: &Config, routes: &[String]) {
 /// 收紧只发生在 oj-auth 侧（见 `warn_legacy_tail_wildcards` 的文档），租户侧自引入起即为
 /// 严格一层，对它提「收紧收回了面」是伪前提。抽成纯函数是为了让「哪些列表参与」可被单测钉住
 /// （而不是把过滤链抄进测试里）。
-pub(crate) fn migration_warn_entries<'a>(
+pub(super) fn migration_warn_entries<'a>(
     cfg: &'a Config,
     routes: &[String],
 ) -> Vec<(&'static str, Vec<&'a str>)> {
@@ -59,7 +59,7 @@ pub(crate) fn migration_warn_entries<'a>(
 
 /// 迁移 WARN 的点名清单（纯函数，便于单测）：`one_layer` 确认过的、非旧前缀形态的、
 /// 以及没丢面的条目都被滤掉。
-pub(crate) fn legacy_entries<'a>(list: &'a [config::AnonPath], routes: &[String]) -> Vec<&'a str> {
+pub(super) fn legacy_entries<'a>(list: &'a [config::AnonPath], routes: &[String]) -> Vec<&'a str> {
     list.iter()
         .filter(|p| !p.one_layer())
         .map(config::AnonPath::path)
@@ -69,7 +69,7 @@ pub(crate) fn legacy_entries<'a>(list: &'a [config::AnonPath], routes: &[String]
 
 /// 旧前缀条目是否「丢了面」：**旧式前缀形态**（`is_legacy_prefix_shape`）且存在任一条已注册
 /// 路由的可达路径是「head + ≥2 段」（head = 去掉尾 `/*` 的部分）。非尾 `/*` 恒为假。
-pub(crate) fn tail_entry_loses_coverage(entry: &str, routes: &[String]) -> bool {
+pub(super) fn tail_entry_loses_coverage(entry: &str, routes: &[String]) -> bool {
     if !is_legacy_prefix_shape(entry) {
         return false;
     }
@@ -86,7 +86,7 @@ pub(crate) fn tail_entry_loses_coverage(entry: &str, routes: &[String]) -> bool 
 ///
 /// 视图段语义（`anon_view_of_route` 归一后）：字面段 / `*`（任意一段）/ `**`（任意多段，含零段）。
 /// 递归回溯消费 `head`：`**` 既可吃零段（视图前进）也可吃一段（`head` 前进，`**` 保留）。
-pub(crate) fn view_reaches_beyond_one_layer(view: &[&str], head: &[&str]) -> bool {
+pub(super) fn view_reaches_beyond_one_layer(view: &[&str], head: &[&str]) -> bool {
     let Some((&h, rest_head)) = head.split_first() else {
         return view_can_produce_at_least_two(view);
     };
@@ -102,7 +102,7 @@ pub(crate) fn view_reaches_beyond_one_layer(view: &[&str], head: &[&str]) -> boo
 }
 
 /// 视图段序列能否产出 **≥2 段** 的路径：`**` 可产出任意段数（含 2），否则段数 = 非 `**` 段数。
-pub(crate) fn view_can_produce_at_least_two(view: &[&str]) -> bool {
+pub(super) fn view_can_produce_at_least_two(view: &[&str]) -> bool {
     let mut literals = 0usize;
     for s in view {
         if *s == "**" {
@@ -124,7 +124,7 @@ pub(crate) fn view_can_produce_at_least_two(view: &[&str]) -> bool {
 /// 注：这里用**裸后缀**口径（与旧实现的 `strip_suffix("/*")` 逐字一致）——`/x/*/` 这类
 /// 尾斜杠写法在旧实现下同样不进任意深度分支，故不算旧前缀（匹配层忽略空段，见
 /// `validate_anon_paths` 的段级判据，两处口径差异是有意的）。
-pub(crate) fn is_legacy_prefix_shape(entry: &str) -> bool {
+pub(super) fn is_legacy_prefix_shape(entry: &str) -> bool {
     match entry.strip_suffix("/*") {
         Some(head) => split_segments(head).iter().all(|seg| !seg.contains('*')),
         None => false,
@@ -132,13 +132,13 @@ pub(crate) fn is_legacy_prefix_shape(entry: &str) -> bool {
 }
 
 /// 路径 → 段（与 `serve::split_segments` 同口径：去空段，故尾斜杠与重复斜杠不影响判定）。
-pub(crate) fn split_segments(path: &str) -> Vec<&str> {
+pub(super) fn split_segments(path: &str) -> Vec<&str> {
     path.split('/').filter(|s| !s.is_empty()).collect()
 }
 
 /// 路由 pattern → 匿名路径口径：剥掉 base 前缀，参数段 `{param}` / `{*rest}` 归一为
 /// `*` / `**`（匿名路径按**去 base 后**的请求路径匹配，见 `serve::path_matches`）。
-pub(crate) fn anon_view_of_route(pattern: &str, base: &str) -> String {
+pub(super) fn anon_view_of_route(pattern: &str, base: &str) -> String {
     let b = base.trim_matches('/');
     let p = pattern.strip_prefix(&format!("/{b}")).unwrap_or(pattern);
     p.split('/')

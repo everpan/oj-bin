@@ -10,11 +10,11 @@ use only_js::bridge::ldap::{FfiLdapBackend, LdapBackend, LdapConfig};
 use only_js::bridge::mail::{FfiMailBackend, MailBackend, MailConfig};
 use only_js::bridge::mq::MqInstance;
 use only_js::bridge::plugin_loader::kv_backend_connect;
-use only_js::bridge::{AssemblySlot, EventBroker, PerGenAssembly, SqlGuard, StableState};
 use only_js::bridge::{
     Bridge, EsBackend, Extras, InMemoryKV, JwtCfg, KVStore, LoaderShared, ModuleCtx, ModuleIndex,
     NamedRegistry, SchemaRegistry,
 };
+use only_js::bridge::{EventBroker, PerGenAssembly, SqlGuard, StableState};
 use only_js::config::Config;
 use only_js::contract::InputContractRegistry;
 use serve::routes;
@@ -42,7 +42,7 @@ pub fn ext_boot_spec(dir: &Path) -> Result<Option<String>, String> {
 /// 与 `routes::bridge_introspector` 同构（独立线程 + current_thread runtime）——`Bridge`
 /// 是 `!Send`，而 `App::from_config` 跑在 multi_thread 主 runtime 上（future 须 Send），
 /// 不可在其中直接 await bridge。
-pub(crate) fn prewarm_boot(
+pub(super) fn prewarm_boot(
     make_bridge: impl Fn() -> Bridge + Send + Sync + 'static,
 ) -> Result<(), String> {
     std::thread::spawn(move || {
@@ -61,7 +61,7 @@ pub(crate) fn prewarm_boot(
 
 /// KV（装配第 6 步）：声明了 `redis.<key>` → 经 kv 插件 vtable connect（单例 fail-fast）；
 /// 未声明 → 内置 `InMemoryKV` 兜底。`key` 来自 `--redis`（默认 "default"）。
-pub(crate) async fn connect_kv(
+pub(super) async fn connect_kv(
     cfg: &Config,
     registries: &Registries,
     key: &str,
@@ -90,7 +90,7 @@ pub(crate) async fn connect_kv(
 }
 
 /// mq 插件名 → 服务的 kind（strip "bus-"；历史插件名 rabbitmq 归一为 rabbit，评审 F7）。
-pub(crate) fn mq_kind_of(desc_name: &str) -> Option<&'static str> {
+pub(super) fn mq_kind_of(desc_name: &str) -> Option<&'static str> {
     match desc_name.strip_prefix("bus-")? {
         "kafka" => Some("kafka"),
         "rabbitmq" | "rabbit" => Some("rabbit"),
@@ -101,7 +101,7 @@ pub(crate) fn mq_kind_of(desc_name: &str) -> Option<&'static str> {
 /// mq 命名实例装配（spec §3/§7）：kafkas:/rabbits: 段逐实例 connect（kind 注入 cfg）→
 /// MqInstance。段缺省 = 空 registry（JS 侧 undefined）。失败 fail-fast：
 /// 段声明但无对应 kind 插件 / 插件拒绝 cfg（kind 不符、参数缺失）/ 注册重名。
-pub(crate) async fn build_mq_registries(
+pub(super) async fn build_mq_registries(
     cfg: &Config,
     mq: &[(String, &'static oj_plugin_ffi::MqVtable)],
     kafka_profile: Option<&str>,
@@ -170,7 +170,7 @@ pub(crate) async fn build_mq_registries(
 /// `module_map.insert` 会静默共存，多挂载下同名模块的路由归属会变得不可判读）。
 /// reconcile 不在此执行——由 server 装配层在迁移 gate 后显式调用
 /// `schema::reconcile_all`（spec §2.2 #12）。
-pub(crate) async fn build_schema_and_modules(
+pub(super) async fn build_schema_and_modules(
     trees: &[(PathBuf, bool)],
     guard: SqlGuard,
     shared_allow: &[String],
@@ -264,7 +264,7 @@ type PlatformGrants = (
 /// ③ grants 构建：[`PlatformGrant`]（canonical trusted 集合，fs.root 自动并入，
 ///    trusted_paths 相对 config_dir 解析、不存在 fail-fast）与 [`ExecGrant`]
 ///    （argv 模板原样保存，阶段 3 解析匹配）。`platform:` 缺省 = (None, None) 全 deny。
-pub(crate) fn build_platform_grants(
+pub(super) fn build_platform_grants(
     cfg: &Config,
     config_dir: &Path,
     fs_grant: &Option<Arc<only_js::bridge::fs::FsGrant>>,
@@ -380,7 +380,7 @@ pub(crate) fn build_platform_grants(
 /// = 继承 X 特权」必须被阻断；特权模块只能由部署方放入 `platform.root` 后重启。
 /// 增量语义：旧代已有的特权名（受控根产物）豁免——否则每次 reload 都会误伤。
 /// 平台未配置（无特权名单）→ 恒放行。
-pub(crate) fn check_platform_squatting(
+pub(super) fn check_platform_squatting(
     stable: &StableState,
     asm: &PerGenAssembly,
 ) -> Result<(), String> {
@@ -402,7 +402,7 @@ pub(crate) fn check_platform_squatting(
 
 /// release 路由构建的空锁门（v0.1.122 D3 / D7 决策）：冷启动空锁 = 忘跑
 /// `oj build`，fail-fast；热更复用路径空锁 = 合法「卸载全部模块」，放行。
-pub(crate) fn release_route_lock_check(
+pub(super) fn release_route_lock_check(
     lock: &std::collections::BTreeMap<String, String>,
     reused: bool,
 ) -> Result<(), String> {
@@ -414,7 +414,7 @@ pub(crate) fn release_route_lock_check(
 
 /// jwt / oidc 原语配置（装配第 14 步）。auth 与 OIDC 解耦：核心只留原语，端点在 JS；
 /// 装配期构造失败即 fail-fast。
-pub(crate) fn build_jwt_and_oidc(cfg: &Config, config_dir: &Path) -> Result<JwtOidcCfg, String> {
+pub(super) fn build_jwt_and_oidc(cfg: &Config, config_dir: &Path) -> Result<JwtOidcCfg, String> {
     let jwt = cfg
         .auth
         .as_ref()
@@ -433,7 +433,7 @@ pub(crate) fn build_jwt_and_oidc(cfg: &Config, config_dir: &Path) -> Result<JwtO
 }
 
 /// http_sso 段 → bridge `Extras.sso`（v0.1.61）。段不存在 = None（JS 报 not configured）。
-pub(crate) fn build_sso(cfg: &Config) -> Option<Arc<serde_json::Value>> {
+pub(super) fn build_sso(cfg: &Config) -> Option<Arc<serde_json::Value>> {
     cfg.http_sso
         .as_ref()
         .map(|m| Arc::new(serde_json::to_value(m).expect("http_sso serialize")))
@@ -518,7 +518,7 @@ pub fn drain_mail_backend(mail: &Arc<dyn MailBackend>, timeout: Duration) -> ser
 /// 装配期挂载 → 运行时挂载：api 条目配各自的表 + dev 兜底，并**吸收**同 prefix 的
 /// web（配对 web 无 spa——规则 2 已在 config 层拒绝 `spa: true` + api 同 prefix）；
 /// 未被吸收的 web 条目原样成独立挂载。声明序保留（primary = 第一条 api）。
-pub(crate) fn build_runtime_mounts(
+pub(super) fn build_runtime_mounts(
     resolved: Vec<ResolvedMount>,
     tables: Vec<(String, routes::RouteTable)>,
 ) -> Vec<serve::RuntimeMount> {
@@ -576,7 +576,7 @@ pub(crate) fn build_runtime_mounts(
 /// 因其二次 set 被静默丢弃，悬垂 Weak 永占槽位、此后每次装配都各自新建（同进程
 /// 多 manager，chrome_config_wiring_singleton 全量并发下即翻车）；③ manager 持有的
 /// 配置以「槽内 manager 建成时」为准——`chrome:` 段热更变更不生效（须重启进程）。
-pub(crate) fn chrome_singleton(
+pub(super) fn chrome_singleton(
     cfg: &only_js::bridge::cdp::ChromeCfg,
     root: &Path,
 ) -> Arc<only_js::bridge::cdp::ChromeManager> {
@@ -596,34 +596,47 @@ pub(crate) fn chrome_singleton(
     mgr
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn assemble_backend(
-    cfg: &Config,
-    top: &serde_json::Value,
-    config_dir: &Path,
-    // api 树集合（v0.1.58 多挂载）：(目录, ts) 逐树 discover；loader 全局 ts 由
-    // 调用方取 primary 树的判定传入。
-    trees: &[(PathBuf, bool)],
-    base: &str,
+struct AssembleScope<'a> {
+    cfg: &'a Config,
+    top: &'a serde_json::Value,
+    config_dir: &'a Path,
+    trees: &'a [(PathBuf, bool)],
+    base: &'a str,
     ts: bool,
-    profiles: &ResourceProfiles,
-    // 热更触发槽（ojm PR-3）：`oj serve` 传入共享槽 Arc（ Extras/StableState 注入
-    // 同一 Arc，槽指针构造期冻结、内容后填）；None = 空槽（oj test / exec / 嵌入式
-    // 零接线，op 报 reload not available，fail-closed）。
-    reload_slot: Option<Arc<only_js::bridge::reload_bridge::ReloadSlot>>,
-    // 模块索引（v0.1.85 `--module-root`）：None = 今日布局（源树首层子目录 = 模块根）。
-    // 装配期构造一次，注入 StableState 与 Extras——运行期别名、schema 归属、迁移、
-    // 路由共用同一份判定。
-    module_index: Option<Arc<ModuleIndex>>,
-    // quiet=true 抑制插件装配横幅（oj exec 等一次性进程；穿参至 assemble_plugins）。
+    profiles: &'a ResourceProfiles,
+    module_index: Option<&'a ModuleIndex>,
     quiet: bool,
-) -> Result<Backend, String> {
-    // PR-4：单 isolate 堆限额（u64 copy 提前取出，避免闭包借用 &Config）。
-    let js_heap_limit = Some(cfg.server.js_heap_limit_bytes as usize);
-    // 入参契约注册表（v0.1.44）：此刻为空，**路由表建成后**填充。
-    // 共享 Arc 是刻意的 —— Bridge（make_bridge 闭包）先于路由表定义，写入后
-    // 所有 Bridge（含已构造的）一同生效， Injection 顺序不再是约束。
-    let input_contracts = Arc::new(std::sync::RwLock::new(InputContractRegistry::new()));
+}
+
+struct PluginsKvPhase {
+    registries: Registries,
+    loader: Arc<LoaderShared>,
+    plugin_infos: Arc<Vec<only_js::bridge::PluginInfo>>,
+    oj_info: Arc<serde_json::Value>,
+    kv: Arc<dyn KVStore>,
+    redis_key: String,
+}
+
+struct DataPlanePhase {
+    dbs: std::collections::HashMap<String, Arc<dyn only_js::bridge::DataAccessor>>,
+    auth: Option<Arc<dyn only_js::bridge::AuthGuard>>,
+    registry: SchemaRegistry,
+}
+
+/// 相位一：loader/ext_boot → 插件装配 → ojInfo → KV/ES → 泛型轴与 mgmt/predict/vector 校验。
+async fn assemble_plugins_and_kv(
+    scope: &AssembleScope<'_>,
+    extras: &mut Extras,
+) -> Result<PluginsKvPhase, String> {
+    let AssembleScope {
+        cfg,
+        top,
+        config_dir,
+        ts,
+        profiles,
+        quiet,
+        ..
+    } = *scope;
     // 其余非选中 redis key warn 忽略（仅 selected profile 参与装配）。
     let redis_key = profiles.redis.as_deref().unwrap_or("default");
     for (name, url) in cfg.redis.iter().filter(|(n, _)| n.as_str() != redis_key) {
@@ -681,7 +694,8 @@ pub async fn assemble_backend(
     // KV：redis.<key> 存在 → 经 kv 插件 vtable connect（单例 fail-fast）；
     // 未声明 → InMemoryKV 内置兜底。
     let kv: Arc<dyn KVStore> = connect_kv(cfg, &registries, redis_key).await?;
-    let es: Option<Arc<dyn EsBackend>> = registries.es;
+    let es: Option<Arc<dyn EsBackend>> = registries.es.take();
+    extras.es = es;
     // 泛型轴注册表（插件自报的非类型化轴 → bootstrap `axis(name)`）：装配期冻结，
     // 与 make_bridge 的 Extras.generic_axes / StableState.generic_axes 同源。
     let generic_axes =
@@ -740,6 +754,42 @@ pub async fn assemble_backend(
             mgmt_section.axes
         );
     }
+    extras.generic_axes = Some(generic_axes);
+    extras.mgmt_axes = Some(mgmt_axes);
+    extras.predict_section = Some(predict_section);
+    extras.predict_axes = Some(predict_axes);
+    extras.predict_cancelled = Some(predict_cancelled);
+    extras.vector_section = Some(vector_section);
+    extras.vector_axes = Some(vector_axes);
+    extras.vector_progress = Some(vector_progress);
+    extras.mgmt_section = Some(mgmt_section);
+    extras.mgmt = Some(mgmt);
+    extras.boot = boot;
+    Ok(PluginsKvPhase {
+        registries,
+        loader,
+        plugin_infos,
+        oj_info,
+        kv,
+        redis_key: redis_key.to_string(),
+    })
+}
+
+/// 相位二：blob/fs → 命名 DB（含 --db 重定向校验）→ schema+modules → platform 授权 → auth/jwt/oidc/sso。
+async fn assemble_data_plane(
+    scope: &AssembleScope<'_>,
+    registries: &mut Registries,
+    extras: &mut Extras,
+) -> Result<DataPlanePhase, String> {
+    let AssembleScope {
+        cfg,
+        trees,
+        base,
+        config_dir,
+        profiles,
+        module_index,
+        ..
+    } = *scope;
     // blob：blob 段存在即启用；未声明 → None。`--blob` 选中的 profile 别名为 "default"。
     let blobs: Option<Arc<BlobRegistry>> = match &cfg.blob {
         None => None,
@@ -789,26 +839,15 @@ pub async fn assemble_backend(
     let ownership_deny = ownership_deny_of(cfg)?;
     let sql_guard = sql_guard_of(cfg);
     // §4.8 归属图 + SchemaRegistry 复活。
-    let (registry, modules) = build_schema_and_modules(
-        trees,
-        sql_guard,
-        &cfg.tenant.shared_allow,
-        module_index.as_deref(),
-    )
-    .await?;
+    let (registry, modules) =
+        build_schema_and_modules(trees, sql_guard, &cfg.tenant.shared_allow, module_index).await?;
     // platform 段装配（ojm 批次）：受控挂载根校验 + 抢注防护（特权名 ∩ 安装树
     // 模块名，豁免受控根产物 → fail-fast）+ grants 冻结。必须在
     // build_schema_and_modules 之后——安装树模块名集合取自其产物。
     let installed: std::collections::HashSet<String> =
         modules.values().map(|m| m.name.clone()).collect();
-    let (platform_grant, exec_grant) = build_platform_grants(
-        cfg,
-        config_dir,
-        &fs_grant,
-        trees,
-        &installed,
-        module_index.as_deref(),
-    )?;
+    let (platform_grant, exec_grant) =
+        build_platform_grants(cfg, config_dir, &fs_grant, trees, &installed, module_index)?;
     // 鉴权：守卫由 oj-auth 插件提供（缺插件 fail-fast 已在 build_registries 完成）；
     // jwt 原语配置注入 bridge Extras（JS 端点 jwt.sign/verify 用）。
     let auth: Option<Arc<dyn only_js::bridge::AuthGuard>> = match &cfg.auth {
@@ -822,7 +861,39 @@ pub async fn assemble_backend(
     };
     let (jwt, oidc) = build_jwt_and_oidc(cfg, config_dir)?;
     let sso = build_sso(cfg); // v0.1.61：http_sso 段（'static 闭包外先算好）。
-    let sso_for_closure = sso.clone(); // move 闭包（:1104）捕获自有副本。
+    extras.blobs = blobs;
+    extras.fs = fs_grant;
+    extras.query_limits = query_limits;
+    extras.assembly = Some(Arc::new(std::sync::RwLock::new(Arc::new(PerGenAssembly {
+        registry: Arc::new(registry.clone()),
+        modules: modules.clone(),
+        sql_guard,
+        ownership_deny,
+        allow_as_tenant: cfg.tenant.allow_as_tenant,
+    }))));
+    extras.modules = modules;
+    extras.platform = platform_grant;
+    extras.exec = exec_grant;
+    extras.jwt = jwt;
+    extras.oidc = oidc;
+    extras.sso = sso;
+    Ok(DataPlanePhase {
+        dbs,
+        auth,
+        registry,
+    })
+}
+
+/// 相位三：broker 连接 + rooms_cluster 门禁/探针 → mail（含 deliver 路由）→ ldap → mq。
+async fn assemble_messaging(
+    scope: &AssembleScope<'_>,
+    redis_key: &str,
+    registries: &mut Registries,
+    extras: &mut Extras,
+) -> Result<(), String> {
+    let AssembleScope {
+        cfg, top, profiles, ..
+    } = *scope;
     // 共享事件总线：按 `--broker` 选中的 profile（`config.broker` 命名 map）连接；
     // 段为空 → 进程内 Bus；给定 profile 不存在 → fail-fast。
     let bus = {
@@ -896,6 +967,26 @@ pub async fn assemble_backend(
         profiles.rabbit.as_deref(),
     )
     .await?;
+    extras.bus = Some(bus);
+    extras.mail = mail;
+    extras.ldap = ldap;
+    extras.kafkas = Some(kafkas);
+    extras.rabbits = Some(rabbits);
+    Ok(())
+}
+
+/// 相位四：vars/db_access/db_client/db_session/audit/export/import/secrets/blob_dynamic 校验与进程级注册表。
+fn assemble_policy_registries(
+    scope: &AssembleScope<'_>,
+    registries: &mut Registries,
+    extras: &mut Extras,
+) -> Result<(), String> {
+    let AssembleScope {
+        cfg,
+        config_dir,
+        quiet,
+        ..
+    } = *scope;
     // 部署期常量（config `vars:` 段，v0.1.25）：装配期冻结成只读 Arc（`vars.get` 唯一
     // 数据源），与 make_bridge 的 Extras.vars 同源。
     let vars = Arc::new(cfg.vars.clone());
@@ -1086,33 +1177,91 @@ pub async fn assemble_backend(
     let db_access_rt: Arc<
         std::sync::Mutex<std::collections::HashMap<String, only_js::bridge::db_policy::DbAccess>>,
     > = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
-    // db 默认库重定向需进入 'static 工厂闭包，先取出 owned（profiles 是借用，不能捕获）。
-    let db_override = profiles.db.clone();
-    // 单一工厂（内省 / actor 池 / WS 连接共享同一 Bus 与 Extras）——闭包捕获全 Arc，
-    // Clone 即共享。tasks_flag 参数化：None = HTTP 桥，Some = 任务桥。
-    // cfg 只以 Copy 字段（allow_as_tenant）进入闭包：引用不得活进 'static 工厂，
-    // 故先解出值再捕获（stable 单源之前 from_config 持 cfg 的等价写法）。
-    let allow_as_tenant = cfg.tenant.allow_as_tenant;
-    // SQL 执行追踪（v0.1.51）：dev 默认开、release 默认关，config 段可强制覆盖。
-    let sql_trace = only_js::bridge::sql_trace::SqlTraceConfig::resolve(&cfg.db_trace, ts);
+    extras.vars = vars;
+    extras.db_access = Some(db_access);
+    extras.db_client = Some(db_client);
+    extras.db_session = Some(db_session);
+    extras.audit_section = Some(audit);
+    extras.audit = Some(audit_store);
+    extras.tx_sessions = Some(tx_sessions);
+    extras.exec_sessions = Some(exec_sessions);
+    extras.export_section = Some(export_section);
+    extras.export_registry = Some(export_registry);
+    extras.import_section = Some(import_section);
+    extras.import_registry = Some(import_registry);
+    extras.db_backend = Some(db_backend);
+    extras.config_dir = Some(config_dir_arc);
+    extras.secret_keys = secret_keys;
+    extras.blob_dynamic = Some(blob_dynamic);
+    extras.blob_upload_limits = Some(blob_upload_limits);
+    extras.client_dbs = Some(client_dbs);
+    extras.db_access_rt = Some(db_access_rt);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn assemble_backend(
+    cfg: &Config,
+    top: &serde_json::Value,
+    config_dir: &Path,
+    // api 树集合（v0.1.58 多挂载）：(目录, ts) 逐树 discover；loader 全局 ts 由
+    // 调用方取 primary 树的判定传入。
+    trees: &[(PathBuf, bool)],
+    base: &str,
+    ts: bool,
+    profiles: &ResourceProfiles,
+    // 热更触发槽（ojm PR-3）：`oj serve` 传入共享槽 Arc（ Extras/StableState 注入
+    // 同一 Arc，槽指针构造期冻结、内容后填）；None = 空槽（oj test / exec / 嵌入式
+    // 零接线，op 报 reload not available，fail-closed）。
+    reload_slot: Option<Arc<only_js::bridge::reload_bridge::ReloadSlot>>,
+    // 模块索引（v0.1.85 `--module-root`）：None = 今日布局（源树首层子目录 = 模块根）。
+    // 装配期构造一次，注入 StableState 与 Extras——运行期别名、schema 归属、迁移、
+    // 路由共用同一份判定。
+    module_index: Option<Arc<ModuleIndex>>,
+    // quiet=true 抑制插件装配横幅（oj exec 等一次性进程；穿参至 assemble_plugins）。
+    quiet: bool,
+) -> Result<Backend, String> {
+    let mut extras = Extras {
+        module_index: module_index.clone(),
+        allow_as_tenant: cfg.tenant.allow_as_tenant,
+        sql_trace: only_js::bridge::sql_trace::SqlTraceConfig::resolve(&cfg.db_trace, ts),
+        js_heap_limit: Some(cfg.server.js_heap_limit_bytes as usize),
+        db_override: profiles.db.clone(),
+        ..Default::default()
+    };
+    let scope = AssembleScope {
+        cfg,
+        top,
+        config_dir,
+        trees,
+        base,
+        ts,
+        profiles,
+        module_index: module_index.as_deref(),
+        quiet,
+    };
+    let mut p1 = assemble_plugins_and_kv(&scope, &mut extras).await?;
+    let dp = assemble_data_plane(&scope, &mut p1.registries, &mut extras).await?;
+    assemble_messaging(&scope, &p1.redis_key, &mut p1.registries, &mut extras).await?;
+    assemble_policy_registries(&scope, &mut p1.registries, &mut extras)?;
+    extras.plugins = (*p1.plugin_infos).clone();
+    extras.oj_info = Some(p1.oj_info.clone());
+    // 入参契约注册表（v0.1.44）：此刻为空，**路由表建成后**填充。
+    // 共享 Arc 是刻意的 —— Bridge（make_bridge 闭包）先于路由表定义，写入后
+    // 所有 Bridge（含已构造的）一同生效， Injection 顺序不再是约束。
+    let input_contracts = Arc::new(std::sync::RwLock::new(InputContractRegistry::new()));
     // 热更触发槽（ojm PR-3）：None → 空槽（oj test / exec / 嵌入式形态，op 报
     // reload not available，fail-closed）。解析成 owned Arc——工厂闭包 Extras 与
     // StableState 注入同一 Arc，槽指针构造期冻结、内容由装配层后填。
-    let reload_slot = reload_slot.unwrap_or_else(|| Arc::new(std::sync::OnceLock::new()));
+    extras.reload = reload_slot.unwrap_or_else(|| Arc::new(std::sync::OnceLock::new()));
     // bridge.call 派发槽（v0.1.131 上游 R7）：同 reload 的槽位惯例——Extras 与
     // StableState 注入同一 Arc；槽**可换代**（评审 #1），hook 由 serve::app_with_exec
     // 每代 install 覆盖，bridge.call 永随当前代。
-    let dispatch_slot: Arc<only_js::bridge::dispatch_bridge::DispatchSlot> =
-        Arc::new(only_js::bridge::dispatch_bridge::DispatchSlot::new());
-    // 单实例换代槽（v0.1.122 D3）：registry/modules/tenant 旗标打包单指针，
+    extras.dispatch = Some(Arc::new(
+        only_js::bridge::dispatch_bridge::DispatchSlot::new(),
+    ));
+    // 单实例换代槽（v0.1.122 D3）：registry/modules/tenant 旗标打包单指针（相位二已入 extras.assembly），
     // make_bridge_of 与 Backend 共享同一 Arc —— 热更 swap 后全 Bridge 同步可见。
-    let assembly_slot: AssemblySlot = Arc::new(std::sync::RwLock::new(Arc::new(PerGenAssembly {
-        registry: Arc::new(registry.clone()),
-        modules: modules.clone(),
-        sql_guard,
-        ownership_deny,
-        allow_as_tenant: cfg.tenant.allow_as_tenant,
-    })));
     // worker plane 槽（v0.1.150 P1a T5）：闭包读 Weak（manager 建成回填后 upgrade）
     // ——解「manager→make→槽→manager」强环；嵌套 worker 的 StableState.work 烘焙链
     // 由此拿回同一 manager。
@@ -1125,175 +1274,37 @@ pub async fn assemble_backend(
     // （config_dir/.oj-chrome/p<pid>）：单例是 per-process 的，两进程同 root 会在同一
     // inst-<id> 子目录互踩 Chrome ProcessSingleton。`chrome:` 段以进程内首次装配为准
     //（热更沿用同一 manager——profile/会话天然跨代；段变更须重启进程）。
-    let chrome_mgr = chrome_singleton(
+    extras.chrome = Some(chrome_singleton(
         &cfg.chrome,
         &config_dir
             .join(".oj-chrome")
             .join(format!("p{}", std::process::id())),
-    );
+    ));
+    extras.input_contracts = Some(input_contracts.clone());
+    let js_heap_limit = extras.js_heap_limit;
+    // 单一工厂（内省 / actor 池 / WS 连接共享同一 Bus 与 Extras 模板）——闭包捕获全 Arc，
+    // Clone 即共享。tasks_flag 参数化：None = HTTP 桥，Some = 任务桥。
     let make_bridge_of = {
-        let (dbs, kv, loader, es, bus) = (
-            dbs.clone(),
-            kv.clone(),
-            loader.clone(),
-            es.clone(),
-            bus.clone(),
+        let (dbs, kv, loader, registry) = (
+            dp.dbs.clone(),
+            p1.kv.clone(),
+            p1.loader.clone(),
+            dp.registry.clone(),
         );
         let work_slot = work_slot.clone();
-        let blobs = blobs.clone();
-        let kafkas = kafkas.clone();
-        let rabbits = rabbits.clone();
-        let (registry, modules, ownership_deny) =
-            (registry.clone(), modules.clone(), ownership_deny);
-        // 影子绑定：`move` 捕获的是这里的副本，外层 `boot` 仍可供后续 StableState 使用。
-        let plugins = (*plugin_infos).clone();
-        // 换代槽（v0.1.122 D3）：闭包与 Backend 共享同一 Arc。
-        let assembly_slot = assembly_slot.clone();
-        let boot = boot.clone();
-        let jwt = jwt.clone();
-        let oidc = oidc.clone();
-        let mail = mail.clone();
-        let ldap = ldap.clone();
-        // db_override 已是 owned（上方从 profiles.db 克隆），闭包内直接复用。
-        // 影子绑定：`move` 捕获的是这里的副本（外层 vars 仍供后续 StableState 使用）。
-        let vars = vars.clone();
-        // 影子绑定：同 vars —— 闭包带走的是这里的副本（外层 db_access 仍供 StableState 使用）。
-        let db_access = db_access.clone();
-        // 影子绑定：同 db_access —— 闭包带走的是这里的副本（外层 db_client/client_dbs/
-        // db_backend/config_dir 仍供下方直接 StableState 使用）。
-        let db_client = db_client.clone();
-        // 影子绑定：同 db_client —— 会话配置与注册表也须与 StableState 同一 Arc。
-        let db_session = db_session.clone();
-        let tx_sessions = tx_sessions.clone();
-        let export_section = export_section.clone();
-        let export_registry = export_registry.clone();
-        let import_section = import_section.clone();
-        let import_registry = import_registry.clone();
-        let audit = audit.clone();
-        let audit_store = audit_store.clone();
-        let exec_sessions = exec_sessions.clone();
-        let mgmt_section = mgmt_section.clone();
-        let mgmt_axes = mgmt_axes.clone();
-        let predict_section = predict_section.clone();
-        let predict_axes = predict_axes.clone();
-        let predict_cancelled = predict_cancelled.clone();
-        let vector_section = vector_section.clone();
-        let vector_axes = vector_axes.clone();
-        let vector_progress = vector_progress.clone();
-        let secret_keys = secret_keys.clone();
-        let blob_dynamic = blob_dynamic.clone();
-        let mgmt = mgmt.clone();
-        let client_dbs = client_dbs.clone();
-        let db_access_rt = db_access_rt.clone();
-        let db_backend = db_backend.clone();
-        let config_dir_arc = config_dir_arc.clone();
-        // 影子绑定：同 vars/js_heap_limit —— 闭包带走的是这里的副本。
-        let input_contracts = input_contracts.clone();
-        let fs_grant = fs_grant.clone();
-        let generic_axes = generic_axes.clone();
-        // platform/exec grants（ojm 批次；下方 build_platform_grants 产物，同一 Arc）。
-        let platform_grant = platform_grant.clone();
-        let exec_grant = exec_grant.clone();
-        // 模块索引（v0.1.85）：闭包带走副本，与 StableState.module_index 同一 Arc。
-        let module_index = module_index.clone();
-        // 热更触发槽（ojm PR-3）：闭包带走副本，与 StableState.reload 同一 Arc。
-        let reload_slot = reload_slot.clone();
-        // bridge.call 派发槽（v0.1.131）：闭包带走副本，与 StableState.dispatch 同一 Arc。
-        let dispatch_slot = dispatch_slot.clone();
-        // 影子绑定：同 vars —— 闭包带走的是这里的副本（外层 oj_info 仍供 StableState 使用）。
-        let oj_info = oj_info.clone();
-        // chrome plane（REQ-U7a v0.1.153 P4）：闭包带走副本，与 StableState.chrome 同一 Arc。
-        let chrome_mgr = chrome_mgr.clone();
+        let bridge_extras = extras.clone();
         move |tasks_flag: Option<Arc<std::sync::atomic::AtomicBool>>| {
+            let mut extras = bridge_extras.clone();
+            extras.tasks_flag = tasks_flag;
+            // worker plane：manager 经槽注入（Weak upgrade），None 仅在 manager 建成前不可达。
+            extras.work = work_slot.get().and_then(std::sync::Weak::upgrade);
             Bridge::with_dbs_and_loader(
                 dbs.clone(),
                 kv.clone(),
                 registry.clone(),
                 false,
                 Some(loader.clone()),
-                Extras {
-                    // 换代槽（v0.1.122 D3）：Some = registry/modules/tenant 旗标全部走槽
-                    // （StableState.with_dbs_and_loader 的 extras 回退臂不生效）。
-                    assembly: Some(assembly_slot.clone()),
-                    module_index: module_index.clone(),
-                    blobs: blobs.clone(),
-                    es: es.clone(),
-                    bus: Some(bus.clone()),
-                    plugins: plugins.clone(),
-                    modules: modules.clone(),
-                    ownership_deny,
-                    sql_guard,
-                    allow_as_tenant,
-                    db_override: db_override.clone(),
-                    query_limits,
-                    sql_trace,
-                    boot: boot.clone(),
-                    // jwt 原语配置（auth 解耦：JS 端点 jwt.sign/verify 数据源）。
-                    jwt: jwt.clone(),
-                    // oidc 原语配置（OIDC 解耦：JS 端点 oidc.sign/verify/jwks 数据源）。
-                    oidc: oidc.clone(),
-                    // http_sso 段（v0.1.61：JS 登录端点 sso.providers 数据源）。
-                    sso: sso_for_closure.clone(),
-                    // mq 命名实例（T7 装配注入；此处空表兜底，编译占位）。
-                    kafkas: Some(kafkas.clone()),
-                    rabbits: Some(rabbits.clone()),
-                    tasks_flag,
-                    // mail 后端（smtp: 段 + oj-mail 插件；未配置/未加载 = None）。
-                    mail: mail.clone(),
-                    // ldap 后端（ldap: 段 + oj-ldap 插件；未配置/未加载 = None）。
-                    ldap: ldap.clone(),
-                    db_access: Some(db_access.clone()),
-                    db_client: Some(db_client.clone()),
-                    db_session: Some(db_session.clone()),
-                    tx_sessions: Some(tx_sessions.clone()),
-                    audit_section: Some(audit.clone()),
-                    audit: Some(audit_store.clone()),
-                    exec_sessions: Some(exec_sessions.clone()),
-                    export_section: Some(export_section.clone()),
-                    export_registry: Some(export_registry.clone()),
-                    import_section: Some(import_section.clone()),
-                    import_registry: Some(import_registry.clone()),
-                    mgmt_section: Some(mgmt_section.clone()),
-                    mgmt_axes: Some(mgmt_axes.clone()),
-                    predict_section: Some(predict_section.clone()),
-                    predict_axes: Some(predict_axes.clone()),
-                    predict_cancelled: Some(predict_cancelled.clone()),
-                    vector_section: Some(vector_section.clone()),
-                    vector_axes: Some(vector_axes.clone()),
-                    vector_progress: Some(vector_progress.clone()),
-                    mgmt: Some(mgmt.clone()),
-                    // 运行期凭据密钥（U-10）：与 StableState.secret_keys 同源。
-                    secret_keys: secret_keys.clone(),
-                    // blob 动态后端注册表（REQ-A）：与 StableState.blob_dynamic 同一 Arc。
-                    blob_dynamic: Some(blob_dynamic.clone()),
-                    // 上传上限（REQ-F）：闭包外预取值（cfg 引用不可进 'static 闭包）。
-                    blob_upload_limits: Some(blob_upload_limits),
-                    client_dbs: Some(client_dbs.clone()),
-                    db_access_rt: Some(db_access_rt.clone()),
-                    db_backend: Some(db_backend.clone()),
-                    config_dir: Some(config_dir_arc.clone()),
-                    vars: vars.clone(),
-                    js_heap_limit,
-                    input_contracts: Some(input_contracts.clone()),
-                    // fs 授权（v0.1.53；config fs: 段）：与 StableState.fs 同一 Arc。
-                    fs: fs_grant.clone(),
-                    // platform/exec 授权（ojm 批次；config platform: 段）：与 StableState 同一 Arc。
-                    platform: platform_grant.clone(),
-                    exec: exec_grant.clone(),
-                    // 热更触发槽（ojm PR-3）：与 StableState.reload 同一 Arc（槽位后填）。
-                    reload: reload_slot.clone(),
-                    // bridge.call 派发槽（v0.1.131）：与 StableState.dispatch 同一 Arc。
-                    dispatch: Some(dispatch_slot.clone()),
-                    // 泛型轴注册表：与 StableState.generic_axes 同一 Arc。
-                    generic_axes: Some(generic_axes.clone()),
-                    // ojInfo() 数据源：与 StableState.oj_info 同一 Arc（`oj info` CLI 同源）。
-                    oj_info: Some(oj_info.clone()),
-                    // worker plane（v0.1.150 P1a T5）：manager 经槽注入（Weak upgrade）——
-                    // serve/exec/test 三形态同一装配点，None 仅在 manager 建成前不可达。
-                    work: work_slot.get().and_then(std::sync::Weak::upgrade),
-                    // chrome plane（REQ-U7a v0.1.153 P4）：进程级单例强 Arc 直注。
-                    chrome: Some(chrome_mgr.clone()),
-                },
+                extras,
             )
         }
     };
@@ -1315,88 +1326,11 @@ pub async fn assemble_backend(
         let _ = work_slot.set(Arc::downgrade(&mgr));
         mgr
     };
-    // 共享 StableState：与 actor 工厂同一组后端 Arc（StableState 唯一构造点——
-    // 原 from_config 尾部的组装段迁入，「单一 StableState」不变量由此得到唯一载体）。
-    let stable = Arc::new(StableState {
-        kv: kv.clone(),
-        seq_ensured: std::sync::Mutex::new(std::collections::HashSet::new()),
-        dbs: dbs.clone(),
-        // registry/modules/tenant 旗标（v0.1.122 D3）迁移进换代槽：读写统一走
-        // stable.assembly_snapshot() / swap_assembly()。
-        assembly: assembly_slot,
-        loader: Some(loader.clone()),
-        module_index: module_index.clone(),
-        blobs: blobs
-            .clone()
-            .unwrap_or_else(|| Arc::new(BlobRegistry::new())),
-        bus: bus.clone(),
-        es: es.clone(),
-        plugins: (*plugin_infos).clone(),
-        db_override: profiles.db.clone(),
-        query_limits,
-        sql_trace,
-        boot: boot.clone(),
-        jwt: jwt.clone(),         // 与 make_bridge 的 Extras.jwt 同源。
-        oidc: oidc.clone(),       // 与 make_bridge 的 Extras.oidc 同源。
-        sso: sso.clone(),         // 与 make_bridge 的 Extras.sso 同源。
-        kafkas: kafkas.clone(),   // 与 make_bridge 的 Extras.kafkas 同源。
-        rabbits: rabbits.clone(), // 与 make_bridge 的 Extras.rabbits 同源。
-        tasks_flag: None,
-        sql_memo: std::sync::Mutex::new(std::collections::HashMap::new()),
-        mail: mail.clone(), // 与 make_bridge 的 Extras.mail 同源（同一 Arc）。
-        ldap: ldap.clone(), // 与 make_bridge 的 Extras.ldap 同源（同一 Arc）。
-        vars: vars.clone(), // 与 make_bridge 的 Extras.vars 同源（同一 Arc）。
-        db_access: db_access.clone(), // 与 make_bridge 的 Extras.db_access 同源（同一 Arc）。
-        db_client: db_client.clone(), // 与 make_bridge 的 Extras.db_client 同源（同一 Arc）。
-        db_session: db_session.clone(), // 与 make_bridge 的 Extras.db_session 同源（同一 Arc）。
-        client_dbs: client_dbs.clone(), // 与 make_bridge 的 Extras.client_dbs 同源（同一 Arc）。
-        tx_sessions: tx_sessions.clone(), // 与 make_bridge 的 Extras.tx_sessions 同一注册表。
-        audit_section: audit.clone(), // 与 make_bridge 的 Extras.audit_section 同一 Arc。
-        audit: audit_store.clone(), // 与 make_bridge 的 Extras.audit 同一存储。
-        exec_sessions: exec_sessions.clone(), // 与 make_bridge 的 Extras.exec_sessions 同一注册表。
-        export_section: export_section.clone(), // 与 make_bridge 的 Extras.export_section 同一 Arc。
-        export_registry: export_registry.clone(), // 与 make_bridge 的 Extras.export_registry 同一注册表。
-        import_section: import_section.clone(), // 与 make_bridge 的 Extras.import_section 同一 Arc。
-        import_registry: import_registry.clone(), // 与 make_bridge 的 Extras.import_registry 同一注册表。
-        mgmt_section: mgmt_section.clone(), // 与 make_bridge 的 Extras.mgmt_section 同一 Arc。
-        mgmt_axes: mgmt_axes.clone(),       // 与 make_bridge 的 Extras.mgmt_axes 同一注册表。
-        predict_section: predict_section.clone(), // 与 Extras.predict_section 同一 Arc。
-        predict_axes: predict_axes.clone(), // 与 Extras.predict_axes 同一注册表。
-        predict_cancelled: predict_cancelled.clone(), // 与 Extras.predict_cancelled 同一注册表。
-        vector_section: vector_section.clone(), // 与 Extras.vector_section 同一 Arc。
-        vector_axes: vector_axes.clone(),   // 与 Extras.vector_axes 同一注册表。
-        vector_progress: vector_progress.clone(), // 与 Extras.vector_progress 同一注册表。
-        mgmt: mgmt.clone(),                 // 与 make_bridge 的 Extras.mgmt 同一登记表。
-        secret_keys: secret_keys.clone(),   // 与 make_bridge 的 Extras.secret_keys 同源。
-        blob_dynamic: blob_dynamic.clone(), // 与 make_bridge 的 Extras.blob_dynamic 同一注册表。
-        blob_upload_limits: (
-            cfg.server.blob_upload_max_bytes,
-            cfg.blob
-                .as_ref()
-                .map(|b| b.upload_part_max_bytes)
-                .unwrap_or(5 * 1024 * 1024 * 1024),
-        ), // 与 make_bridge 的 Extras.blob_upload_limits 同源。
-        db_access_rt: db_access_rt.clone(), // 与 make_bridge 的 Extras.db_access_rt 同源（同一 Arc）。
-        db_backend: db_backend.clone(), // 与 make_bridge 的 Extras.db_backend 同源（同一 Arc）。
-        config_dir: config_dir_arc.clone(), // 与 make_bridge 的 Extras.config_dir 同源（同一 Arc）。
-        input_contracts: Some(input_contracts.clone()),
-        js_heap_limit,
-        fs: fs_grant.clone(), // 与 make_bridge 的 Extras.fs 同一 Arc。
-        platform: platform_grant.clone(), // 与 make_bridge 的 Extras.platform 同一 Arc。
-        exec: exec_grant.clone(), // 与 make_bridge 的 Extras.exec 同一 Arc。
-        // 热更触发槽（ojm PR-3）：与 make_bridge 的 Extras.reload 同一 Arc
-        // （槽指针构造期冻结；oj serve 装配层在 ReloadState 就绪后 set）。
-        reload: reload_slot,
-        // bridge.call 派发槽（v0.1.131）：与 make_bridge 的 Extras.dispatch 同一 Arc。
-        dispatch: dispatch_slot.clone(),
-        generic_axes,         // 与 make_bridge 的 Extras.generic_axes 同一 Arc。
-        oj_info,              // 与 make_bridge 的 Extras.oj_info 同一 Arc（ojInfo() 数据源）。
-        work: Some(work_mgr), // worker plane（v0.1.150 P1a T5）：与 Extras.work 同一 manager。
-        chrome: Some(chrome_mgr.clone()), // chrome plane（REQ-U7a P4）：与 Extras.chrome 同一 Arc。
-    });
+    extras.work = Some(work_mgr);
+    let stable = StableState::from_extras(dp.dbs, p1.kv, Some(p1.loader), dp.registry, extras);
     Ok(Backend {
         stable,
-        auth_guard: auth,
+        auth_guard: dp.auth,
         make_bridge_of, // 已是 Arc<dyn Fn(Option<…>) -> Bridge>（worker 槽接线时统一包 Arc）。
         input_contracts,
     })
