@@ -357,3 +357,180 @@ async fn given_yaml_mode_with_supervisor_when_apply_zero_config_then_slots_roll_
         "requests dropped during rolling handoff"
     );
 }
+
+// —— force-rollout 计划 Task 3：release 装模块 → reload 即换代 ——
+
+fn write_release_src(src_root: &Path, version: &str, mark: &str) {
+    let m = src_root.join("ping");
+    std::fs::create_dir_all(&m).unwrap();
+    std::fs::write(
+        m.join("manifest.yaml"),
+        format!("name: ping\ndesc: test module\nversion: {version}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        m.join("api.ts"),
+        format!("function get() {{ json.ok({{ mark: '{mark}' }}); }}\nexport default {{ get }};\n"),
+    )
+    .unwrap();
+}
+
+fn run_build(src: &Path, dist: &Path) {
+    let st = Command::new(env!("CARGO_BIN_EXE_oj"))
+        .arg("build")
+        .arg("-d")
+        .arg(src)
+        .arg("-o")
+        .arg(dist)
+        .status()
+        .expect("run oj build");
+    assert!(st.success(), "oj build failed");
+}
+
+async fn post_reload(port: u16, force: bool) -> (u16, serde_json::Value) {
+    let url = format!("http://127.0.0.1:{port}/v1/api/_system/config");
+    if force {
+        let resp = reqwest::Client::new()
+            .post(format!("{url}?force=1"))
+            .body("")
+            .send()
+            .await
+            .unwrap();
+        let st = resp.status().as_u16();
+        (st, resp.json().await.unwrap())
+    } else {
+        let resp = reqwest::Client::new().post(url).body("").send().await.unwrap();
+        let st = resp.status().as_u16();
+        (st, resp.json().await.unwrap())
+    }
+}
+
+fn applied_has(body: &serde_json::Value, entry: &str) -> bool {
+    body["data"]["applied"]
+        .as_array()
+        .map(|a| a.iter().any(|x| x.as_str() == Some(entry)))
+        .unwrap_or(false)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn given_release_dist_when_module_upgraded_then_force_reload_rolls_and_reports_applied() {
+    // Given: release dist 树（oj build 产 manifests.yaml 锁）+ supervisor 2 worker
+    let tmp = TmpDir::new("force-roll");
+    let src = tmp.0.join("src");
+    let dist = tmp.0.join("dist");
+    write_release_src(&src, "0.1.0", "code-v1");
+    run_build(&src, &dist);
+    let port = free_port();
+    write_yaml_config(&tmp.0, port, 2, "v1", &dist, &tmp.0.join("app.db")).unwrap();
+    let child = Guard(
+        Command::new(env!("CARGO_BIN_EXE_oj"))
+            .arg("serve")
+            .arg("-c")
+            .arg(tmp.0.join("config.yaml"))
+            .arg("--api-path")
+            .arg(&dist)
+            .spawn()
+            .unwrap(),
+    );
+    let sup_pid = child.0.id();
+    let url = format!("http://127.0.0.1:{port}/v1/api/ping/");
+    assert_eq!(
+        wait_http(port, Duration::from_secs(30)).await["data"]["mark"],
+        "code-v1"
+    );
+    let start = Instant::now();
+    let old_pids = loop {
+        let p = child_pids(sup_pid);
+        if p.len() == 2 {
+            break p;
+        }
+        assert!(start.elapsed() < Duration::from_secs(15), "pids: {p:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+
+    // 探针：滚动全程零丢请求
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let probe_client = reqwest::Client::new();
+    let probe_url = url.clone();
+    let probe = tokio::spawn(async move {
+        let mut dropped = 0usize;
+        while !*stop_rx.borrow() {
+            match probe_client.get(&probe_url).send().await {
+                Ok(r) if r.status().is_success() => {}
+                _ => dropped += 1,
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        dropped
+    });
+
+    // When 1: 模块升 0.2.0（盘上 manifests 变、config 未动）→ force=1
+    write_release_src(&src, "0.2.0", "code-v2");
+    run_build(&src, &dist);
+    let (st, body) = post_reload(port, true).await;
+    assert_eq!(st, 200, "force reload: {body}");
+    assert!(
+        applied_has(&body, "+ping@0.2.0"),
+        "applied missing +ping@0.2.0: {}",
+        body["data"]["applied"]
+    );
+
+    // Then 1: pid 全新、新代码生效、零丢
+    let start = Instant::now();
+    loop {
+        let now_pids = child_pids(sup_pid);
+        if now_pids.len() == 2 && now_pids.iter().all(|p| !old_pids.contains(p)) {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(40), "slots did not roll");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        wait_http(port, Duration::from_secs(10)).await["data"]["mark"],
+        "code-v2"
+    );
+
+    // When 2（验收 5）: 升 0.3.0 → 不带 force 也判 changed（锁 diff 生效）
+    write_release_src(&src, "0.3.0", "code-v3");
+    run_build(&src, &dist);
+    let (st, body) = post_reload(port, false).await;
+    assert_eq!(st, 200, "non-force reload: {body}");
+    assert!(
+        applied_has(&body, "+ping@0.3.0"),
+        "applied missing +ping@0.3.0: {}",
+        body["data"]["applied"]
+    );
+    let start = Instant::now();
+    let pids_after_v3 = loop {
+        let now_pids = child_pids(sup_pid);
+        if now_pids.len() == 2 {
+            break now_pids;
+        }
+        assert!(start.elapsed() < Duration::from_secs(40), "slots did not roll");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(
+        wait_http(port, Duration::from_secs(10)).await["data"]["mark"],
+        "code-v3"
+    );
+
+    // Then 2（验收 4 / Review Focus 4）: 无任何变更 + 非 force → unchanged、pid 不变
+    let pids_before = child_pids(sup_pid);
+    let (st, body) = post_reload(port, false).await;
+    assert_eq!(st, 200, "idle reload: {body}");
+    assert_eq!(body["msg"], "unchanged", "{body}");
+    let pids_after = child_pids(sup_pid);
+    let mut a = pids_before.clone();
+    a.sort();
+    let mut b = pids_after.clone();
+    b.sort();
+    assert_eq!(a, b, "unchanged reload must not roll workers");
+    let _ = pids_after_v3;
+
+    stop_tx.send(true).unwrap();
+    assert_eq!(
+        probe.await.unwrap(),
+        0,
+        "requests dropped during rolling handoff"
+    );
+}
