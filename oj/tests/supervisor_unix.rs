@@ -448,9 +448,14 @@ async fn given_release_dist_when_module_upgraded_then_force_reload_rolls_and_rep
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
 
-    // 探针：滚动全程零丢请求
+    // 探针：滚动全程零丢请求。每请求新建连接（pool_max_idle_per_host(0)）：被排空
+    // worker 退出时关闭空闲池化连接，与 10ms 复用竞态会把「连接被正常关闭」误计为
+    // 丢请求——真空窗会连丢多个，此处仍严格（连接/响应任一失败即计丢）。
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-    let probe_client = reqwest::Client::new();
+    let probe_client = reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .build()
+        .unwrap();
     let probe_url = url.clone();
     let probe = tokio::spawn(async move {
         let mut dropped = 0usize;
