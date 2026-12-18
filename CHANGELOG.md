@@ -16,7 +16,7 @@
 
 详见 `docs/devkit/README.md`「版本同步要求」。
 
-## 下一版（未发布）
+## v0.2.8
 
 - **修复/增强：supervisor 形态装/卸/升级模块免手动重启（force 恒物理换代 + manifests 锁 diff）**：
   manifests 锁 diff 并入 supervisor `apply_patch` 换代判定——装模块（只改 `dist/manifests.yaml`
@@ -38,7 +38,6 @@
   staged CAS 段随 reload/force 连带提交（既有契约，显性化）。`docs/devkit/` 四件已同步
   （api-manual 错误/限制表 + SKILL 陷阱速查 + scenarios 场景 35 + README 索引）。
 
-> 本节**未打标签**（发布点递增 `oj/Cargo.toml` version 后改标题并打 tag）。
 
 ## v0.2.7
 
