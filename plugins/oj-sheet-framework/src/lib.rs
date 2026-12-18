@@ -53,6 +53,9 @@ pub const OPS: &[&str] = &[
     "read_external_links",
     "list_external_links",
     "read_external_link_usage",
+    // 内联字节转换（oj-office 网盘 .xls/.ods 只读预览，2026-12-19）：框架暂存后
+    // 改写为引擎认的 convert_workbook 命令，sidecar 零改；产物内联回读 xlsx_b64。
+    "convert_workbook_inline",
 ];
 
 static AXIS: OnceLock<Mutex<Box<dyn SheetEngine>>> = OnceLock::new();
@@ -269,6 +272,39 @@ fn record_staged_path(path: PathBuf, response: &[u8]) {
     }
 }
 
+/// inline convert 的回包内联：引擎成功后读 targetPath 产物 base64 进
+/// `result.xlsx_b64`；失败信封原样返回（清理由调用方完成）。
+fn inject_inline_convert(request_id: &str, input: &Path, mut response: Vec<u8>) -> Vec<u8> {
+    let value: Value = match serde_json::from_slice(&response) {
+        Ok(value) => value,
+        Err(_) => return response,
+    };
+    if value["ok"] != true {
+        return response;
+    }
+    let target = input.with_extension("xlsx");
+    let bytes = match std::fs::read(&target) {
+        Ok(bytes) if !bytes.is_empty() => bytes,
+        Ok(_) => {
+            return error_envelope(request_id, "convert_failed", "converted workbook is empty");
+        }
+        Err(error) => {
+            return error_envelope(request_id, "convert_failed", format!("read converted workbook: {error}"));
+        }
+    };
+    let mut value = value;
+    if let Some(result) = value.get_mut("result").and_then(Value::as_object_mut) {
+        result.insert("xlsx_b64".into(), Value::String(STANDARD.encode(bytes)));
+    }
+    match serde_json::to_vec(&value) {
+        Ok(v) => {
+            response = v;
+            response
+        }
+        Err(_) => response,
+    }
+}
+
 /// 可注入 requestId 的纯分发核心，供双跑对拍使用。
 ///
 /// 泛型通道下 args 已是 JSON 对象串（无帧头）；门禁、注入与信封与 sidecar 路径一致。
@@ -312,8 +348,8 @@ pub fn dispatch_core_with_id<E: SheetEngine + ?Sized>(
             ));
         }
     };
-    // 仅 inline open 放宽到 64MiB；其余 op 仍是 docs/19 §3.1 的 256KiB。
-    let cap = if op == "open" && fields.contains_key("bytes") {
+    // 仅 inline open / inline convert 放宽到 64MiB；其余 op 仍是 docs/19 §3.1 的 256KiB。
+    let cap = if (op == "open" || op == "convert_workbook_inline") && fields.contains_key("bytes") {
         MAX_INLINE_OPEN_ARGS
     } else {
         MAX_INLINE_ARGS
@@ -326,8 +362,10 @@ pub fn dispatch_core_with_id<E: SheetEngine + ?Sized>(
         ));
     }
 
-    // open 的 inline 腿：base64 → 临时文件，args 改写成引擎认的 path。
-    let staged_path = if op == "open" {
+    // open / inline convert 的腿：base64 → 临时文件，args 改写成引擎认的 path。
+    // inline convert 另派框架自有 targetPath（转换产物），回包内联后随输入同清理。
+    let inline_convert = op == "convert_workbook_inline";
+    let staged_path = if op == "open" || inline_convert {
         match stage_inline_open(request_id, &mut fields) {
             Ok(path) => path,
             Err(envelope) => return Ok(envelope),
@@ -335,6 +373,12 @@ pub fn dispatch_core_with_id<E: SheetEngine + ?Sized>(
     } else {
         None
     };
+    if inline_convert {
+        if let Some(input) = staged_path.as_ref() {
+            let target = input.with_extension("xlsx");
+            fields.insert("targetPath".into(), json!(target.to_string_lossy()));
+        }
+    }
 
     // op 来自 FFI 参数，是唯一权威；args 中携带的 command/version/requestId 一律覆盖。
     // close 的 sessionId 提前取出（fields 随 line 序列化被消费；回收在引擎 close 之后）。
@@ -346,7 +390,11 @@ pub fn dispatch_core_with_id<E: SheetEngine + ?Sized>(
     } else {
         None
     };
-    fields.insert("command".into(), json!(op));
+    // inline convert 落成引擎认的原生命令（sidecar 零改）；其余 op 原词透传。
+    fields.insert(
+        "command".into(),
+        json!(if inline_convert { "convert_workbook" } else { op }),
+    );
     fields.insert("version".into(), json!(1u8));
     fields.insert("requestId".into(), json!(request_id));
     let line = serde_json::to_string(&Value::Object(fields))
@@ -367,6 +415,15 @@ pub fn dispatch_core_with_id<E: SheetEngine + ?Sized>(
             ));
         }
     };
+    if inline_convert {
+        if let Some(input) = staged_path.as_ref() {
+            let response = inject_inline_convert(request_id, input, response);
+            if let Some(path) = staged_path {
+                remove_staged_file(&path);
+            }
+            return Ok(response);
+        }
+    }
     if let Some(path) = staged_path {
         record_staged_path(path, &response);
     }

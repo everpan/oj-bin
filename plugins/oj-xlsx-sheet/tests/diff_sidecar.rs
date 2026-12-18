@@ -120,7 +120,7 @@ fn error_code(bytes: &[u8]) -> String {
 
 #[test]
 fn every_op_byte_matches_sidecar() {
-    assert_eq!(OPS.len(), 19, "docs/19 §3.2 fully enumerated");
+    assert_eq!(OPS.len(), 20, "docs/19 §3.2 fully enumerated (+convert_workbook_inline, 2026-12-19)");
     let path = fixture_xlsx();
     let missing = missing_xlsx();
 
@@ -243,7 +243,10 @@ fn every_op_byte_matches_sidecar() {
             json!({ "command": "read_external_link_usage", "path": missing }),
         ),
     ];
-    assert_eq!(fixtures.len(), OPS.len(), "one fixture per op");
+    // convert_workbook_inline 豁免字节对拍：该 op 是框架改写 op（暂存→改写为
+    // convert_workbook→内联回读），插件路径与 sidecar 直发按设计不同，
+    // 专属契约见 tests/convert_inline.rs。
+    assert_eq!(fixtures.len(), OPS.len() - 1, "one fixture per op (inline convert exempted)");
 
     for (op, fields_a) in fixtures {
         let request_id = format!("req-{op}");
