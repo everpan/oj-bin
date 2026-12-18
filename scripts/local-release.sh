@@ -147,6 +147,17 @@ if [[ $need_win == 1 ]]; then
   command -v clang-cl >/dev/null   || die "缺 clang-cl（macOS: ln -sf \"\$(xcrun --find clang)\" /opt/homebrew/bin/clang-cl）"
   command -v cmake >/dev/null      || die "缺 cmake（rdkafka-sys windows 交叉需要）"
   command -v ninja >/dev/null      || die "缺 ninja（rdkafka-sys windows 交叉的 cmake 生成器）"
+  # 本地交叉两条 C 链的实测配方（2026-12-19，cargo-xwin + homebrew llvm）：
+  #   1) rdkafka-sys：clang-cl 把 -Wincompatible-pointer-types 当硬错（CI 真 MSVC 不报）→
+  #      TARGET_CFLAGS 加 -Wno-error=incompatible-*（cmake 首次 configure 必须带——缓存
+  #      build 目录不重配，失败后先删 target/<triple>/release/build/rdkafka-sys-*）；
+  #      链接期 CRT 混链（C /MD vs rust +crt-static）由 CI _CL_=-MT + link.exe 兜底，
+  #      本地 lld-link 不解 dllimport-静态库——win 腿本地只到 check/build 为止（见下）。
+  #   2) aws-lc-sys：自身编译器探针裸调 clang-cl、无视 CC/CFLAGS_<target> 注入 →
+  #      用 MSVC 语义的 INCLUDE env 给头路径（cc/clang-cl 原生认）：
+  #      INCLUDE="<xwin>/crt/include;<xwin>/sdk/include/{ucrt,um,shared,winrt}"。
+  # 终局判定：cargo xwin check --workspace --all-targets 绿 = Rust 面+构建脚本全过；
+  # 最终 link 闸门在 CI windows 腿（plugin-matrix/release.yml）。
   nasm -v >/dev/null 2>&1          || die "缺 nasm（aws-lc-sys windows 汇编需要：brew install nasm）"
 fi
 mkdir -p "$CACHE_DIR" dist
