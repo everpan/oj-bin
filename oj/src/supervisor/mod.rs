@@ -155,6 +155,9 @@ pub struct Supervisor {
     /// unchanged），重启（supervisor 进程重启）即清空、pending 生效。
     pending_reported: std::collections::BTreeMap<String, serde_yaml::Value>,
     reload_generation: u64,
+    /// 当前生效代 manifests 锁快照（v0.2.8）：apply_patch 锁 diff 的基线；换代成功臂
+    /// 与 Rollback 成功臂刷新；崩溃补员漂移接受（spec 裁决 #6，首次 reload 自愈）。
+    locks: serve_cmd::LockSnapshot,
 }
 
 #[cfg(any(unix, windows))]
@@ -272,6 +275,14 @@ impl Supervisor {
             cfg.server.reload_api = true;
         }
         serve_cmd::admission_gate(&cfg)?;
+        // manifests 锁基线（v0.2.8，spec 裁决 #2）：resolve 失败 best-effort——空基线
+        // → 首次 reload 全量 +name@ver 自愈，不拒启动。
+        let lock_baseline = serve_cmd::release_locks(&cfg, &config_dir).unwrap_or_else(|e| {
+            eprintln!(
+                "warn: oj: lock baseline resolve failed (empty baseline, first reload self-heals): {e}"
+            );
+            Default::default()
+        });
         let addr = format!("{}:{}", cfg.server.host, cfg.server.port)
             .parse::<std::net::SocketAddr>()
             .map_err(|e| format!("invalid listen addr: {e}"))?;
@@ -301,6 +312,7 @@ impl Supervisor {
             tasks_relay_next: 1,
             pending_reported: std::collections::BTreeMap::new(),
             reload_generation: 0,
+            locks: lock_baseline,
         })
     }
 

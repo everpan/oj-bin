@@ -176,7 +176,7 @@ impl Supervisor {
         };
         let diff: (Vec<String>, Vec<String>, Vec<String>);
         let mut staged_rollout_slot: Option<String> = None;
-        let (candidate, next_cfg, reported_pending) = if self.dsn_mode {
+        let (candidate, next_cfg, reported_pending, new_locks, lock_changed) = if self.dsn_mode {
             // reload_api 触发（patch 为空）：合并 DSN 表里未提交的 staged 段（CLI
             // init/PUT ?wait=0 暂存的），沿用其 rollout_id——换代成功后 commit 清账。
             let mut eff_patch = patch.clone();
@@ -210,6 +210,16 @@ impl Supervisor {
                 };
             // DSN 模式同样按 diff_configs 分类（三清单/unchanged 判定）——否则
             // diff 恒空、一切非 force 写入被 unchanged 短路（Task 9 冒烟抓到）。
+            // CLI 挂载先 fold（spec 裁决 #1：boot/worker/YAML 分支同口径）——不 fold
+            // 会使锁路径键与基线不一致 → locks_changed 恒真、applied 假报 ±name@ver。
+            let mut cfg = cfg;
+            if let Err(e) = serve_cmd::fold_cli_mounts(&mut cfg, &self.args) {
+                return (400, Value::String(e), None);
+            }
+            let new_locks = match serve_cmd::release_locks(&cfg, &self.config_dir) {
+                Ok(v) => v,
+                Err(e) => return (400, Value::String(format!("manifests: {e}")), None),
+            };
             let (old_y, new_y) = match (
                 serde_json::from_value::<serde_yaml::Value>(self.doc.clone()),
                 serde_json::from_value::<serde_yaml::Value>(cand.clone()),
@@ -219,8 +229,10 @@ impl Supervisor {
                     return (500, Value::String(e.to_string()), None);
                 }
             };
-            diff = serve_cmd::diff_configs(&old_y, &new_y);
-            (cand, cfg, Vec::new())
+            let mut dd = serve_cmd::diff_configs(&old_y, &new_y);
+            let lock_changed = serve_cmd::apply_lock_diff(&mut dd, &self.locks, &new_locks);
+            diff = dd;
+            (cand, cfg, Vec::new(), new_locks, lock_changed)
         } else {
             let yaml_path = self
                 .yaml_path
@@ -258,7 +270,6 @@ impl Supervisor {
             // 已上报过的 pending 段（盘上值未再变）不再重复报、不算变更——重复触发
             // 归 unchanged，对齐 v1「restart_pending 只报一次，重启才生效」契约。
             d.1.retain(|seg| self.pending_reported.get(seg) != y.get(seg));
-            diff = d;
             let ecfg = match load_cfg_from_doc(&effective, &self.config_dir, "reload-effective") {
                 Ok(v) => v.config,
                 Err(e) => return (400, Value::String(e), None),
@@ -267,6 +278,12 @@ impl Supervisor {
             if let Err(e) = serve_cmd::fold_cli_mounts(&mut c, &self.args) {
                 return (400, Value::String(e), None);
             }
+            let new_locks = match serve_cmd::release_locks(&c, &self.config_dir) {
+                Ok(v) => v,
+                Err(e) => return (400, Value::String(format!("manifests: {e}")), None),
+            };
+            let lock_changed = serve_cmd::apply_lock_diff(&mut d, &self.locks, &new_locks);
+            diff = d;
             let candidate: Value = match serde_json::to_value(&effective) {
                 Ok(v) => v,
                 Err(e) => return (500, Value::String(e.to_string()), None),
@@ -276,7 +293,7 @@ impl Supervisor {
                 .iter()
                 .filter_map(|seg| y.get(seg).map(|v| (seg.clone(), v.clone())))
                 .collect();
-            (candidate, c, reported)
+            (candidate, c, reported, new_locks, lock_changed)
         };
         let unchanged = diff.0.is_empty() && diff.1.is_empty() && diff.2.is_empty();
         if unchanged && !force {
@@ -325,7 +342,8 @@ impl Supervisor {
         let prev_target = self.target_workers;
         // YAML 纯 pending 变更：生效文档无候选差异 → 跳过物理换代（worker 与授权面
         // 保持原样），只推进代际并上报；DSN 模式恒走完整换代。
-        let effective_same = !self.dsn_mode && candidate == self.doc;
+        // force=true（v0.2.8）：恒物理换代——「重启业务子进程」接口语义（spec 验收 2）。
+        let effective_same = !force && !self.dsn_mode && candidate == self.doc && !lock_changed;
         let rollout = if effective_same {
             Ok(None)
         } else {
@@ -358,6 +376,7 @@ impl Supervisor {
                 self.doc = candidate;
                 self.cfg = next_cfg;
                 self.target_workers = new_target;
+                self.locks = new_locks;
                 self.reload_generation += 1;
                 let forced_empty = force && unchanged;
                 (

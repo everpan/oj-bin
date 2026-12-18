@@ -307,6 +307,15 @@ impl Supervisor {
                     }
                 };
                 self.doc = prev.clone();
+                // 锁基线同步刷新（spec 裁决 #6）：保持审计/断言流水干净；resolve 失败
+                // best-effort（保留旧基线，下次 reload 的锁 diff 兜底自愈）。先于
+                // prev_cfg move 计算。
+                match crate::serve_cmd::release_locks(&prev_cfg, &self.config_dir) {
+                    Ok(l) => self.locks = l,
+                    Err(e) => {
+                        tracing::warn!("rollback lock baseline refresh failed: {e}");
+                    }
+                }
                 self.cfg = prev_cfg;
                 self.reload_generation += 1;
                 // previous_doc 轮转：回滚源成为新的「上一代」，支持连续 rollback 往返。
