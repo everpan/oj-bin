@@ -630,9 +630,7 @@ fn cell_xml(
         .unwrap_or_default();
     let cell = match value {
         Data::Empty => {
-            if formula.is_none() {
-                return None;
-            }
+            formula?;
             format!(r#"<c {head}>{formula_xml}</c>"#)
         }
         Data::String(text) => format!(

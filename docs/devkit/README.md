@@ -112,14 +112,16 @@ ABI 面（`caps: u64` **首槽**能力协商字 + `call(op, args: RVec<u8>) -> F
 §13 两行 + 轴计数 9→10，SKILL 增陷阱两行。
 
 v0.1.153 已落地部分（Task 1+2+3，P4 框架侧收口）——
-**headless Chrome/Chromium 原语 `chrome.*`（REQ-U7a）**：`chrome.navigate(url)` /
+**headless Chrome/Chromium 原语 `chrome.*`（REQ-U7a；v0.2.7 增截图/视口）**：`chrome.navigate(url)` /
 `chrome.evaluate(expr)`（resolve JSON 值，页面异常 reject）/ `chrome.printToPDF(opts?)`
-（resolve Uint8Array，直接 `blob.put`）/ `chrome.setScriptExecutionDisabled(bool)`，
+（resolve Uint8Array，直接 `blob.put`）/ `chrome.screenshot(opts?)`（v0.2.7，透传
+`Page.captureScreenshot`，resolve Uint8Array）/ `chrome.setViewport(opts?)`（v0.2.7，
+透传 `Emulation.setDeviceMetricsOverride`）/ `chrome.setScriptExecutionDisabled(bool)`，
 serve/exec/test 三形态可用；CDP over `--remote-debugging-pipe`（unix 主路径）/
 `port_mode` WS；单实例语义（懒启动 + 崩溃退避重拉），`max_instances > 1` 分派仅
 Rust API；错误信封 `{error:true,kind:"chrome",message}` 八形态表（NoChrome 冻结文案
 + `chrome: blocking pool` JoinError 臂 + 页面异常裸文本臂 + 体积闸 `chrome: payload
-exceeds <n>MiB limit`：evaluate 10MiB / printToPDF 256MiB）；`chrome:` 段（path/args/port_mode/
+exceeds <n>MiB limit`：evaluate 10MiB / printToPDF、screenshot 256MiB）；`chrome:` 段（path/args/port_mode/
 `max_instances`——snake_case 实际解析键）以进程内首次装配为准（改段须重启）；
 **sandbox 默认保留**（容器场景 `chrome.args` 显式声明 `--no-sandbox`）。**`oj probe
 runtime` 扩为七探针（+`cdp`）**：headless Chrome 五腿全检，无 Chrome → skip verdict
@@ -782,3 +784,10 @@ v0.1.52 为评审修复版（无新 API）：`ws.broadcast` 收二进制（与 `
 > v0.2.6 为内部巨型文件/函数拆分 + daemon/worker re-exec 双闸门与空/残留 `OJ_BUNDLED_LD`
 > 边界修复，行为与 §「exec / 命令解析」既有双闸门契约一致），`api-manual.md` /
 > `scenarios.md` / `SKILL.md` 无需变更。
+>
+> v0.2.7 同步记录：迁入第一方表格插件 `oj-xlsx-sheet`（`xlsx-sidecar` 引擎入仓，
+> `api-manual.md` §6「sheet 轴」补 64 MiB `open` 内联上限/暂存清理/插件指引，
+> `plugins/oj-xlsx-sheet.md` 测试命令补 `--release`）；`chrome` 新增 `screenshot(opts?)` /
+> `setViewport(opts?)` 两原语（`api-manual.md` §6 六原语 + 256MiB 体积闸与截图报错文案、
+> `sample/global.d.ts` 类型、`scenarios.md` 场景 90 骨架、`SKILL.md` 体积闸与暂存陷阱）；
+> 修复 `xlsx-sidecar` 解析 8 字节非 ASCII hex 颜色时的 UTF-8 字符边界切片 panic。

@@ -432,6 +432,15 @@ fn parses_sparkline_group_types_and_colors() {
 }
 
 #[test]
+fn non_ascii_sparkline_argb_is_rejected() {
+    assert_eq!(crate::sparklines::argb_to_hex("aébcdef"), None);
+    assert_eq!(
+        crate::sparklines::argb_to_hex("FF376092"),
+        Some("#376092".into())
+    );
+}
+
+#[test]
 fn parses_multiple_sparkline_cells_and_skips_empty_groups() {
     let xml = sparkline_ext(
         r#"<x14:sparklineGroup/>
@@ -4713,8 +4722,10 @@ fn parses_shrink_to_fit_alignment() {
 #[test]
 fn blank_cell_keeps_shrink_to_fit_only_style() {
     let default = CellStyle::default();
-    let mut style = CellStyle::default();
-    style.shrink_to_fit = true;
+    let style = CellStyle {
+        shrink_to_fit: true,
+        ..Default::default()
+    };
     assert!(style.styles_blank_cell(&default));
     assert!(!default.styles_blank_cell(&default));
 }

@@ -898,11 +898,12 @@ mod tests {
 
     #[test]
     fn given_first_party_plugins_when_listed_then_covers_all_axes() {
-        // 业务约定：12 个第一方插件 = es/db×3/blob/bus×2/kv/auth/mail/ldap/predict。
-        assert_eq!(PLUGINS.len(), 12);
+        // 业务约定：13 个第一方插件 = es/db×3/blob/bus×2/kv/auth/mail/ldap/predict/xlsx-sheet。
+        assert_eq!(PLUGINS.len(), 13);
         assert!(PLUGINS.contains(&"auth"));
         assert!(PLUGINS.contains(&"bus-kafka"));
         assert!(PLUGINS.contains(&"mail"));
+        assert!(PLUGINS.contains(&"xlsx-sheet"));
     }
 
     #[test]

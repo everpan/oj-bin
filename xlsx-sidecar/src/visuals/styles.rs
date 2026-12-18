@@ -33,7 +33,7 @@ pub fn read_styles(
         .map(|node| {
             mc_children(node, "font")
                 .into_iter()
-                .map(|font| parse_font(font, &colors))
+                .map(|font| parse_font(font, colors))
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
@@ -43,7 +43,7 @@ pub fn read_styles(
         .map(|node| {
             mc_children(node, "fill")
                 .into_iter()
-                .map(|fill| parse_fill(fill, &colors))
+                .map(|fill| parse_fill(fill, colors))
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
@@ -53,7 +53,7 @@ pub fn read_styles(
         .map(|node| {
             mc_children(node, "border")
                 .into_iter()
-                .map(|border| parse_border(border, &colors))
+                .map(|border| parse_border(border, colors))
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();

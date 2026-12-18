@@ -903,10 +903,10 @@ pub fn read_visual_objects(
         };
         let mut fallback_slots: HashMap<u32, usize> = HashMap::new();
         for (index, visual) in visuals.iter().enumerate().skip(start) {
-            if is_fallback(visual) {
-                if let Some(id) = visual.nv_id {
-                    fallback_slots.entry(id).or_insert(index);
-                }
+            if is_fallback(visual)
+                && let Some(id) = visual.nv_id
+            {
+                fallback_slots.entry(id).or_insert(index);
             }
         }
         for ole in ole_objects {
@@ -2165,6 +2165,7 @@ fn media_type_for_path(path: &str) -> Option<&'static str> {
 ///    locale-defined and unrecorded.
 ///  - 59-81: th-TH; numfmt has no Thai digit/era tokens, so these map to
 ///    Arabic-digit equivalents (Buddhist-era years render as Gregorian).
+///
 /// Ids 14/22 are the locale-reactive short-date builtins; when the host
 /// supplies the OS short-date pattern they follow it (explicit formatCode
 /// entries still win at the call site).
@@ -2353,9 +2354,8 @@ mod worksheet_without_cells_tests {
 
     #[test]
     fn handles_a_prefixed_and_an_empty_sheet_data_element() {
-        let prefixed = format!(
-            r#"<x:worksheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:sheetData><x:row r="1"><x:c r="A1"><x:v>1</x:v></x:c></x:row></x:sheetData><x:pageMargins left="0.7"/></x:worksheet>"#
-        );
+        let prefixed = r#"<x:worksheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:sheetData><x:row r="1"><x:c r="A1"><x:v>1</x:v></x:c></x:row></x:sheetData><x:pageMargins left="0.7"/></x:worksheet>"#
+            .to_string();
         let out = trimmed(&prefixed);
         assert!(!out.contains("<x:c "), "{out}");
         assert!(out.contains(r#"<x:pageMargins left="0.7"/>"#), "{out}");

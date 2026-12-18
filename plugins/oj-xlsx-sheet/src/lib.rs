@@ -6,12 +6,15 @@
 //!     `oj-sheet-framework` crate（plugins/oj-sheet-framework）。
 //!   - 本 crate 只做两件事：把 `xlsx_sidecar::protocol::Engine` 实现为框架的
 //!     `SheetEngine` trait，并在 `init` 里注册实例、声明 `generic(sheet)` 入口。
+//!
 //! 因此本 crate 不对上游引入任何引擎源码依赖。
 
 use oj_plugin_ffi::{HostContext, PluginDescriptor, RArc, RResult, RString, oj_plugin_entry};
 use xlsx_sidecar::protocol::Engine;
 
-pub use oj_sheet_framework::{MAX_INLINE_ARGS, MAX_INLINE_OPEN_ARGS, OPS, dispatch_core_with_id, error_envelope};
+pub use oj_sheet_framework::{
+    MAX_INLINE_ARGS, MAX_INLINE_OPEN_ARGS, OPS, dispatch_core_with_id, error_envelope,
+};
 
 /// 引擎适配：框架只认「收请求 JSON 行、回 §3.4 响应串」这一个面。
 /// 新类型包裹是孤儿规则要求（trait 与 Engine 都来自外部 crate）。
@@ -20,6 +23,12 @@ pub struct XlsxEngine(pub Engine);
 impl XlsxEngine {
     pub fn new() -> Self {
         Self(Engine::new())
+    }
+}
+
+impl Default for XlsxEngine {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -45,10 +54,7 @@ impl std::ops::DerefMut for XlsxEngine {
 // 泛型轴：只声明 generic(sheet) 臂，不再装配 typed sheet 槽（两者互斥，同现整包拒载）。
 static SHEET_VT: oj_plugin_ffi::GenericVtable = oj_sheet_framework::sheet_vtable();
 
-fn init(
-    _host: RArc<HostContext>,
-    _cfg: RString,
-) -> RResult<PluginDescriptor, RString> {
+fn init(_host: RArc<HostContext>, _cfg: RString) -> RResult<PluginDescriptor, RString> {
     oj_sheet_framework::register_engine(XlsxEngine::new());
     // semver 必须是插件自己的版本（框架 v0.1.158 起 descriptor 由下游传入）——
     // 钉成框架 crate 版本会让宿主 `plugins:` 的 semver pin 永远匹配不上。

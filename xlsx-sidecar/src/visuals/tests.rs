@@ -1,6 +1,4 @@
 use super::*;
-use crate::workbook::apply_run_property;
-use crate::types::RichRun;
 
 fn row_kinds(pivot_fields: &str, row_fields: &str, row_items: &str) -> String {
     let xml = format!(
@@ -371,6 +369,35 @@ fn indexed_palette_override_wins_below_system_slots() {
         resolve_color(None, Some("64"), None, None, &colors),
         Some("#000000".into())
     );
+}
+
+#[test]
+fn non_ascii_hex_colors_do_not_panic_on_byte_slices() {
+    let colors = ColorContext::default();
+    assert_eq!(parse_hex_rgb("aébcdef"), None); // 8B，[2..] 落在 é 中间
+    assert_eq!(parse_hex_rgb("aébcd"), None); // 6B，[0..2] 落在 é 中间
+    assert_eq!(
+        resolve_color(Some("aébcdef"), None, None, None, &colors),
+        None
+    );
+
+    let (_dir, path) = crate::tests::open_fixture_bytes(&[
+        (
+            "xl/styles.xml",
+            r#"<styleSheet><colors><indexedColors><rgbColor rgb="aébcdef"/></indexedColors></colors></styleSheet>"#
+                .as_bytes(),
+        ),
+        (
+            "xl/theme/theme1.xml",
+            r#"<theme><clrScheme><dk1><srgbClr val="aébcdef"/></dk1></clrScheme></theme>"#
+                .as_bytes(),
+        ),
+    ]);
+    let mut archive = zip::ZipArchive::new(File::open(path).unwrap()).unwrap();
+    let mut indexed = ColorContext::default();
+    read_indexed_palette(&mut archive, &mut indexed).unwrap();
+    assert!(indexed.indexed.is_empty());
+    assert!(read_theme_palette(&mut archive).unwrap().theme.is_empty());
 }
 
 /// VML `x:Anchor` offsets are pixels; Excel pads the text with newlines.
@@ -959,7 +986,7 @@ fn reads_per_point_labels_and_series_label_mode() {
     assert!((labels[0].offset_x.unwrap() + 0.0035074946635165727).abs() < 1e-12);
     assert!((labels[0].offset_y.unwrap() + 0.31619290890264545).abs() < 1e-12);
     assert_eq!((labels[1].index, labels[1].show_val), (1, Some(true)));
-    assert!((labels[1].offset_y.unwrap() + 0.25438597272216551).abs() < 1e-12);
+    assert!((labels[1].offset_y.unwrap() + 0.2543859727221655).abs() < 1e-12);
     // A deleted point label hides the value; no layout means no offsets.
     assert_eq!((labels[2].index, labels[2].show_val), (2, Some(false)));
     assert_eq!((labels[2].offset_x, labels[2].offset_y), (None, None));
@@ -2066,7 +2093,7 @@ fn axis_text_sizes_colors_and_display_units_are_read() {
     let y = metadata(rich).y_axis.unwrap();
     assert_eq!(y.display_unit, Some(1e3));
     assert_eq!(y.display_unit_label.as_deref(), Some("kEUR"));
-    let json = serde_json::to_value(&metadata(
+    let json = serde_json::to_value(metadata(
         "<c:plotArea><c:barChart/><c:valAx><c:axPos val=\"l\"/></c:valAx></c:plotArea>",
     ))
     .unwrap();
@@ -2216,7 +2243,10 @@ fn parse_font_underline_keeps_its_variant() {
     assert!(double.underline);
     assert_eq!(double.underline_style.as_deref(), Some("double"));
     let accounting = parse(r#"<u val="doubleAccounting"/>"#);
-    assert_eq!(accounting.underline_style.as_deref(), Some("doubleAccounting"));
+    assert_eq!(
+        accounting.underline_style.as_deref(),
+        Some("doubleAccounting")
+    );
     let single = parse("<u/>");
     assert!(single.underline);
     assert_eq!(single.underline_style, None);

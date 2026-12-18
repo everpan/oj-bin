@@ -16,6 +16,23 @@
 
 详见 `docs/devkit/README.md`「版本同步要求」。
 
+## v0.2.7
+
+- **新增：第一方表格引擎插件 `oj-xlsx-sheet` 与 `xlsx-sidecar` 迁入上游统一管理**：
+  `xlsx-sidecar`（19 op 同步内联引擎，`single-thread`）与适配层 `plugins/oj-xlsx-sheet`
+  纳入 workspace 与 `cargo xtask build` 第一方插件清单；inline `open` 内联上限 64 MiB
+  （其余 op 256 KiB），暂存目录 `sheet-stage-<pid>-*` 由 `sheet.close` / 打开失败 /
+  1h 孤儿清扫回收。
+- **新增：`chrome.screenshot(opts?)` 与 `chrome.setViewport(opts?)` 原语**：
+  分别原样透传 CDP `Page.captureScreenshot`（resolve PNG/JPEG `Uint8Array`，复用
+  256 MiB 体积闸与 60s 超时）与 `Emulation.setDeviceMetricsOverride`（resolve
+  `undefined`）；`sample/global.d.ts` 与 `docs/devkit/` 四件同步补齐。
+- **修复：`xlsx-sidecar` 非 ASCII hex 颜色字节切片 panic**：
+  `visuals/colors.rs`（`parse_hex_rgb` / `resolve_color` / `read_indexed_palette`）与
+  `sparklines.rs`（`argb_to_hex`）原仅凭字节长度 8/6 切片 `&s[2..]` / `&s[0..2]`，
+  恶意构造工作簿在字节 2 落在多字节 UTF-8 字符内部（如 `val="aébcdef"`）时触发
+  panic；现经 `is_ascii()` / `str::get(2..)` 安全拒绝，并补单元回归用例。
+
 ## v0.2.6
 
 - **修复：daemon / worker re-exec 双闸门补严（空 `OJ_BUNDLED_LD=` 与残留路径误伤）**：

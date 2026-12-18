@@ -19,6 +19,9 @@ pub(crate) fn sparkline_type(value: Option<&str>) -> &'static str {
 /// ARGB or RGB hex attribute → `#RRGGBB` (alpha dropped, no theme resolution).
 pub(crate) fn argb_to_hex(value: &str) -> Option<String> {
     let hex = value.trim();
+    if !hex.is_ascii() {
+        return None;
+    }
     let hex = match hex.len() {
         8 => &hex[2..],
         6 => hex,
@@ -138,9 +141,7 @@ pub(crate) fn parse_sparkline_groups<R: std::io::BufRead>(
             {
                 target = Target::None;
             }
-            Event::End(element)
-                if in_sparkline && element.local_name().as_ref() == "sparkline" =>
-            {
+            Event::End(element) if in_sparkline && element.local_name().as_ref() == "sparkline" => {
                 in_sparkline = false;
                 target = Target::None;
                 let cell = host_cell.split_whitespace().next().unwrap_or("");

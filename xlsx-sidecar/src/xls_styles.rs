@@ -170,7 +170,9 @@ impl XlsStyles {
         }
         let count = usize::from(u16::from_le_bytes([bytes[0], bytes[1]]));
         let colors: Vec<[u8; 3]> = bytes[2..]
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .take(count)
             .map(|c| [c[0], c[1], c[2]])
             .collect();
@@ -601,7 +603,9 @@ fn unicode_string(bytes: &[u8], length: usize) -> String {
             .get(at..at + length * 2)
             .map(|chars| {
                 chars
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|c| u16::from_le_bytes([c[0], c[1]]))
                     .collect()
             })

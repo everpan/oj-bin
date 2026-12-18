@@ -218,7 +218,12 @@ fn walk(data: &[u8]) -> XlsBinary {
                     let bytes = payload(data, record);
                     let row = u16::from_le_bytes([bytes[0], bytes[1]]);
                     let first = u16::from_le_bytes([bytes[2], bytes[3]]);
-                    for (offset, chunk) in bytes[4..record.len - 2].chunks_exact(2).enumerate() {
+                    for (offset, chunk) in bytes[4..record.len - 2]
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .enumerate()
+                    {
                         let ixfe = u16::from_le_bytes([chunk[0], chunk[1]]);
                         sheets[sheet]
                             .cell_styles
@@ -230,7 +235,12 @@ fn walk(data: &[u8]) -> XlsBinary {
                     let bytes = payload(data, record);
                     let row = u16::from_le_bytes([bytes[0], bytes[1]]);
                     let first = u16::from_le_bytes([bytes[2], bytes[3]]);
-                    for (offset, chunk) in bytes[4..record.len - 2].chunks_exact(6).enumerate() {
+                    for (offset, chunk) in bytes[4..record.len - 2]
+                        .as_chunks::<6>()
+                        .0
+                        .iter()
+                        .enumerate()
+                    {
                         let ixfe = u16::from_le_bytes([chunk[0], chunk[1]]);
                         sheets[sheet]
                             .cell_styles

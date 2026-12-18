@@ -4,7 +4,7 @@
 
 use std::collections::VecDeque;
 use std::io::{self, BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -228,18 +228,18 @@ impl RecalcWorker {
         }
     }
 
-    fn queue_purge(&self, path: &PathBuf) {
+    fn queue_purge(&self, path: &Path) {
         self.pending_purges
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(path.clone());
+            .push(path.to_path_buf());
     }
 
     /// Close must reclaim the resident model right away when it can: a queued
     /// purge only applies at the next recalc, and a closed workbook may never
     /// be recalced again. Falls back to the queue while a recalc holds the
     /// cache lock.
-    fn purge_now_or_queue(&self, path: &PathBuf) {
+    fn purge_now_or_queue(&self, path: &Path) {
         match self.cache.try_lock() {
             Ok(mut cache) => cache.purge(path),
             Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner().purge(path),
@@ -263,7 +263,7 @@ impl RecalcWorker {
     fn run(
         &self,
         request_id: String,
-        path: &PathBuf,
+        path: &Path,
         edits: &[RecalcEdit],
         reads: &[RecalcRead],
         report_stale: bool,

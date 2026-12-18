@@ -524,9 +524,7 @@ pub(crate) fn shape_visual(
             // Only rotated shapes need the true frame — unrotated anchors
             // already are the frame.
             let frame_extent = |attribute: &str| {
-                if rotation.is_none() {
-                    return None;
-                }
+                rotation?;
                 xfrm_value(xfrm, "ext", attribute).filter(|value| *value > 0.0)
             };
             let frame_width = frame_extent("cx");

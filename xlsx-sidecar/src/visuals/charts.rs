@@ -733,7 +733,7 @@ pub(crate) fn parse_chart_series(
         category_node
             .filter(is_numeric_ref)
             .and(categories_ref.as_deref())
-            .and_then(|reference| lookup(reference))
+            .and_then(&mut *lookup)
     });
     let value_node = direct_child(series, "val").or_else(|| direct_child(series, "yVal"));
     let values_ref = value_node.and_then(formula_ref);
@@ -755,11 +755,9 @@ pub(crate) fn parse_chart_series(
             }
         }
     }
-    let number_format = value_node.and_then(cache_format_code).or_else(|| {
-        values_ref
-            .as_deref()
-            .and_then(|reference| lookup(reference))
-    });
+    let number_format = value_node
+        .and_then(cache_format_code)
+        .or_else(|| values_ref.as_deref().and_then(lookup));
     let trendline = series
         .descendants()
         .find(|node| node.has_tag_name("trendlineType"))

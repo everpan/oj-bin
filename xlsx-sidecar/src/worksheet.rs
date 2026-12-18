@@ -1126,17 +1126,18 @@ fn index_worksheet_xml<R: std::io::BufRead>(
     // whole sheet.
     row_breaks.truncate(1_023);
     col_breaks.truncate(1_023);
-    for text in [
+    for value in [
         &mut page_print.odd_header,
         &mut page_print.odd_footer,
         &mut page_print.even_header,
         &mut page_print.even_footer,
         &mut page_print.first_header,
         &mut page_print.first_footer,
-    ] {
-        if let Some(value) = text {
-            truncate_utf16_units(value, 500);
-        }
+    ]
+    .into_iter()
+    .flatten()
+    {
+        truncate_utf16_units(value, 500);
     }
     let decorations = SheetDecorations {
         merges,
@@ -1676,15 +1677,9 @@ pub(crate) fn strip_future_function_markers(formula: &str) -> String {
         let end = formula_name_end(formula, start);
         if end > start {
             let token = &formula[start..end];
-            let marker_len = if token
-                .get(..6)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("_xlfn."))
-            {
-                6
-            } else if token
-                .get(..6)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("_xlws."))
-            {
+            let marker_len = if token.get(..6).is_some_and(|prefix| {
+                prefix.eq_ignore_ascii_case("_xlfn.") || prefix.eq_ignore_ascii_case("_xlws.")
+            }) {
                 6
             } else {
                 0

@@ -25,3 +25,12 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 tempfile = "3"
+
+# 迁入自上游的引擎保留其嵌套 if / 循环与签名形态以便对照同步；
+# 其余 clippy lint 仍按 workspace `-D warnings` 门禁执行。
+[lints.clippy]
+collapsible_if = "allow"
+result_unit_err = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
+while_let_loop = "allow"

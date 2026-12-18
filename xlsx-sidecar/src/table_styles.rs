@@ -805,9 +805,7 @@ pub(crate) fn read_sheet_tables(
                 {
                     in_auto_filter = true;
                 }
-                Event::End(element)
-                    if element.local_name().as_ref() == "autoFilter" =>
-                {
+                Event::End(element) if element.local_name().as_ref() == "autoFilter" => {
                     in_auto_filter = false;
                 }
                 // Match by local name so `x:`-prefixed writers are covered,

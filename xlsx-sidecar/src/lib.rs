@@ -151,6 +151,7 @@ struct CacheDirectory {
 
 impl CacheDirectory {
     fn create(path: PathBuf) -> Result<Self, SidecarError> {
+        #[allow(unused_mut)] // mode(0o700) 仅 unix 需要可变绑定
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         builder.mode(0o700);

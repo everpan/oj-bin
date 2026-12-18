@@ -568,7 +568,10 @@ fn chrome_global_evaluate_roundtrip() {
         v["data"].clone()
     });
     assert_eq!(v["v"], 2, "evaluate 应 resolve JSON 值: {v}");
-    assert_eq!(v["pngHead"], "PNG", "screenshot 应 resolve PNG Uint8Array: {v}");
+    assert_eq!(
+        v["pngHead"], "PNG",
+        "screenshot 应 resolve PNG Uint8Array: {v}"
+    );
     assert_eq!(
         v["pdfHead"], "%PDF-",
         "printToPDF 应 resolve Uint8Array: {v}"

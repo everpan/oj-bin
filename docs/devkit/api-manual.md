@@ -1177,7 +1177,7 @@ const n = await db.exec("update user set name = ? where id = ?", ["b", 1]);
 | `vector.createCollection / upsert / search / migrate / progress` | 向量检索合规网关（v0.1.159，REQ-HNSW；`vector:` 段 + 泛型轴后端插件启用）：核心不内嵌 HNSW，后端接 pgvector/外部服务/内存；collection 白名单 fail-closed（`OJ_VECTOR_SCOPE`）、维度/数量/metric 上限 fail-loud（`OJ_VECTOR_DIM`）；后端轴装配期**收编**出 `axis()` 公开面——只可经网关触达；`migrate` 返 ticket 立返、`progress(ticket)` 轮询长任务进度，见下「vector.*」 |
 | `jobs.acquire / check / renew / release / audit / auditQuery` | 模块 jobs 的 DB 租约 + fencing 网关（v0.1.159，REQ-CQ-01；需 `config.db.default`）：每实例投递、DB 租约去重，多租户每轮「至多一次 + 可恢复」；fencing token 持久化单调、副作用前 `check` 比对拒绝迟到重放；`overlap=skip\|queue`（queue 入 `oj_job_queue` 串行化）；审计落 `oj_job_audit` 可按 job/tenant 检索。无 DB / DB 故障 fail-fast（`OJ_JOB_DB`），见下「jobs.*」 |
 | `new Worker(spec, opts?)` | **worker isolate 执行体**（v0.1.149 P0 契约；**v0.1.150 起 serve/exec/test 接线可用**）：独立 OS 线程 + 独立 isolate 承载重计算/可能崩溃/超时的作业，拉取式消息（`post` resolve 首条回报 / `recv` 拉缓冲 / `terminate` / `onerror` 死亡类），错误信封按 `kind` 分流。`work:` 配置段生效（嵌套 worker 计入同配额），见下「Worker」 |
-| `chrome.navigate / evaluate / printToPDF / setScriptExecutionDisabled` | **headless Chrome/Chromium 原语**（v0.1.153 P4，REQ-U7a；serve/exec/test 可用）：CDP over `--remote-debugging-pipe`（unix 主路径）或 `port_mode` WS；错误信封 kind=`chrome`。`chrome:` 段未配也**自动探测系统 Chrome**（`CHROME_PATH` → 平台候选），全落空 reject 冻结文案，见下「chrome」 |
+| `chrome.navigate / evaluate / printToPDF / screenshot / setViewport / setScriptExecutionDisabled` | **headless Chrome/Chromium 原语**（v0.1.153 P4，REQ-U7a；v0.2.7 增截图与视口；serve/exec/test 可用）：CDP over `--remote-debugging-pipe`（unix 主路径）或 `port_mode` WS；错误信封 kind=`chrome`。`chrome:` 段未配也**自动探测系统 Chrome**（`CHROME_PATH` → 平台候选），全落空 reject 冻结文案，见下「chrome」 |
 | `LDAP(key)` / `ldap` | LDAP 目录查询与鉴证（`ldap:` 段 + oj-ldap 插件启用）。**v0.1.54 起 oj-ldap 迁移泛型轴**：JS 调用面为 `axis("ldap").bind/search/search_paged/whoami/compare`（见下「ldap」与「axis(name)」）；类型化 `ldap`/`LDAP` 全局为遗留双轨面 |
 | `Kafka(name)` / `RabbitMQ(name)` | 命名 MQ 客户端（`kafkas:`/`rabbits:` 段；未配置的名 → `undefined`；消费方法仅任务上下文，见下「命名 MQ 客户端与长任务」） |
 | `tasks.stopping() / tasks.sleep(ms)` | 长任务上下文：停机信号 + 等待原语（见下「命名 MQ 客户端与长任务」） |
@@ -2610,9 +2610,14 @@ await sheet.close({ sessionId: s.sessionId });                // 会话/handle �
   `error.message`，`e.code` = `error.code`——`unknown_op` / `payload_too_large` /
   `invalid_request` / `invalid_json` 等）。非信封形态的返回值原样透传（容忍手写轴）。
 - **字节面（S2 约定）**：args 顶层 `Uint8Array`/`ArrayBuffer` 字段由绑定自动 base64
-  编码进 JSON（仅一层字段，嵌套不转）；内联 JSON 上限 **256 KiB**，超限 →
+  编码进 JSON（仅一层字段，嵌套不转）；内联 JSON 上限 **256 KiB**（`open` 放宽至
+  **64 MiB**，约装 48 MiB 原始工作簿），超限 →
   `payload_too_large`。更大字节按约定走 blob 键（`blob.writeChunks`）传递，不内联进
   JSON 消息。响应侧不自动解码——base64 字段由 handler 自行 `atob` 还原。
+- **第一方引擎插件 `oj-xlsx-sheet`（v0.2.7 迁入上游）**：仓内 `xlsx-sidecar` 引擎 +
+  `oj-sheet-framework` 骨架，19 op 同步内联执行；inline `open` 落
+  `sheet-stage-<pid>-*` 临时目录，**用毕必须 `sheet.close`**（或等 1h 孤儿清扫）。
+  部署/限额/对拍见 [`plugins/oj-xlsx-sheet.md`](plugins/oj-xlsx-sheet.md)。
 - **缺插件 fail loud**：调用抛 `unknown generic axis 'sheet' (available: [...])`——与
   旧抛错桩同哲学，handler 引用 sheet 不得静默得 undefined；属性**访问**不抛（懒派发，
   返回派发函数）；`sheet.then === undefined`（不可 thenable，`await sheet` 不误派发）。
@@ -3128,10 +3133,12 @@ CDP（DevTools 协议）直连一个 **headless Chrome/Chromium**：unix 主路�
 （`kill(-pgid)` 收敛含孙进程），profile 目录按实例隔离（`<config_dir>/.oj-chrome/p<pid>/chrome-profile/inst-<id>`），spawn 前自动清残留；重启换 pid 后无主的兄弟 `p<pid>` 目录在单例创建时 kill 探活清扫（best-effort）。
 
 ```js
-// 四原语（均 Promise；隐式作用于「当前活跃实例」，无实例先懒启动）
+// 六原语（均 Promise；隐式作用于「当前活跃实例」，无实例先懒启动）
 await chrome.navigate("https://example.com/report");      // 就绪等待 = document.readyState
 const v = await chrome.evaluate("1+1");                    // 2 —— JSON 值；页面异常 → reject 带异常文本
 const pdf = await chrome.printToPDF({ paperWidth: 8.27, paperHeight: 11.69 }); // A4 英寸；Uint8Array（opts 原样透传 Page.printToPDF——format 不是 CDP 参数，透传下被静默忽略）
+await chrome.setViewport({ width: 794, height: 1123, deviceScaleFactor: 2, mobile: false }); // v0.2.7：opts 原样透传 Emulation.setDeviceMetricsOverride；resolve undefined
+const png = await chrome.screenshot({ format: "png", captureBeyondViewport: true }); // v0.2.7：opts 原样透传 Page.captureScreenshot；resolve PNG/JPEG Uint8Array（>256MiB 拒）
 await chrome.setScriptExecutionDisabled(true);             // 会话级页面脚本开关（导航间保持）
 ```
 
@@ -3143,8 +3150,9 @@ await chrome.setScriptExecutionDisabled(true);             // 会话级页面脚
 | `chrome: no Chrome/Chromium found (set chrome.path or CHROME_PATH)`（冻结文案） | `chrome.path` 未配且 `CHROME_PATH`/系统候选全落空 | 配 `chrome.path` 或装 Chrome |
 | `chrome launch: …` | spawn 失败 / 实例数满 / 退避重拉熔断（3 次） | 看 message 细节（含路径与 last stderr） |
 | `chrome transport: …` | 通道断开 / RPC 报错 / 管道帧损坏 | 重试；持续出现查 Chrome 版本 |
-| `chrome: operation timed out` | 单 RPC 超时（导航 15s / PDF 60s / 其余 15s） | 页面过重或 Chrome 卡死，重试 |
-| `chrome: payload exceeds <n>MiB limit`（冻结文案） | evaluate 返回 > 10MiB / printToPDF > 256MiB | 分块或调小产物 |
+| `chrome: operation timed out` | 单 RPC 超时（导航 15s / PDF、截图 60s / 其余 15s） | 页面过重或 Chrome 卡死，重试 |
+| `chrome: payload exceeds <n>MiB limit`（冻结文案） | evaluate 返回 > 10MiB / printToPDF、screenshot > 256MiB | 分块或调小产物（截图可调小 clip/视口或改 jpeg） |
+| `chrome: screenshot missing data` / `chrome: screenshot base64: …` | Chrome 截图回包缺 `data` 字段或 base64 非法 | 检查 `format`/`clip` 参数并重试 |
 | `chrome: target closed` | 实例死亡 / 目标 tab 被外部关闭 | 下一次调用自动重拉 |
 | `chrome: blocking pool: {e}` | `spawn_blocking` JoinError（manager 线程 panic / 池已关闭时可达） | 重试；持续出现查 oj 日志（内部故障，非 Chrome 侧） |
 | 页面异常裸文本（如 `Uncaught ReferenceError: x is not defined`——**非 `chrome:` 前缀**） | `chrome.evaluate` 页面脚本抛异常（exceptionDetails 文本透传，值归 Null） | 修页面/表达式；判别仍看 `kind:"chrome"`，勿按 message 前缀分流 |

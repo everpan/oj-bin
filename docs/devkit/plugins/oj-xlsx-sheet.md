@@ -49,8 +49,8 @@ cargo xtask build                        # 全量发行构建：oj + 全部第�
 测试电池（改 `xlsx-sidecar` 或 `oj-sheet-framework` 后必跑）：
 
 ```bash
-cargo test -p oj-xlsx-sheet              # 6 passed：19 op 与 sidecar 逐字节对拍 + inline 暂存/close 回收/坏 base64/超大字节
-cargo test --release -p xlsx-sidecar     # 引擎本体测试（361 passed）
+cargo test --release -p oj-xlsx-sheet      # 6 passed：19 op 与 sidecar 逐字节对拍 + inline 暂存/close 回收/坏 base64/超大字节
+cargo test --release -p xlsx-sidecar     # 引擎本体测试（363 passed）
 cargo test --release -p oj-sheet-framework
 ```
 

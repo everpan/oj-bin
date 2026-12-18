@@ -4,6 +4,7 @@
 //!   - sidecar 路径：直接把完整 Request JSON 行交给引擎；
 //!   - 插件路径：args JSON 对象串 → dispatch_core_with_id（注入 command/version/requestId
 //!     后重建同一行）→ 引擎。
+//!
 //! 断言响应逐字节相等（仅把随机 sessionId 归一化为 `<session>`）。
 
 use std::path::PathBuf;
@@ -34,7 +35,10 @@ fn missing_xlsx() -> String {
 }
 
 fn request_line(request_id: &str, fields: &Value) -> String {
-    let mut map = fields.as_object().expect("fixture must be a JSON object").clone();
+    let mut map = fields
+        .as_object()
+        .expect("fixture must be a JSON object")
+        .clone();
     map.insert("version".into(), json!(1u8));
     map.insert("requestId".into(), json!(request_id));
     serde_json::to_string(&Value::Object(map)).expect("fixture is serializable")
@@ -62,7 +66,10 @@ fn open_session(engine: &mut Engine, request_id: &str, path: &str) -> (String, S
 
 /// 泛型通道 args = JSON 对象串（去掉注入字段，sessionId 指向插件侧 session）。
 fn plugin_args(op: &str, fields: &Value, session_b: &str) -> String {
-    let mut map = fields.as_object().expect("fixture must be a JSON object").clone();
+    let mut map = fields
+        .as_object()
+        .expect("fixture must be a JSON object")
+        .clone();
     map.remove("command");
     map.remove("version");
     map.remove("requestId");
@@ -219,10 +226,22 @@ fn every_op_byte_matches_sidecar() {
                 "edits": [], "reads": [], "reportStale": false,
             }),
         ),
-        ("update_external_links", json!({ "command": "update_external_links", "path": missing })),
-        ("read_external_links", json!({ "command": "read_external_links", "path": missing })),
-        ("list_external_links", json!({ "command": "list_external_links", "path": missing })),
-        ("read_external_link_usage", json!({ "command": "read_external_link_usage", "path": missing })),
+        (
+            "update_external_links",
+            json!({ "command": "update_external_links", "path": missing }),
+        ),
+        (
+            "read_external_links",
+            json!({ "command": "read_external_links", "path": missing }),
+        ),
+        (
+            "list_external_links",
+            json!({ "command": "list_external_links", "path": missing }),
+        ),
+        (
+            "read_external_link_usage",
+            json!({ "command": "read_external_link_usage", "path": missing }),
+        ),
     ];
     assert_eq!(fixtures.len(), OPS.len(), "one fixture per op");
 
@@ -258,11 +277,17 @@ fn rejects_oversized_unknown_and_malformed_payloads() {
     let response = dispatch_core_with_id(&mut engine, request_id, "open", &oversized).unwrap();
     assert_eq!(
         response,
-        error_envelope(request_id, "payload_too_large", format!(
-            "inline args {} bytes exceed {} byte cap; for workbooks use inline open \
+        error_envelope(
+            request_id,
+            "payload_too_large",
+            format!(
+                "inline args {} bytes exceed {} byte cap; for workbooks use inline open \
              (bytes+name, up to {} byte args); blob-key staging (REQ-S2) is not wired yet",
-            oversized.len(), MAX_INLINE_ARGS, MAX_INLINE_OPEN_ARGS,
-        ))
+                oversized.len(),
+                MAX_INLINE_ARGS,
+                MAX_INLINE_OPEN_ARGS,
+            )
+        )
     );
 
     let response = dispatch_core_with_id(&mut engine, request_id, "not_an_op", "{}").unwrap();
@@ -308,7 +333,12 @@ fn staged_files(marker: &str) -> Vec<PathBuf> {
 
 fn script_session_id(bytes: &[u8]) -> String {
     let value: Value = serde_json::from_slice(bytes).expect("response is JSON");
-    assert_eq!(value["ok"], true, "open failed: {}", String::from_utf8_lossy(bytes));
+    assert_eq!(
+        value["ok"],
+        true,
+        "open failed: {}",
+        String::from_utf8_lossy(bytes)
+    );
     value["result"]["sessionId"]
         .as_str()
         .expect("sessionId")
@@ -337,7 +367,11 @@ fn inline_bytes_open_matches_path_open() {
     let actual = dispatch_core_with_id(&mut plugin, "req-inline-path", "open", &args)
         .expect("plugin inline open dispatches");
 
-    assert_eq!(normalized(expected), normalized(&actual), "inline open drifted from path open");
+    assert_eq!(
+        normalized(expected),
+        normalized(&actual),
+        "inline open drifted from path open"
+    );
 
     // 临时文件路径不得泄漏进 workbook 模型。
     let value: Value = serde_json::from_slice(&actual).expect("response is JSON");

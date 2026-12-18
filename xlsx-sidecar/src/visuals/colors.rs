@@ -257,7 +257,7 @@ pub fn resolve_color(
         return Some(format!("#{red:02X}{green:02X}{blue:02X}"));
     }
     if let Some(rgb) = rgb {
-        let value = if rgb.len() == 8 { &rgb[2..] } else { rgb };
+        let value = if rgb.len() == 8 { rgb.get(2..)? } else { rgb };
         return Some(format!("#{value}"));
     }
     let index = indexed?.parse::<usize>().ok()?;
@@ -291,9 +291,13 @@ pub fn read_indexed_palette(
         .children()
         .filter(|node| node.has_tag_name("rgbColor"))
         .filter_map(|node| node.attribute("rgb"))
-        .map(|value| {
-            let hex = if value.len() == 8 { &value[2..] } else { value };
-            hex.to_owned()
+        .filter_map(|value| {
+            let hex = if value.len() == 8 {
+                value.get(2..)?
+            } else {
+                value
+            };
+            Some(hex.to_owned())
         })
         .collect();
     Ok(())
@@ -413,6 +417,10 @@ pub(crate) fn parse_theme_gradient(node: Node<'_, '_>) -> Option<ThemeGradient> 
 }
 
 pub(crate) fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
+    // 非 ASCII 直接拒：8/6 字节检查不能证明 [2..]/[0..2] 落在 UTF-8 字符边界上。
+    if !hex.is_ascii() {
+        return None;
+    }
     let value = if hex.len() == 8 { &hex[2..] } else { hex };
     if value.len() != 6 {
         return None;
