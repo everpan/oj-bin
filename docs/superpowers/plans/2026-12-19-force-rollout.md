@@ -141,12 +141,12 @@
 **Interfaces:**
 - Consumes: 全部前置任务的用户可见行为
 
-- [ ] **Step 1: 写文档**（内容要点——自洽自包含，与行为逐条对齐）
+- [x] **Step 1: 写文档**（内容要点——自洽自包含，与行为逐条对齐）
   - api-manual：① force=1 / `server.reloadConfig(true)` 在 supervisor 形态 = 「重启业务子进程」接口（YAML 零变更也恒换代，与 DSN/单进程对齐）；② `applied` 含 manifests `±name@ver`（supervisor 形态此前恒空）；③ 错误/限制表新增 4 行：URL api 挂载不进锁快照（重发布需显式 force）、dev(TS) 挂载不经锁换代（mtime 即时生效）、manifests 预检失败 400 不换代、模块树不完整 500 回滚旧代；④ supervisor 形态 `GET _system/config` 无 `modules` 键（差异登记）
   - SKILL 陷阱速查：「装完模块还要手动重启？」→ force=1 即换代；「unchanged 是幂等成功不是失败」契约不变；staged CAS 段随 reload/force 连带提交
   - scenarios：场景 35 补 supervisor 形态走查（reload 即换代、无需手动重启、半成品契约=文件落盘后调）
   - README：能力/版本清单同步
   - CHANGELOG「下一版（未发布）」：feature 条目 + 限制条目，注明未打标签
-- [ ] **Step 2: devkit 产物归置与契约校验**：`cargo xtask build` → `set -o pipefail; cargo test --release -p xtask 2>&1 | tail -5`（devkit 契约用例绿灯）
-- [ ] **Step 3: 全量门禁**：`set -o pipefail; cargo test --release --workspace 2>&1 | tail -8` 全绿；`cargo clippy --release --workspace --all-targets -- -D warnings` 干净；`cargo fmt --check` 干净
-- [ ] **Step 4: Commit** `docs(devkit): force 恒物理换代与锁 diff 用户可见变更四件套 + CHANGELOG`
+- [x] **Step 2: devkit 产物归置与契约校验**：`cargo xtask build` → `set -o pipefail; cargo test --release -p xtask 2>&1 | tail -5`（devkit 契约用例绿灯）
+- [x] **Step 3: 全量门禁**：`set -o pipefail; cargo test --release --workspace 2>&1 | tail -8` 全绿；`cargo clippy --release --workspace --all-targets -- -D warnings` 干净；`cargo fmt --check` 干净
+- [x] **Step 4: Commit** `docs(devkit): force 恒物理换代与锁 diff 用户可见变更四件套 + CHANGELOG`
