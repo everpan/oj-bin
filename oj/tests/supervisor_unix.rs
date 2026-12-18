@@ -534,3 +534,134 @@ async fn given_release_dist_when_module_upgraded_then_force_reload_rolls_and_rep
         "requests dropped during rolling handoff"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn given_broken_manifests_when_force_reload_then_pre_flight_400_and_no_roll() {
+    // 验收 4a：manifests 解析失败 = release_locks 预检 fail-fast → 400、不换代、旧代码续服务
+    let tmp = TmpDir::new("pre-flight");
+    let src = tmp.0.join("src");
+    let dist = tmp.0.join("dist");
+    write_release_src(&src, "0.1.0", "code-v1");
+    run_build(&src, &dist);
+    let port = free_port();
+    write_yaml_config(&tmp.0, port, 2, "v1", &dist, &tmp.0.join("app.db")).unwrap();
+    let child = Guard(
+        Command::new(env!("CARGO_BIN_EXE_oj"))
+            .arg("serve")
+            .arg("-c")
+            .arg(tmp.0.join("config.yaml"))
+            .arg("--api-path")
+            .arg(&dist)
+            .spawn()
+            .unwrap(),
+    );
+    let sup_pid = child.0.id();
+    assert_eq!(
+        wait_http(port, Duration::from_secs(30)).await["data"]["mark"],
+        "code-v1"
+    );
+    let start = Instant::now();
+    let old_pids = loop {
+        let p = child_pids(sup_pid);
+        if p.len() == 2 {
+            break p;
+        }
+        assert!(start.elapsed() < Duration::from_secs(15), "pids: {p:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+
+    // 顶层序列 → load_lock 的 from_str::<BTreeMap> 类型错 = Err（预检可辨的坏锁）。
+    // （注意不能用任意垃圾文本：能解析成 map 的「坏 YAML」会绕过预检、走装配失败
+    // 回滚腿——那是 4b 的语义。）
+    std::fs::write(dist.join("manifests.yaml"), "- broken: [\n").unwrap();
+    let (st, _body) = post_reload(port, true).await;
+    assert_eq!(st, 400, "broken manifests must be rejected pre-flight");
+
+    // pid 不变（未换代）且旧代码续服务
+    let start = Instant::now();
+    loop {
+        let p = child_pids(sup_pid);
+        if p.len() == 2 {
+            let mut a = old_pids.clone();
+            a.sort();
+            let mut b = p;
+            b.sort();
+            assert_eq!(a, b, "no roll expected on pre-flight rejection");
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        wait_http(port, Duration::from_secs(5)).await["data"]["mark"],
+        "code-v1"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn given_module_dir_incomplete_when_force_reload_then_rollback_500_and_old_serves() {
+    // 验收 4b：锁可解析但模块树不完整 → 换代启动、新 worker 装配失败 → 回滚旧代
+    let tmp = TmpDir::new("rollback");
+    let src = tmp.0.join("src");
+    let dist = tmp.0.join("dist");
+    write_release_src(&src, "0.1.0", "code-v1");
+    run_build(&src, &dist);
+    let port = free_port();
+    write_yaml_config(&tmp.0, port, 2, "v1", &dist, &tmp.0.join("app.db")).unwrap();
+    let child = Guard(
+        Command::new(env!("CARGO_BIN_EXE_oj"))
+            .arg("serve")
+            .arg("-c")
+            .arg(tmp.0.join("config.yaml"))
+            .arg("--api-path")
+            .arg(&dist)
+            .spawn()
+            .unwrap(),
+    );
+    let sup_pid = child.0.id();
+    assert_eq!(
+        wait_http(port, Duration::from_secs(30)).await["data"]["mark"],
+        "code-v1"
+    );
+    let start = Instant::now();
+    let old_pids = loop {
+        let p = child_pids(sup_pid);
+        if p.len() == 2 {
+            break p;
+        }
+        assert!(start.elapsed() < Duration::from_secs(15), "pids: {p:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+
+    // 升 0.2.0 后删除新版本 manifest.yaml：锁可解析（预检过）但装配 fail-fast
+    write_release_src(&src, "0.2.0", "code-v2");
+    run_build(&src, &dist);
+    std::fs::remove_file(dist.join("ping-0.2.0").join("manifest.yaml")).unwrap();
+
+    let (st, body) = post_reload(port, true).await;
+    assert_eq!(st, 500, "assembly failure must roll back: {body}");
+
+    // 旧 worker 全员恢复（pid 与 boot 集合一致），旧代码续服务
+    let start = Instant::now();
+    loop {
+        let p = child_pids(sup_pid);
+        if p.len() == 2 {
+            let mut a = old_pids.clone();
+            a.sort();
+            let mut b = p;
+            b.sort();
+            assert_eq!(a, b, "old workers must be restored after rollback");
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(90),
+            "slots did not settle: {:?}",
+            child_pids(sup_pid)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        wait_http(port, Duration::from_secs(10)).await["data"]["mark"],
+        "code-v1"
+    );
+}
