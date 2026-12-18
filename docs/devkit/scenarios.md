@@ -2734,6 +2734,14 @@ curl -s -X POST http://localhost:9778/v1/platform/ojm-installer/install/ \
 > 本轮 oj-bin 只交付 CLI 能力、未改下游，端到端闭环留待 `oj-module` 单独交付。运维 / CI
 > 想立即做到「装完即就绪」，直接跑 `oj migrate --with-seed` 即可——照抄见 **场景 73**。
 
+> **supervisor 形态的换代兑现（v0.2.8）**：本场景步骤 8 的 `server.reloadConfig` 在
+> `oj serve` 默认的 supervisor/worker 形态下走 **N+1 滚动换代**——新 worker 继承监听
+> socket 起来 → Ready → 排空旧 worker，零停机；响应 `applied` 含 `±name@ver`（升级成对
+> `-旧@v`+`+新@v`）即模块生效凭证，**无需手动重启**。安装器纪律不变：**全部文件落盘、
+> 迁移成功后才触发热更**——锁解析失败 = 预检 400（不换代）；模块树不完整 = 500 整代
+> 回滚（旧代码续服务）。非 force reload 也因锁 diff 判 changed；`unchanged` 仍是幂等
+> 成功（config 与锁双双未变时），收到它正常收尾即可。
+
 ---
 
 

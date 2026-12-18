@@ -2629,8 +2629,11 @@ use std::collections::BTreeMap;
 type Snap = std::collections::HashMap<std::path::PathBuf, BTreeMap<String, String>>;
 
 fn snap_one(dir: &std::path::Path, name: &str, ver: &str) -> Snap {
-    std::iter::once((dir.to_path_buf(), BTreeMap::from([(name.to_string(), ver.to_string())])))
-        .collect()
+    std::iter::once((
+        dir.to_path_buf(),
+        BTreeMap::from([(name.to_string(), ver.to_string())]),
+    ))
+    .collect()
 }
 
 #[test]
@@ -2683,7 +2686,10 @@ fn given_url_api_mount_when_release_locks_then_url_excluded_without_materialize(
     assert_eq!(snap.len(), 1, "{snap:?}");
     // resolved 目录经 canonicalize（macOS /var → /private/var），测试侧同口径取键。
     let local_c = local.canonicalize().unwrap();
-    assert!(snap.contains_key(&local_c.join("manifests.yaml")), "{snap:?}");
+    assert!(
+        snap.contains_key(&local_c.join("manifests.yaml")),
+        "{snap:?}"
+    );
 }
 
 #[test]

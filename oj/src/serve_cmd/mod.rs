@@ -28,9 +28,9 @@ pub(crate) use daemon::{daemon_ready, daemonize};
 #[cfg(unix)]
 pub(crate) use daemon::daemon_reexec_cmd;
 mod hot_reload;
-pub(crate) use hot_reload::{diff_configs, serve_hot_reload_branch};
 #[cfg(any(unix, windows))]
 pub(crate) use hot_reload::{LockSnapshot, apply_lock_diff, release_locks};
+pub(crate) use hot_reload::{diff_configs, serve_hot_reload_branch};
 mod ojinfo;
 pub use ojinfo::{OjInfo, assemble_for_info, assemble_ojinfo};
 mod plugins;

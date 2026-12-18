@@ -6,16 +6,16 @@
 
 use std::path::PathBuf;
 
-use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use oj_xlsx_sheet::{MAX_INLINE_ARGS, MAX_INLINE_OPEN_ARGS, OPS, XlsxEngine, dispatch_core_with_id};
+use base64::engine::general_purpose::STANDARD;
+use oj_xlsx_sheet::{
+    MAX_INLINE_ARGS, MAX_INLINE_OPEN_ARGS, OPS, XlsxEngine, dispatch_core_with_id,
+};
 use serde_json::{Value, json};
 
 fn fixture_xlsx_bytes() -> Vec<u8> {
-    std::fs::read(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/blank.xlsx"),
-    )
-    .expect("fixture xlsx readable")
+    std::fs::read(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/blank.xlsx"))
+        .expect("fixture xlsx readable")
 }
 
 fn dispatch(engine: &mut XlsxEngine, op: &str, args: &Value) -> Value {

@@ -1166,7 +1166,7 @@ const n = await db.exec("update user set name = ? where id = ?", ["b", 1]);
 | `exec.run(argv, opts?)` | 外部命令执行（v0.1.75，`platform.exec` 段授权）：argv 模板白名单 + 路径占位符校验，无 shell；未配置/未授权抛 `NotCapable`，见下「exec」 |
 | `yaml.parse(text)` / `yaml.stringify(value)` | YAML 读写原语（v0.1.75，无特权，始终可用）：三预算防炸弹解析（1 MiB 输入 / 10 万节点含 alias 展开 / 深度 128）+ Rust 阻塞池执行不卡 isolate；stringify 仅承诺机器产物往返，见下「yaml」 |
 | `sql.parse(sqlText, opts?)` | 一等 SQL 解析服务（v0.1.143，v0.1.159 增 duckdb + 递归血缘；无特权，始终可用）：多方言结构化 `{dialect,tables,columns,ctes,lineage,sourcesRecursive,ast}`（vendored node-sql-parser，纯函数无副作用），列级血缘直接供查询历史摄入等场景替换掩码正则；见下「sql.parse」 |
-| `server.reloadConfig(force?)` | 进程内触发热更（v0.1.75，`platform.modules` 特权；v0.1.123 起 `force` 参）：与 `POST {base}/_system/config` 同一 executor 与串行锁，返回恒定形状（`generation` + 三清单 `applied`/`restart_pending`/`kept_listener`，`unchanged` 时三清单空）；`force=true` 跳过幂等闸门强制换代（`unchanged` 恒 false、`applied` 可空）；`oj test` / 嵌入式抛 `reload not available`，见下「server」 |
+| `server.reloadConfig(force?)` | 进程内触发热更（v0.1.75，`platform.modules` 特权；v0.1.123 起 `force` 参）：与 `POST {base}/_system/config` 同一 executor 与串行锁，返回恒定形状（`generation` + 三清单 `applied`/`restart_pending`/`kept_listener`，`unchanged` 时三清单空）；`force=true` 跳过幂等闸门强制换代（`unchanged` 恒 false、`applied` 可空）；v0.2.8 起 supervisor 形态 force = **恒物理换代**且 `applied` 含 manifests `±name@ver`（装模块免手动重启，见第 10 章）；`oj test` / 嵌入式抛 `reload not available`，见下「server」 |
 | `bus.publish / subscribe / kind` | 主题广播（HTTP 发布、WS 订阅） |
 | `es.search / index / del` | Elasticsearch 薄客户端（`es:` 段启用） |
 | `Mail(key)` / `mail` | 邮件投递（`smtp:` 段 + `oj-mail` 插件启用）：`send / sendSync / enqueue / result / sendRaw`，见下「mail」 |
@@ -1840,8 +1840,7 @@ server.reloadConfig(force?: boolean): Promise<{
 - **特权**：仅 `platform.modules` 名单内的模块可调（特权是请求级归属，见 `platform:`
   段说明）；tasks/WS 上下文无归属恒 `NotCapable`。
 - **返回形状恒定**：`unchanged=true` 时三清单为空数组，JS 无需分支。
-- **`force`（v0.1.123）**：`force=true` 跳过 unchanged 幂等闸门，零差异也照常影子装配
-  换代（`unchanged` 恒 false；无段 diff 时 `applied=[]`）。与 HTTP `?force=1` 同源；
+- **`force`（v0.1.123；v0.2.8 supervisor 形态语义统一）**：`force=true` 跳过 unchanged 幂等闸门强制换代（`unchanged` 恒 false）。单进程形态零差异照常影子装配（无段 diff 且锁未变时 `applied=[]`）；**supervisor 形态（`oj serve` 默认）恒执行物理换代**——config 与 manifests 锁双双未变也滚新一代 worker（「重启业务子进程」语义）。与 HTTP `?force=1` 同源；
   busy（并发 409）与空 body 校验（HTTP 侧 400）**不豁免**；force 不改变闸门基线
   （强制换代后，无 force 调用仍按幂等判定）。缺省/非布尔 = 未强制，行为与旧版一致。
 - **不可用形态**：`oj test` / 嵌入式（无热更执行器）抛 `reload not available`。
@@ -1860,6 +1859,8 @@ server.reloadConfig(force?: boolean): Promise<{
 | `server.reloadConfig: HTTP 400: platform module '<name>' must not be hot-installed …`（v0.1.122） | 热装 `platform.modules` 特权名被抢注拦截——特权模块只能放入 `platform.root` 后重启（失败零副作用，代际不动） |
 | `server.reloadConfig: HTTP 500: old task pool did not stop within 10s — reload aborted`（v0.1.123） | 旧代任务池停滞超时——reload 拒绝、代际不动；已闭门装配的新代任务**就地收场**（置位换代 flag + 停池 join，不泄漏空转线程），旧代继续服务 |
 | `server.reloadConfig: HTTP 500: spawn cron-driver: …`（v0.1.123） | cron driver 线程拉起失败（线程资源耗尽）——装配中止、旧代继续服务（**不静默降级**为无 cron 运行） |
+| `server.reloadConfig: HTTP 400: manifests: parse <path>: …`（v0.2.8） | `manifests.yaml` 解析失败/类型错——supervisor 换代预检 fail-fast，**不换代**、旧代码续服务；修好锁再触发（对照：能解析但模块树不完整走 500 回滚腿，见下） |
+| `server.reloadConfig: HTTP 500: slot <n> failed to restart after 3 attempts`（v0.2.8） | 锁可解析但模块树不完整（版本目录缺 `manifest.yaml`/`routes.js` 等）——新 worker 装配失败 3 次重试后**整代回滚**：旧 worker 恢复、旧代码续服务；文件落盘完整后重调 |
 
 ### bus —— 订阅发布
 
@@ -3737,6 +3738,14 @@ mounts:
 - **换代原子性**：registry/modules 白名单每请求钉住单一快照（卸载模块的在途请求按旧代语义 drain，不混代）；cron 任务跨换代**仍触发且恰一次**（换代闸：新代任务池 hold 到旧代收场统一放闸）。
 - **可观测**：`GET {base}/_system/config` 新增 **`modules`** 键——当前生效代挂载模块清单（`["a@0.1.0","b@1.0.0"]` 按名排序）；`ojInfo()` / `oj info` 的 `build` 段新增 **`capabilities`**：`reload.assemble_modules`（锁热装配）、`reload.anon_per_reload`（匿名清单随换代生效）、`reload.cron_survives`（cron 换代存活）——客户端按位探测再依赖。
 
+**supervisor 形态换代语义（v0.2.8）**：`oj serve` 以 supervisor/worker 形态运行时（默认；`OJ_SUPERVISOR=off` 回退单进程热更形态），reload 触发由 worker 经控制通道转发 supervisor 执行 **N+1 滚动换代**——起新一代 worker 继承同一监听 socket → Ready → 排空旧 worker（零停机，存活 worker ≤ N+1，调用方槽先答完本次响应再排空；换代最坏时长 ≈ N×(装配 Ready + `drain_timeout`)）。与单进程形态的差异与对齐点：
+
+- **manifests 锁 diff 并入换代判定**：装/卸/升级模块（只改 `dist/manifests.yaml` 与版本目录，config 未动）在 supervisor 形态同样判 changed——`applied` 含 `±name@ver`（升级 = `-旧@v` + `+新@v` 成对），**非 force reload 亦生效**（v0.2.7 及此前 supervisor 形态锁 diff 缺席、装模块误报 `unchanged` 须手动重启——已修复）。
+- **`?force=1` = 「重启业务子进程」接口**：config 与锁双双未变也恒执行物理换代（新 worker 从盘上 manifests 重新装配；YAML supervisor 模式此前 force 零变更只推代际号不换代——现与 DSN/单进程对齐）。装完模块调一次即生效，无需手动重启。
+- **锁快照口径**：URL api 挂载**不进锁快照**（resolve 需 materialize 整包下载/re-hash，不得进换代临界区；URL 内容重发布且 config 未变不自动检测，需显式 force）；dev(TS) 挂载不进锁快照（TS 按 mtime 逐请求失效 + notify 热重载，本不需换代）。
+- **失败两腿**：`manifests.yaml` 解析失败/类型错 → **预检 400**、不换代、旧代码续服务；锁可解析但模块树不完整（版本目录缺 `manifest.yaml`/`routes.js`）→ 换代启动、新 worker 装配失败 → 3 次重试 → **整代回滚 500**、旧 worker 恢复、旧代码续服务。调用方契约：**文件全部落盘后再调 reload**（安装中途触发会命中失败腿）。
+- **差异登记**：supervisor 形态 `GET _system/config` 无单进程形态的 `modules` 键（代际与 worker 清单看 `workers[]`）；`restart_pending` 段（`db`/`plugins` 等）在 supervisor 形态随滚动换代由新 worker 重建生效——报告语义不变，兑现方式由「重启进程」变为「滚动换代」。staged CAS 段随 reload/force 连带提交（既有契约，显性化）。
+
 **守卫**：`server.reload_api` 开启后 `_system/config` 受保护——`auth:` 配置了 → 需 Bearer 验签（401 详情在响应体）；未配 `auth:` → 仅**回环地址**（loopback）可调，非回环 403（响应体 `"reload_api requires loopback or auth"`）。`GET` 同样受此守卫。**v0.2.2 收紧**：写/触发端点（PUT/DELETE/POST 全部形态）在验签之上还要求 payload `roles` 含 `superadmin`（普通用户 403，文案带 roles 自诊）——此前仅 POST 触发不设 superadmin 门禁；读端点（GET）维持验签即可。远程调度器若以服务令牌 POST 触发热更，令牌须携 `roles:["superadmin"]`。
 
 **并发**：同一时刻只允许一个热更（HTTP POST 与 JS `server.reloadConfig()` 共享同一把串行锁）；第二个并发触发在拿不到锁时返回 **409 `reload in progress`**（JS 侧抛 `server.reloadConfig: reload in progress (busy)`）。
@@ -4897,6 +4906,10 @@ await db.query("select id from account where id = " + id, []);   // 禁止
 | `enforce: deny` 被当成「拒所有人」（v0.1.93 校正） | `deny` = **拒绝违规**：写了 `allow` 就是白名单（命中放行），没写 `allow` 则主体全放行但策略位（`read_only` / DDL / 危险写 / `unknown`）照常执行。要「拒所有人」用动态库未声明或 `allow: {roles: []}` |
 | `db.access.revoke` 回落 config，非删 config（v0.1.93） | 撤销的是运行期表项，别名回到 config 兜底；对纯 config 兜底项 `revoke` 显式报错（不静默），防越权/DoS 撤销他人静态授权 |
 | 改 `db_access` / `db_client` 段须重启（v0.1.93） | 两段纳入热更 diff 的 `restart_pending`（不再误标 `applied` 静默盲区）；运行期零重启改授权请用 `db.access.grant/revoke` |
+| supervisor 形态装完模块仍手动重启（v0.2.8 已消） | 装模块 = manifests 锁变 → reload 判 changed 触发 N+1 滚动换代（`applied` 含 `±name@ver`）；`?force=1` 零变更也恒换代（「重启业务子进程」接口）。**契约：文件全部落盘后再调**——锁解析失败=预检 400 不换代；模块树不完整=500 整代回滚（旧代码续服务） |
+| URL api 挂载不进 manifests 锁快照（v0.2.8） | supervisor 换代判定基于锁 diff，URL 挂载 resolve 须整包下载/re-hash（不得进换代临界区）——URL 内容重发布且 config doc 未变**不自动检测**，需显式 `?force=1`；doc 的 sha256 锚定变化仍正常触发 |
+| dev(TS) api 挂载不进 manifests 锁快照（v0.2.8） | TS 源码树走 per-request mtime 失效 + notify 热重载，改代码本就即时生效，无需换代——锁 diff 只覆盖 release 树 |
+| supervisor 形态 `GET _system/config` 无 `modules` 键（v0.2.8 登记） | 单进程形态的 `modules`（挂载模块清单）在 supervisor 形态缺席——代际与 worker 清单看 `workers[]`（superadmin），模块生效凭证看 reload 响应的 `applied` 条目 |
 | `db.epoch` 仅优化 JS 缓存新鲜度，正确性不依赖它（v0.1.93） | 查询 op 始终按名从 host registry 重解析 accessor；即便 JS 覆写缓存 epoch 跳过失效，也拿不到已删连接（host 直接报未登记） |
 | svc scopes 三档与 POST 档位（v0.1.130；R6 豁免 v0.1.132） | `claims.scopes` 三档按**动词**映射：get→read、post/put/patch→**write**（含按 POST 发查询的业务路由——POST 一律 write 档）、delete/del→destructive；缺席=全量随 roles（旧 token 零破坏）、`[]`=全拒、未知档=拒（`missing scope: <tier>`，MCP/RPC 面 `[code=403] ` 前缀）。绕行：查询路由改 GET+query，或签发时纳入 write。三面对 `/mcp`、`/rpc`、直连 REST 同规则（tools/list 只是展示裁剪，调用面不裁——被裁 tool 直呼得 403 非 -32601）；`/ws` 升级与线路 A 静态快照不经 scopes 门。**v0.1.132 豁免**：`/system/service-token/rotate`·`/current`（svc 自轮换端点，凭 bearer 自身认证；jti 门照常） |
 | `jwt.sign` 的 `ttl_secs` 上限 90 天（v0.1.130） | `claims` 平铺进 JWT 顶层（保留键 `{sub,roles,iat,exp}` 报错）；`ttl_secs` 越界按 90d 上限钳（不报错）——长时效凭据要可控吊销用 admin service-token（jti 在册核销，吊销 ≤30s 生效滞后；新签发 jti 即时可见——miss 穿透重查） |

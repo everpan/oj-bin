@@ -16,6 +16,28 @@
 
 详见 `docs/devkit/README.md`「版本同步要求」。
 
+## 下一版（未发布）
+
+- **修复/增强：supervisor 形态装/卸/升级模块免手动重启（force 恒物理换代 + manifests 锁 diff）**：
+  manifests 锁 diff 并入 supervisor `apply_patch` 换代判定——装模块（只改 `dist/manifests.yaml`
+  与版本目录、config 未动）后 `POST {base}/_system/config?force=1`（或特权 JS
+  `server.reloadConfig(true)`）即触发 **N+1 滚动换代**（新 worker 继承监听 socket → Ready →
+  排空旧 worker，零停机，调用方槽先答完本次响应再排空），响应 `applied` 含 `±name@ver`
+  （升级 = `-旧@v`+`+新@v` 成对）；**非 force reload 同样因锁变判 changed**（v0.2.7 及此前
+  supervisor 形态锁 diff 缺席、装模块误报 `unchanged`、`applied` 恒空须手动重启——已修复）。
+  **`?force=1` 语义统一为「恒物理换代」**：YAML supervisor 模式此前 force 零变更只推代际号
+  不换代——现与 DSN/单进程形态对齐，force 即「重启业务子进程」接口。失败两腿：锁解析失败
+  = 预检 **400** 不换代；模块树不完整 = 换代后装配失败 3 次重试 → **整代回滚 500**、旧代码
+  续服务。调用方契约：文件全部落盘后再调 reload。
+- **限制（登记）**：URL api 挂载不进 manifests 锁快照（resolve 须整包下载/re-hash，不得进
+  换代临界区；URL 重发布且 doc 未变不自动检测，需显式 force）；dev(TS) 挂载不进锁快照
+  （per-request mtime 即时生效）；supervisor 形态 `GET _system/config` 无单进程形态的
+  `modules` 键（worker/代际看 `workers[]`）。staged CAS 段随 reload/force 连带提交（既有
+  契约，显性化）。`docs/devkit/` 四件已同步（api-manual 错误/限制表 + SKILL 陷阱速查 +
+  scenarios 场景 35 + README 索引）。
+
+> 本节**未打标签**（发布点递增 `oj/Cargo.toml` version 后改标题并打 tag）。
+
 ## v0.2.7
 
 - **新增：第一方表格引擎插件 `oj-xlsx-sheet` 与 `xlsx-sidecar` 迁入上游统一管理**：

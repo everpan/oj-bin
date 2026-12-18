@@ -512,7 +512,11 @@ pub(crate) fn release_locks(cfg: &Config, config_dir: &Path) -> Result<LockSnaps
     let local_mounts: Vec<only_js::config::MountConf> = cfg
         .mounts
         .iter()
-        .filter(|m| m.api.as_deref().is_none_or(|a| !only_js::config::is_http_url(a)))
+        .filter(|m| {
+            m.api
+                .as_deref()
+                .is_none_or(|a| !only_js::config::is_http_url(a))
+        })
         .cloned()
         .collect();
     let resolved = crate::app::resolve_mount_list(&local_mounts, config_dir)?;

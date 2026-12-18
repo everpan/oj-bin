@@ -399,7 +399,12 @@ async fn post_reload(port: u16, force: bool) -> (u16, serde_json::Value) {
         let st = resp.status().as_u16();
         (st, resp.json().await.unwrap())
     } else {
-        let resp = reqwest::Client::new().post(url).body("").send().await.unwrap();
+        let resp = reqwest::Client::new()
+            .post(url)
+            .body("")
+            .send()
+            .await
+            .unwrap();
         let st = resp.status().as_u16();
         (st, resp.json().await.unwrap())
     }
@@ -487,7 +492,10 @@ async fn given_release_dist_when_module_upgraded_then_force_reload_rolls_and_rep
         if now_pids.len() == 2 && now_pids.iter().all(|p| !old_pids.contains(p)) {
             break;
         }
-        assert!(start.elapsed() < Duration::from_secs(40), "slots did not roll");
+        assert!(
+            start.elapsed() < Duration::from_secs(40),
+            "slots did not roll"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(
@@ -511,7 +519,10 @@ async fn given_release_dist_when_module_upgraded_then_force_reload_rolls_and_rep
         if now_pids.len() == 2 {
             break now_pids;
         }
-        assert!(start.elapsed() < Duration::from_secs(40), "slots did not roll");
+        assert!(
+            start.elapsed() < Duration::from_secs(40),
+            "slots did not roll"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
     assert_eq!(
@@ -693,7 +704,12 @@ async fn given_dsn_mode_when_module_upgraded_then_force_reload_reports_applied()
         ..Default::default()
     };
     let now = serve::test_support::now_secs();
-    serve::test_support::write_cert_into(&mut server, &tmp.0, now.saturating_sub(3600), now + 86_400);
+    serve::test_support::write_cert_into(
+        &mut server,
+        &tmp.0,
+        now.saturating_sub(3600),
+        now + 86_400,
+    );
     let yaml = format!(
         "server:\n  host: 127.0.0.1\n  port: {port}\n  reload_api: true\n  worker_processes: 2\n  pool_size: 2\n  timeout: 30s\n  max_upload_bytes: 1048576\n  logs_max_m: 10\n  logs_keep_files: 2\n  public_key_path: {}\n  certificate_path: {}\ndb:\n  default: {}\nvars:\n  MARK: v1\n",
         server.public_key_path,
@@ -745,7 +761,10 @@ async fn given_dsn_mode_when_module_upgraded_then_force_reload_reports_applied()
         if now_pids.len() == 2 && now_pids.iter().all(|p| !old_pids.contains(p)) {
             break;
         }
-        assert!(start.elapsed() < Duration::from_secs(40), "slots did not roll");
+        assert!(
+            start.elapsed() < Duration::from_secs(40),
+            "slots did not roll"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(

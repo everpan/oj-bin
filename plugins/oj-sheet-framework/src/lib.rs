@@ -289,7 +289,11 @@ fn inject_inline_convert(request_id: &str, input: &Path, mut response: Vec<u8>) 
             return error_envelope(request_id, "convert_failed", "converted workbook is empty");
         }
         Err(error) => {
-            return error_envelope(request_id, "convert_failed", format!("read converted workbook: {error}"));
+            return error_envelope(
+                request_id,
+                "convert_failed",
+                format!("read converted workbook: {error}"),
+            );
         }
     };
     let mut value = value;
@@ -373,11 +377,9 @@ pub fn dispatch_core_with_id<E: SheetEngine + ?Sized>(
     } else {
         None
     };
-    if inline_convert {
-        if let Some(input) = staged_path.as_ref() {
-            let target = input.with_extension("xlsx");
-            fields.insert("targetPath".into(), json!(target.to_string_lossy()));
-        }
+    if inline_convert && let Some(input) = staged_path.as_ref() {
+        let target = input.with_extension("xlsx");
+        fields.insert("targetPath".into(), json!(target.to_string_lossy()));
     }
 
     // op 来自 FFI 参数，是唯一权威；args 中携带的 command/version/requestId 一律覆盖。
@@ -393,7 +395,11 @@ pub fn dispatch_core_with_id<E: SheetEngine + ?Sized>(
     // inline convert 落成引擎认的原生命令（sidecar 零改）；其余 op 原词透传。
     fields.insert(
         "command".into(),
-        json!(if inline_convert { "convert_workbook" } else { op }),
+        json!(if inline_convert {
+            "convert_workbook"
+        } else {
+            op
+        }),
     );
     fields.insert("version".into(), json!(1u8));
     fields.insert("requestId".into(), json!(request_id));
@@ -415,14 +421,12 @@ pub fn dispatch_core_with_id<E: SheetEngine + ?Sized>(
             ));
         }
     };
-    if inline_convert {
-        if let Some(input) = staged_path.as_ref() {
-            let response = inject_inline_convert(request_id, input, response);
-            if let Some(path) = staged_path {
-                remove_staged_file(&path);
-            }
-            return Ok(response);
+    if inline_convert && let Some(input) = staged_path.as_ref() {
+        let response = inject_inline_convert(request_id, input, response);
+        if let Some(path) = staged_path {
+            remove_staged_file(&path);
         }
+        return Ok(response);
     }
     if let Some(path) = staged_path {
         record_staged_path(path, &response);
@@ -523,7 +527,7 @@ mod tests {
 
     #[test]
     fn vocabulary_and_envelope_gate() {
-        assert_eq!(OPS.len(), 19);
+        assert_eq!(OPS.len(), 20); // convert_workbook_inline 入列（2026-12-19）后 19→20
         let mut engine = StubEngine;
         assert_eq!(
             code(&dispatch_core_with_id(&mut engine, "rid", "not_an_op", "{}").unwrap()),
