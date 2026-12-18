@@ -670,3 +670,86 @@ async fn given_module_dir_incomplete_when_force_reload_then_rollback_500_and_old
         "code-v1"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn given_dsn_mode_when_module_upgraded_then_force_reload_reports_applied() {
+    // builder check #1 钉死：DSN 分支 candidate cfg 必须先 fold_cli_mounts 再解锁。
+    // 夹具刻意让 doc 无 mounts（挂载只来自 CLI --api-path）：漏 fold 时
+    // release_locks 解析出空挂载 → new_locks={} → applied 恒假报 "-ping@x"（假卸载）
+    // 而非 "+ping@0.2.0" —— 本测试红。
+    let tmp = TmpDir::new("dsn-fold");
+    let src = tmp.0.join("src");
+    let dist = tmp.0.join("dist");
+    write_release_src(&src, "0.1.0", "code-v1");
+    run_build(&src, &dist);
+    let port = free_port();
+    // DSN 站的 config.yaml：无 mounts 段（挂载仅 CLI 提供）
+    let mut server = only_js::config::ServerCfg {
+        host: "127.0.0.1".into(),
+        port,
+        reload_api: true,
+        worker_processes: 2,
+        pool_size: 2,
+        ..Default::default()
+    };
+    let now = serve::test_support::now_secs();
+    serve::test_support::write_cert_into(&mut server, &tmp.0, now.saturating_sub(3600), now + 86_400);
+    let yaml = format!(
+        "server:\n  host: 127.0.0.1\n  port: {port}\n  reload_api: true\n  worker_processes: 2\n  pool_size: 2\n  timeout: 30s\n  max_upload_bytes: 1048576\n  logs_max_m: 10\n  logs_keep_files: 2\n  public_key_path: {}\n  certificate_path: {}\ndb:\n  default: {}\nvars:\n  MARK: v1\n",
+        server.public_key_path,
+        server.certificate_path,
+        oj_plugin_ffi::path_util::sqlite_file_dsn(&tmp.0.join("app.db"))
+    );
+    std::fs::write(tmp.0.join("config.yaml"), yaml).unwrap();
+    let child = Guard(
+        Command::new(env!("CARGO_BIN_EXE_oj"))
+            .arg("serve")
+            .arg("-c")
+            .arg(format!("sqlite://{}", tmp.0.join("cfg.db").display()))
+            .arg("--api-path")
+            .arg(&dist)
+            .env("OJ_CONFIG_DIR", &tmp.0)
+            .spawn()
+            .unwrap(),
+    );
+    let sup_pid = child.0.id();
+    assert_eq!(
+        wait_http(port, Duration::from_secs(30)).await["data"]["mark"],
+        "code-v1"
+    );
+    let start = Instant::now();
+    let old_pids = loop {
+        let p = child_pids(sup_pid);
+        if p.len() == 2 {
+            break p;
+        }
+        assert!(start.elapsed() < Duration::from_secs(15), "pids: {p:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+
+    // When: 模块升 0.2.0 → force=1
+    write_release_src(&src, "0.2.0", "code-v2");
+    run_build(&src, &dist);
+    let (st, body) = post_reload(port, true).await;
+    assert_eq!(st, 200, "force reload: {body}");
+    assert!(
+        applied_has(&body, "+ping@0.2.0"),
+        "applied missing +ping@0.2.0 (DSN fold broken?): {}",
+        body["data"]["applied"]
+    );
+
+    // Then: pid 全新、新代码生效
+    let start = Instant::now();
+    loop {
+        let now_pids = child_pids(sup_pid);
+        if now_pids.len() == 2 && now_pids.iter().all(|p| !old_pids.contains(p)) {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(40), "slots did not roll");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        wait_http(port, Duration::from_secs(10)).await["data"]["mark"],
+        "code-v2"
+    );
+}
