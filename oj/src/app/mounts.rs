@@ -172,9 +172,18 @@ pub(crate) fn resolve_mounts(
     cfg: &Config,
     config_dir: &Path,
 ) -> Result<Vec<ResolvedMount>, String> {
+    resolve_mount_list(&cfg.mounts, config_dir)
+}
+
+/// 同 [`resolve_mounts`]，但直接吃挂载切片——调用方需要先过滤/改写挂载清单
+/// （如锁快照排除 URL api 挂载）时免造整个 `Config`。
+pub(crate) fn resolve_mount_list(
+    mounts: &[config::MountConf],
+    config_dir: &Path,
+) -> Result<Vec<ResolvedMount>, String> {
     let mut out = Vec::new();
     let mut seen: Vec<(String, bool)> = Vec::new(); // (归一 prefix, is_api)
-    for (i, m) in cfg.mounts.iter().enumerate() {
+    for (i, m) in mounts.iter().enumerate() {
         let p = crate::serve_cmd::resolve_app_prefix(&m.prefix)
             .map_err(|e| format!("mounts[{i}]: prefix {:?}: {e}", m.prefix))?;
         let is_api = m.api.is_some();

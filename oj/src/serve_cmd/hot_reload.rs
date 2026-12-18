@@ -152,8 +152,7 @@ pub(crate) struct HotReloadCtx {
     pub(crate) current_sha: tokio::sync::Mutex<String>,
     /// 当前代 manifests 锁逐文件快照（v0.1.122 D1）：键 = 锁文件绝对路径。
     /// 变化检测的另一半——config 未动但锁变（装/卸模块）也触发重装配。
-    pub(crate) current_locks:
-        tokio::sync::Mutex<HashMap<PathBuf, std::collections::BTreeMap<String, String>>>,
+    pub(crate) current_locks: tokio::sync::Mutex<LockSnapshot>,
     /// 配置路径（幂等读取落盘文件用）。
     pub(crate) config_path: PathBuf,
     /// 当前代任务池（重载交接）。
@@ -201,6 +200,27 @@ pub(crate) fn build_reload_executor(ctx: Arc<HotReloadCtx>) -> serve::reload::Re
             .join()
             .unwrap_or_else(|_| Err((500u16, "reload thread panicked".to_string())))
     })
+}
+
+/// manifests 锁逐文件快照：键 = 锁文件绝对路径，值 = 名→版本（`load_lock` 产物）。
+pub(crate) type LockSnapshot = HashMap<PathBuf, std::collections::BTreeMap<String, String>>;
+
+/// 把 manifests 锁 diff 并入三清单（applied 追加 `±name@ver`，同名先减后增），
+/// 返回锁是否变化。supervisor `apply_patch` 与单进程 `do_reload` 共用（DRY）。
+pub(crate) fn apply_lock_diff(
+    diff: &mut (Vec<String>, Vec<String>, Vec<String>),
+    old: &LockSnapshot,
+    new: &LockSnapshot,
+) -> bool {
+    let changed = locks_changed(old, new);
+    if changed {
+        let merged_old: std::collections::BTreeMap<String, String> =
+            old.values().flat_map(|m| m.clone()).collect();
+        let merged_new: std::collections::BTreeMap<String, String> =
+            new.values().flat_map(|m| m.clone()).collect();
+        diff.0.extend(lock_diff(&merged_old, &merged_new));
+    }
+    changed
 }
 
 /// 单次热更全流程（§5）：归一 → 影子装配（复用后端）→ 任务池交接 → swap + 三清单。
@@ -252,16 +272,12 @@ async fn do_reload(
     }
     // 段 diff 三清单（旧代 vs 新代）。
     let old_doc = ctx.current_doc.lock().await.clone();
-    let (mut applied, restart_pending, kept_listener) = diff_configs(&old_doc, &doc);
+    let mut diff = diff_configs(&old_doc, &doc);
     // manifests 锁 diff（merged 口径，跨挂载移动 = 无差）→ applied 追加 +/-name@ver（D2）。
-    {
-        let cur = ctx.current_locks.lock().await;
-        let merged_old: std::collections::BTreeMap<String, String> =
-            cur.values().flat_map(|m| m.clone()).collect();
-        let merged_new: std::collections::BTreeMap<String, String> =
-            new_locks.values().flat_map(|m| m.clone()).collect();
-        applied.extend(lock_diff(&merged_old, &merged_new));
-    }
+    let cur_locks = ctx.current_locks.lock().await;
+    apply_lock_diff(&mut diff, &cur_locks, &new_locks);
+    drop(cur_locks); // commit 段还要 lock().await 写回——tokio Mutex 不可重入
+    let (applied, restart_pending, kept_listener) = diff;
     // ② 影子装配（复用旧 Backend：不重建连接池、不二次 init 插件；迁移强制 verify-only）。
     // `cfg` 整体移入 `from_config`；任务配置先取出克隆供下方任务池交接。
     let tasks_cfg = cfg.tasks.clone();
@@ -489,11 +505,17 @@ pub(crate) fn lock_diff(
 
 /// 逐 release 树解 manifests 锁（v0.1.122 D1）：键 = 锁文件绝对路径，值 = 名→版本
 /// （NotFound = 空锁，见 [`crate::manifest::load_lock`]）。dev 树无锁，跳过。
-fn release_locks(
-    cfg: &Config,
-    config_dir: &Path,
-) -> Result<HashMap<PathBuf, std::collections::BTreeMap<String, String>>, String> {
-    let resolved = crate::app::resolve_mounts(cfg, config_dir)?;
+/// URL api 挂载**不进锁快照**（v0.2.8 裁决 #4）：resolve 对 URL 走 materialize
+/// （缓存命中也重算整包 sha、新版本 = 阻塞下载），不得进锁快照路径；URL 内容以
+/// doc 的 sha256 锚定，doc diff 本就触发换代。
+pub(crate) fn release_locks(cfg: &Config, config_dir: &Path) -> Result<LockSnapshot, String> {
+    let local_mounts: Vec<only_js::config::MountConf> = cfg
+        .mounts
+        .iter()
+        .filter(|m| m.api.as_deref().is_none_or(|a| !only_js::config::is_http_url(a)))
+        .cloned()
+        .collect();
+    let resolved = crate::app::resolve_mount_list(&local_mounts, config_dir)?;
     let mut out = HashMap::new();
     for m in resolved.iter().filter(|m| m.kind.api().is_some()) {
         let (d, ts) = m.kind.api().expect("filtered above");
@@ -509,10 +531,7 @@ fn release_locks(
 
 /// per-file 变化判定（v0.1.122 D1，B18）：键集差或任一同键值差 = 变。
 /// merged map 对「跨挂载移动」无感——检测必须逐文件，applied 才走 merged diff。
-pub(crate) fn locks_changed(
-    old: &HashMap<PathBuf, std::collections::BTreeMap<String, String>>,
-    new: &HashMap<PathBuf, std::collections::BTreeMap<String, String>>,
-) -> bool {
+pub(crate) fn locks_changed(old: &LockSnapshot, new: &LockSnapshot) -> bool {
     if old.len() != new.len() {
         return true;
     }

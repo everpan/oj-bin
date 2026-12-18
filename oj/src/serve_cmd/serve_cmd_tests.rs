@@ -2621,3 +2621,84 @@ async fn rabbitmq_plugin_broker_shared_across_channels() {
     let v2: serde_json::Value = serde_json::from_str(&t2).unwrap();
     assert_eq!(v2["data"]["v"], 11, "{t2}");
 }
+
+// —— Task 1（force-rollout 计划）：锁 diff 纯函数与 release_locks 过滤 ——
+
+use std::collections::BTreeMap;
+
+type Snap = std::collections::HashMap<std::path::PathBuf, BTreeMap<String, String>>;
+
+fn snap_one(dir: &std::path::Path, name: &str, ver: &str) -> Snap {
+    std::iter::once((dir.to_path_buf(), BTreeMap::from([(name.to_string(), ver.to_string())])))
+        .collect()
+}
+
+#[test]
+fn given_lock_change_when_apply_lock_diff_then_applied_gains_pm_name_at_ver() {
+    let old = snap_one(Path::new("/a"), "ping", "0.1.0");
+    let new = snap_one(Path::new("/a"), "ping", "0.2.0");
+    let mut diff = (Vec::new(), Vec::new(), Vec::new());
+    let changed = super::hot_reload::apply_lock_diff(&mut diff, &old, &new);
+    assert!(changed);
+    assert_eq!(
+        diff.0,
+        vec!["-ping@0.1.0".to_string(), "+ping@0.2.0".to_string()]
+    );
+}
+
+#[test]
+fn given_identical_locks_when_apply_lock_diff_then_false_and_no_entries() {
+    let m = snap_one(Path::new("/a"), "ping", "0.1.0");
+    let mut diff = (Vec::new(), Vec::new(), Vec::new());
+    assert!(!super::hot_reload::apply_lock_diff(&mut diff, &m, &m));
+    assert!(diff.0.is_empty() && diff.1.is_empty() && diff.2.is_empty());
+}
+
+#[test]
+fn given_url_api_mount_when_release_locks_then_url_excluded_without_materialize() {
+    let tmp = tmpdir("locks-url");
+    let local = tmp.0.join("localmod");
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::write(local.join("manifests.yaml"), "other: 1.0.0\n").unwrap();
+    let cfg = Config {
+        mounts: vec![
+            only_js::config::MountConf {
+                prefix: "/u".into(),
+                api: Some("http://127.0.0.1:1/x".into()),
+                sha256: Some("0".repeat(64)),
+                ..Default::default()
+            },
+            only_js::config::MountConf {
+                prefix: "/l".into(),
+                api: Some(local.display().to_string()),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    // URL 挂载若未过滤，resolve_mounts 会尝试 materialize（连接 127.0.0.1:1 失败 Err）。
+    // Ok 且只含本地条目 = 已滤且未触下载。
+    let snap = super::hot_reload::release_locks(&cfg, &tmp.0)
+        .expect("url mount must be excluded, not materialized");
+    assert_eq!(snap.len(), 1, "{snap:?}");
+    // resolved 目录经 canonicalize（macOS /var → /private/var），测试侧同口径取键。
+    let local_c = local.canonicalize().unwrap();
+    assert!(snap.contains_key(&local_c.join("manifests.yaml")), "{snap:?}");
+}
+
+#[test]
+fn given_ts_mount_when_release_locks_then_skipped() {
+    let tmp = tmpdir("locks-ts");
+    let src = tmp.0.join("srcmod"); // 无 manifests.yaml → dev/ts 形态
+    std::fs::create_dir_all(&src).unwrap();
+    let cfg = Config {
+        mounts: vec![only_js::config::MountConf {
+            prefix: "/s".into(),
+            api: Some(src.display().to_string()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let snap = super::hot_reload::release_locks(&cfg, &tmp.0).expect("ts mount skipped");
+    assert!(snap.is_empty(), "{snap:?}");
+}

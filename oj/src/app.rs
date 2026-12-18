@@ -151,7 +151,7 @@ mod worker_init;
 pub use assemble::{
     assemble_backend, build_ldap_backend, build_mail_backend, drain_mail_backend, ext_boot_spec,
 };
-pub(crate) use mounts::resolve_mounts;
+pub(crate) use mounts::{resolve_mount_list, resolve_mounts};
 
 #[cfg(test)]
 #[path = "app_tests.rs"]
