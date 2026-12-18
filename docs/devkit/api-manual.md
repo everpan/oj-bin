@@ -1859,7 +1859,7 @@ server.reloadConfig(force?: boolean): Promise<{
 | `server.reloadConfig: HTTP 400: platform module '<name>' must not be hot-installed …`（v0.1.122） | 热装 `platform.modules` 特权名被抢注拦截——特权模块只能放入 `platform.root` 后重启（失败零副作用，代际不动） |
 | `server.reloadConfig: HTTP 500: old task pool did not stop within 10s — reload aborted`（v0.1.123） | 旧代任务池停滞超时——reload 拒绝、代际不动；已闭门装配的新代任务**就地收场**（置位换代 flag + 停池 join，不泄漏空转线程），旧代继续服务 |
 | `server.reloadConfig: HTTP 500: spawn cron-driver: …`（v0.1.123） | cron driver 线程拉起失败（线程资源耗尽）——装配中止、旧代继续服务（**不静默降级**为无 cron 运行） |
-| `server.reloadConfig: HTTP 400: manifests: parse <path>: …`（v0.2.8） | `manifests.yaml` 解析失败/类型错——supervisor 换代预检 fail-fast，**不换代**、旧代码续服务；修好锁再触发（对照：能解析但模块树不完整走 500 回滚腿，见下） |
+| `server.reloadConfig: HTTP 400: manifests: …`（v0.2.8） | 锁解析失败/类型错（`manifests: parse <path>: …`）或挂载解析失败（目录缺失/前缀重复，`manifests: mounts[i]: …`）——supervisor 换代预检 fail-fast，**不换代**、旧代码续服务；修复后重调（对照：能解析但模块树不完整走 500 回滚腿，见下）。注意：挂载目录在 boot 后被删的站会**每次 reload 都 400**，直到目录恢复 |
 | `server.reloadConfig: HTTP 500: slot <n> failed to restart after 3 attempts`（v0.2.8） | 锁可解析但模块树不完整（版本目录缺 `manifest.yaml`/`routes.js` 等）——新 worker 装配失败 3 次重试后**整代回滚**：旧 worker 恢复、旧代码续服务；文件落盘完整后重调 |
 
 ### bus —— 订阅发布
@@ -3745,6 +3745,7 @@ mounts:
 - **锁快照口径**：URL api 挂载**不进锁快照**（resolve 需 materialize 整包下载/re-hash，不得进换代临界区；URL 内容重发布且 config 未变不自动检测，需显式 force）；dev(TS) 挂载不进锁快照（TS 按 mtime 逐请求失效 + notify 热重载，本不需换代）。
 - **失败两腿**：`manifests.yaml` 解析失败/类型错 → **预检 400**、不换代、旧代码续服务；锁可解析但模块树不完整（版本目录缺 `manifest.yaml`/`routes.js`）→ 换代启动、新 worker 装配失败 → 3 次重试 → **整代回滚 500**、旧 worker 恢复、旧代码续服务。调用方契约：**文件全部落盘后再调 reload**（安装中途触发会命中失败腿）。
 - **差异登记**：supervisor 形态 `GET _system/config` 无单进程形态的 `modules` 键（代际与 worker 清单看 `workers[]`）；`restart_pending` 段（`db`/`plugins` 等）在 supervisor 形态随滚动换代由新 worker 重建生效——报告语义不变，兑现方式由「重启进程」变为「滚动换代」。staged CAS 段随 reload/force 连带提交（既有契约，显性化）。
+- **崩溃补员的基线漂移（无害，自愈）**：worker 崩溃补员直接按盘上 manifests 重装配、**不刷新换代基线**——补员可能把新模块代码带上线而基线仍旧；下一次非 force reload 会把已在跑的模块**再报一遍 `±name@ver` 并多滚一代**（无害；该次 reload 成功后基线同步，force reload 亦兜底）。运维读到「重复 applied 条目」先查最近是否发生过 worker 崩溃，不必怀疑安装器。
 
 **守卫**：`server.reload_api` 开启后 `_system/config` 受保护——`auth:` 配置了 → 需 Bearer 验签（401 详情在响应体）；未配 `auth:` → 仅**回环地址**（loopback）可调，非回环 403（响应体 `"reload_api requires loopback or auth"`）。`GET` 同样受此守卫。**v0.2.2 收紧**：写/触发端点（PUT/DELETE/POST 全部形态）在验签之上还要求 payload `roles` 含 `superadmin`（普通用户 403，文案带 roles 自诊）——此前仅 POST 触发不设 superadmin 门禁；读端点（GET）维持验签即可。远程调度器若以服务令牌 POST 触发热更，令牌须携 `roles:["superadmin"]`。
 
@@ -4906,7 +4907,7 @@ await db.query("select id from account where id = " + id, []);   // 禁止
 | `enforce: deny` 被当成「拒所有人」（v0.1.93 校正） | `deny` = **拒绝违规**：写了 `allow` 就是白名单（命中放行），没写 `allow` 则主体全放行但策略位（`read_only` / DDL / 危险写 / `unknown`）照常执行。要「拒所有人」用动态库未声明或 `allow: {roles: []}` |
 | `db.access.revoke` 回落 config，非删 config（v0.1.93） | 撤销的是运行期表项，别名回到 config 兜底；对纯 config 兜底项 `revoke` 显式报错（不静默），防越权/DoS 撤销他人静态授权 |
 | 改 `db_access` / `db_client` 段须重启（v0.1.93） | 两段纳入热更 diff 的 `restart_pending`（不再误标 `applied` 静默盲区）；运行期零重启改授权请用 `db.access.grant/revoke` |
-| supervisor 形态装完模块仍手动重启（v0.2.8 已消） | 装模块 = manifests 锁变 → reload 判 changed 触发 N+1 滚动换代（`applied` 含 `±name@ver`）；`?force=1` 零变更也恒换代（「重启业务子进程」接口）。**契约：文件全部落盘后再调**——锁解析失败=预检 400 不换代；模块树不完整=500 整代回滚（旧代码续服务） |
+| supervisor 形态装完模块仍手动重启（v0.2.8 已消） | 装模块 = manifests 锁变 → reload 判 changed 触发 N+1 滚动换代（`applied` 含 `±name@ver`）；`?force=1` 零变更也恒换代（「重启业务子进程」接口）。**契约：文件全部落盘后再调**——锁/挂载解析失败=预检 400 不换代；模块树不完整=500 整代回滚（旧代码续服务）。**同版本号重建不产生锁 diff**：改代码不升版本 → 锁内容不变 → 非 force 判 `unchanged`，需升版本号或显式 force；跨挂载移动同名同版本同理（per-file 判变但 merged diff 空，报 unchanged，下次真实变更/force 自愈） |
 | URL api 挂载不进 manifests 锁快照（v0.2.8） | supervisor 换代判定基于锁 diff，URL 挂载 resolve 须整包下载/re-hash（不得进换代临界区）——URL 内容重发布且 config doc 未变**不自动检测**，需显式 `?force=1`；doc 的 sha256 锚定变化仍正常触发 |
 | dev(TS) api 挂载不进 manifests 锁快照（v0.2.8） | TS 源码树走 per-request mtime 失效 + notify 热重载，改代码本就即时生效，无需换代——锁 diff 只覆盖 release 树 |
 | supervisor 形态 `GET _system/config` 无 `modules` 键（v0.2.8 登记） | 单进程形态的 `modules`（挂载模块清单）在 supervisor 形态缺席——代际与 worker 清单看 `workers[]`（superadmin），模块生效凭证看 reload 响应的 `applied` 条目 |

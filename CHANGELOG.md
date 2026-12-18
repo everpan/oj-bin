@@ -32,9 +32,11 @@
 - **限制（登记）**：URL api 挂载不进 manifests 锁快照（resolve 须整包下载/re-hash，不得进
   换代临界区；URL 重发布且 doc 未变不自动检测，需显式 force）；dev(TS) 挂载不进锁快照
   （per-request mtime 即时生效）；supervisor 形态 `GET _system/config` 无单进程形态的
-  `modules` 键（worker/代际看 `workers[]`）。staged CAS 段随 reload/force 连带提交（既有
-  契约，显性化）。`docs/devkit/` 四件已同步（api-manual 错误/限制表 + SKILL 陷阱速查 +
-  scenarios 场景 35 + README 索引）。
+  `modules` 键（worker/代际看 `workers[]`）。**同版本号重建不产生锁 diff**（改代码不升
+  版本 → 非 force 判 unchanged，需升版本或显式 force）；**崩溃补员不刷新换代基线**——
+  补员带来的新模块会在下一次非 force reload 重复报一次 `±name@ver` 并多滚一代（无害自愈）。
+  staged CAS 段随 reload/force 连带提交（既有契约，显性化）。`docs/devkit/` 四件已同步
+  （api-manual 错误/限制表 + SKILL 陷阱速查 + scenarios 场景 35 + README 索引）。
 
 > 本节**未打标签**（发布点递增 `oj/Cargo.toml` version 后改标题并打 tag）。
 
