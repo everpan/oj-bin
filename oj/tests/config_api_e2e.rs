@@ -581,12 +581,19 @@ async fn given_worker_processes_4_when_continuous_requests_and_ws_during_put_the
         }
     };
 
-    // 后台探针：换代全程零失败（失败记录原因——状态码 vs 传输错误，负载偶发可归因）
+    // 后台探针：换代全程零失败（失败记录原因——状态码 vs 传输错误，负载偶发可归因）。
+    // 每请求新建连接（pool_max_idle_per_host(0)）：被排空 worker 退出时关闭空闲池化
+    // 连接，与 10ms 复用竞态会把「连接被正常关闭」误计为丢请求（CI linux 实测 1 丢，
+    // 根因同 supervisor_unix 探针裁决）；真空窗会连丢多个，此处仍严格。
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let probe = tokio::spawn({
         let bearer = format!("Bearer {}", superadmin);
         async move {
-            let c = client();
+            let c = reqwest::Client::builder()
+                .timeout(Duration::from_secs(90))
+                .pool_max_idle_per_host(0)
+                .build()
+                .unwrap();
             let mut failed: Vec<String> = Vec::new();
             while !*stop_rx.borrow() {
                 match c
