@@ -16,7 +16,7 @@
 
 详见 `docs/devkit/README.md`「版本同步要求」。
 
-## 下一版（v0.2.9，未打标签）
+## v0.2.9
 
 - **修复：release 冷启动 seed 重放只执行 `manifests.yaml` 活跃版本，历史版本目录不再重放**：
   此前 `seed::replay_all` 直接扫 API 根目录全部首层子目录并按目录名字典序重放 `seed*.sql`，
