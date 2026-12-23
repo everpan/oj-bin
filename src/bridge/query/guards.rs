@@ -415,3 +415,7 @@ pub(super) fn apply_tenant_guard(
     };
     apply_tenant(req, reg, tid.as_deref(), guard, false)
 }
+
+#[cfg(test)]
+#[path = "guards_extra_tests.rs"]
+mod extra_tests;

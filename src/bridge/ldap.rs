@@ -502,3 +502,11 @@ mod tests {
         assert!(e.to_string().contains("ldap not configured"), "{e}");
     }
 }
+
+#[cfg(test)]
+#[path = "ldap_extra_tests.rs"]
+mod extra_tests;
+
+#[cfg(test)]
+#[path = "ldap_cov7_tests.rs"]
+mod cov7;

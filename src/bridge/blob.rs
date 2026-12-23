@@ -1211,3 +1211,15 @@ pub async fn op_blob_upload_limits(
 #[cfg(test)]
 #[path = "blob_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "blob_extra_tests.rs"]
+mod extra_tests;
+
+#[cfg(test)]
+#[path = "blob_cov_tests.rs"]
+mod cov_tests;
+
+#[cfg(test)]
+#[path = "blob_cov2_tests.rs"]
+mod cov2_tests;

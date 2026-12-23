@@ -1524,3 +1524,7 @@ mod tests;
 #[cfg(test)]
 #[path = "db_policy_behavior_tests.rs"]
 mod behavior;
+
+#[cfg(test)]
+#[path = "policy_cov7_tests.rs"]
+mod cov7;

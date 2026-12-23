@@ -1919,3 +1919,7 @@ fn default_rollout_timeout() -> u64 {
 #[cfg(test)]
 #[path = "config_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "config_extra_tests.rs"]
+mod extra_tests;

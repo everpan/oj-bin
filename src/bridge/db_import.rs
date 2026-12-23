@@ -1560,3 +1560,7 @@ pub(crate) async fn run_import(
     });
     registry.finish(&task_id, fin);
 }
+
+#[cfg(test)]
+#[path = "db_import_cov_tests.rs"]
+mod cov_tests;

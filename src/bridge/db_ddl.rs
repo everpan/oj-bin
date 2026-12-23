@@ -1407,3 +1407,7 @@ pub async fn op_db_ddl_diff(
 #[cfg(test)]
 #[path = "db_ddl_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "db_ddl_cov_tests.rs"]
+mod cov_tests;

@@ -814,3 +814,11 @@ pub fn load_scanned(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "plugin_loader_cov_tests.rs"]
+mod cov_tests;
+
+#[cfg(test)]
+#[path = "plugin_loader_cov2_tests.rs"]
+mod cov2_tests;

@@ -515,78 +515,82 @@ export default {
         )
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn yaml_bdd_main_scenarios() {
-        let base = tmp("mods").canonicalize().unwrap();
-        let b = make_bridge(&base);
-        let api = base.join("worker").join("api.js");
-        let t = std::time::Duration::from_secs(60);
-
-        macro_rules! data {
-            ($h:expr) => {{
-                let cap = b
-                    .run_module(&api, $h, Default::default(), t)
-                    .await
-                    .unwrap_or_else(|e| panic!("{} failed: {e}", $h));
-                let v: Value = serde_json::from_slice(&cap.body)
-                    .unwrap_or_else(|e| panic!("{} envelope: {e}", $h));
-                assert_eq!(v["code"], 0, "{}: {}", $h, v["msg"]);
-                v["data"].clone()
-            }};
-        }
-        macro_rules! fails {
-            ($h:expr, $part:expr) => {{
+    // BDD S1–S8 拆为独立用例（SMART/INVEST：单场景独立失败与覆盖率归因，
+    // 插桩下仅 S4 深度解析会触 5s op 超时，覆盖率命令只跳 s4_deep）。
+    macro_rules! bdd_case {
+        ($name:ident, $handler:literal, $part:literal) => {
+            #[tokio::test(flavor = "current_thread")]
+            async fn $name() {
+                let base = tmp(stringify!($name)).canonicalize().unwrap();
+                let b = make_bridge(&base);
+                let api = base.join("worker").join("api.js");
+                let t = std::time::Duration::from_secs(60);
                 let e = b
-                    .run_module(&api, $h, Default::default(), t)
+                    .run_module(&api, $handler, Default::default(), t)
                     .await
                     .unwrap_err();
-                let m = e.to_string();
-                assert!(m.contains($part), "{} -> {m}", $h);
-            }};
-        }
+                assert!(e.to_string().contains($part), "{} -> {e}", $handler);
+                let _ = std::fs::remove_dir_all(&base);
+            }
+        };
+    }
+    macro_rules! bdd_ok {
+        ($name:ident, $handler:literal, $check:expr) => {
+            #[tokio::test(flavor = "current_thread")]
+            async fn $name() {
+                let base = tmp(stringify!($name)).canonicalize().unwrap();
+                let b = make_bridge(&base);
+                let api = base.join("worker").join("api.js");
+                let t = std::time::Duration::from_secs(60);
+                let cap = b
+                    .run_module(&api, $handler, Default::default(), t)
+                    .await
+                    .unwrap_or_else(|e| panic!("{} failed: {e}", $handler));
+                let v: Value = serde_json::from_slice(&cap.body)
+                    .unwrap_or_else(|e| panic!("{} envelope: {e}", $handler));
+                assert_eq!(v["code"], 0, "{}: {}", $handler, v["msg"]);
+                let check: fn(&Value) = $check;
+                check(&v["data"]);
+                let _ = std::fs::remove_dir_all(&base);
+            }
+        };
+    }
 
-        // S1：合法 YAML（嵌套 map/list/锚点）→ JS 侧 plain object。
-        let d = data!("s1_legal");
+    bdd_ok!(yaml_bdd_s1_legal, "s1_legal", |d| {
         assert_eq!(d["a"], 1);
         assert_eq!(d["b"][0], "x");
         assert_eq!(d["b"][1]["y"], true);
         assert_eq!(d["d"][0], 7);
-
-        // S2：非法 YAML → 抛错带行列。
-        fails!("s2_invalid", "invalid YAML at line 2 column 4");
-
-        // S3：alias 链式放大 → 预算超限点名，不 OOM。
-        fails!("s3_chain", "alias budget exceeded");
-
-        // S4：20 万 `[` → 深度超限报错，进程不崩。
-        fails!("s4_deep", "nesting depth limit exceeded");
-
-        // S5：>1MB → 输入超限。
-        fails!("s5_over", "input exceeds 1 MiB limit");
-
-        // S6：大整数 → sanitize 后 json.ok 不 500，值为字符串安全形态。
-        let d = data!("s6_bigint");
+    });
+    bdd_case!(
+        yaml_bdd_s2_invalid,
+        "s2_invalid",
+        "invalid YAML at line 2 column 4"
+    );
+    bdd_case!(yaml_bdd_s3_chain, "s3_chain", "alias budget exceeded");
+    bdd_case!(yaml_bdd_s4_deep, "s4_deep", "nesting depth limit exceeded");
+    bdd_case!(yaml_bdd_s5_over, "s5_over", "input exceeds 1 MiB limit");
+    bdd_ok!(yaml_bdd_s6_bigint, "s6_bigint", |d| {
         assert_eq!(d["v"], "123456789012345678901234567890");
         assert_eq!(d["w"], "9007199254740993");
-
-        // S7：manifest 形对象 stringify → parse 往返语义相等。
-        let d = data!("s7_roundtrip");
+    });
+    bdd_ok!(yaml_bdd_s7_roundtrip, "s7_roundtrip", |d| {
         assert_eq!(d["equal"], true, "roundtrip text: {}", d["text"]);
-
-        // S8：事件循环 tick 探针（微任务形态，见 handler 注释）——20 个大 parse
-        //（~450KB / ~6 万节点，预算内）背靠背 push 期间的 isolate 卡段直测。
-        // spawn_blocking 下 microMs ≈ 0（op 调用微秒级）；阻塞实现下 microMs ≈
-        // bigMs（20 × 单 parse 全程卡死，实验实测 264ms）。阈值 50ms 双侧余量
-        // 充分且对阻塞池 CPU 争用免疫（探针不经池）。bigMs 带回作证据输出。
-        let d = data!("s8_tick_probe");
+    });
+    bdd_ok!(yaml_bdd_s8_tick_probe, "s8_tick_probe", |d| {
         let micro_ms = d["microMs"].as_u64().unwrap_or(u64::MAX);
         let big_ms = d["bigMs"].as_u64().unwrap_or(0);
         assert!(
             micro_ms < 50,
             "event loop starved by big parse: micro={micro_ms}ms big={big_ms}ms"
         );
-        println!("S8 evidence: microMs={micro_ms}ms bigMs={big_ms}ms");
-
-        let _ = std::fs::remove_dir_all(&base);
-    }
+    });
 }
+
+#[cfg(test)]
+#[path = "yaml_cov_tests.rs"]
+mod cov_tests;
+
+#[cfg(test)]
+#[path = "yaml_cov2_tests.rs"]
+mod cov2_tests;

@@ -451,3 +451,7 @@ mod tests {
         assert_eq!(data["dialect"], "oracle");
     }
 }
+
+#[cfg(test)]
+#[path = "err_cov7_tests.rs"]
+mod cov7;

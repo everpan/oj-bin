@@ -808,3 +808,11 @@ pub async fn op_db_export_cancel(
 #[cfg(test)]
 #[path = "db_export_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "db_export_extra_tests.rs"]
+mod extra_tests;
+
+#[cfg(test)]
+#[path = "db_export_cov_tests.rs"]
+mod cov_tests;

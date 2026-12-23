@@ -1755,3 +1755,19 @@ fn boundary_settle(w: &mut WorkerRt, err: Option<String>) {
 #[cfg(test)]
 #[path = "work_pool_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "work_pool_op_tests.rs"]
+mod op_tests;
+
+#[cfg(test)]
+#[path = "work_pool_extra_tests.rs"]
+mod extra_tests;
+
+#[cfg(test)]
+#[path = "work_pool_cov2_tests.rs"]
+mod cov2_tests;
+
+#[cfg(test)]
+#[path = "work_pool_cov3_tests.rs"]
+mod cov3_tests;

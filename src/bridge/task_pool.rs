@@ -767,10 +767,10 @@ impl TaskPool {
                     Some(v) => v,
                     None => continue,
                 };
-                let connected = sessions.contains_key(name);
-                if self.registry.take_reload(name) && connected {
+                if self.registry.take_reload(name) && sessions.contains_key(name) {
                     self.teardown(&mut sessions, name, "reload").await;
                 }
+                let connected = sessions.contains_key(name);
                 if want && !connected {
                     match bridge.task_connect(&path).await {
                         Ok(sess) => {
@@ -944,4 +944,8 @@ impl TaskPool {
 
 #[cfg(test)]
 #[path = "task_pool_tests.rs"]
-mod tests;
+pub(crate) mod tests;
+
+#[cfg(test)]
+#[path = "task_pool_cov_tests.rs"]
+mod cov_tests;

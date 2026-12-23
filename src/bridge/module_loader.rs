@@ -954,3 +954,19 @@ fn json_module_code(raw: &str) -> Result<String, String> {
 #[cfg(test)]
 #[path = "module_loader_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "module_loader_cov_tests.rs"]
+mod cov_tests;
+
+#[cfg(test)]
+#[path = "module_loader_cov2_tests.rs"]
+mod cov2_tests;
+
+#[cfg(test)]
+#[path = "ml_cov7_tests.rs"]
+mod cov7;
+
+#[cfg(test)]
+#[path = "ml_cov8_tests.rs"]
+mod cov8;

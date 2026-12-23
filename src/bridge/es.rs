@@ -338,3 +338,7 @@ mod tests {
         assert!(v["data"]["err"].as_str().unwrap().contains("boom"), "{v}");
     }
 }
+
+#[cfg(test)]
+#[path = "es_cov7_tests.rs"]
+mod cov7;

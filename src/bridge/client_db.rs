@@ -816,3 +816,11 @@ pub async fn op_db_access_revoke(
 #[cfg(test)]
 #[path = "client_db_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "client_db_cov_tests.rs"]
+mod cov_tests;
+
+#[cfg(test)]
+#[path = "client_db_cov2_tests.rs"]
+mod cov2_tests;

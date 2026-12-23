@@ -568,3 +568,7 @@ impl ConnHandle {
 #[cfg(test)]
 #[path = "frame_pool_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "frame_pool_cov_tests.rs"]
+mod cov_tests;

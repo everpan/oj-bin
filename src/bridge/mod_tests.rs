@@ -13,6 +13,45 @@ fn bootstrap_js_is_7bit_ascii() {
     );
 }
 
+/// 回归护栏：bootstrap.js 里调用的每个 `op_*` 必须已在 ext:core/ops 的 import 块中导入。
+/// 曾漏 `op_ws_broadcast_bin` / `op_ws_room_state_{set,get,del}`，导致对应 JS API
+/// 运行期抛 ReferenceError（Rust 侧已注册 op，故单测不易察觉）。
+#[test]
+fn bootstrap_js_imports_every_op_it_calls() {
+    let src = include_str!("bootstrap.js");
+    let (imports, body) = src
+        .split_once("} from \"ext:core/ops\";")
+        .expect("bootstrap.js must import ops from ext:core/ops");
+    let mut declared = std::collections::HashSet::new();
+    let mut rest = imports;
+    while let Some(i) = rest.find("op_") {
+        rest = &rest[i + 3..];
+        let name_end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        declared.insert(format!("op_{}", &rest[..name_end]));
+    }
+    let mut missing = Vec::new();
+    for line in body.lines() {
+        let code = line.split("//").next().unwrap_or("");
+        let mut rest = code;
+        while let Some(i) = rest.find("op_") {
+            rest = &rest[i + 3..];
+            let name_end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len());
+            let name = format!("op_{}", &rest[..name_end]);
+            if !declared.contains(&name) && !missing.contains(&name) {
+                missing.push(name);
+            }
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "bootstrap.js calls undeclared ops: {missing:?}"
+    );
+}
+
 /// 回归护栏：bridge_ext 的 ESM 源必须内嵌（不得依赖构建机路径）。见 `BRIDGE_ESM`。
 #[test]
 fn bridge_ext_esm_source_is_embedded() {

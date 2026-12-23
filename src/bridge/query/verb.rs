@@ -1065,6 +1065,10 @@ pub(crate) fn lookup(
     )))
 }
 
-/// 仅用于 trait 约束引用，避免 unused import 警告。
-#[allow(dead_code)]
-pub(super) fn _assert(_: &BridgeResult<()>) {}
+#[cfg(test)]
+#[path = "verb_extra_tests.rs"]
+mod extra_tests;
+
+#[cfg(test)]
+#[path = "verb_cov8_tests.rs"]
+mod cov8;

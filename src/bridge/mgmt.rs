@@ -645,3 +645,7 @@ mod tests {
         assert!(v4["data"]["n"].as_u64().unwrap() >= 1, "{v4}");
     }
 }
+
+#[cfg(test)]
+#[path = "mgmt_cov7_tests.rs"]
+mod cov7;

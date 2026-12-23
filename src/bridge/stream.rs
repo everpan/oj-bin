@@ -294,3 +294,7 @@ mod tests {
         out
     }
 }
+
+#[cfg(test)]
+#[path = "stream_extra_tests.rs"]
+mod extra_tests;

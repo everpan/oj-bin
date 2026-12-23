@@ -2026,4 +2026,8 @@ mod unix_pipe {
 
 #[cfg(test)]
 #[path = "cdp_tests.rs"]
-mod tests;
+pub(crate) mod tests;
+
+#[cfg(test)]
+#[path = "cdp_cov_tests.rs"]
+mod cov_tests;

@@ -804,3 +804,11 @@ pub async fn op_predict_cancel(
     );
     Ok(serde_json::json!({ "cancelled": outcome.is_cancelled() }))
 }
+
+#[cfg(test)]
+#[path = "predict_cov_tests.rs"]
+mod cov_tests;
+
+#[cfg(test)]
+#[path = "predict_cov7_tests.rs"]
+mod cov7;

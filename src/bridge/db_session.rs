@@ -1055,3 +1055,11 @@ pub fn op_db_session_stats(state: Rc<RefCell<OpState>>) -> serde_json::Value {
 #[cfg(test)]
 #[path = "db_session_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "db_session_cov_extra_tests.rs"]
+mod cov_extra_tests;
+
+#[cfg(test)]
+#[path = "db_session_cov8_tests.rs"]
+mod cov8;

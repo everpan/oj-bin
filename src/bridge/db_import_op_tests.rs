@@ -281,3 +281,108 @@ async fn import_unknown_dialect_gated_without_dialect_call() {
         "dialect() must not be called"
     );
 }
+
+/// JsonlBlobSource 直测：列推断 / 显式列 / 空白行 / 窗口滚动 / max_bytes 硬闸 /
+/// 非法 JSON 与 bad row / EOF。
+#[tokio::test(flavor = "current_thread")]
+async fn jsonl_blob_source_covers_open_next_line_next_row_and_limits() {
+    use crate::bridge::blob::{BlobBackend, LocalBlob, registry_with_default};
+    use crate::bridge::db::Dialect;
+    use crate::bridge::db_import::JsonlBlobSource;
+
+    let dir = std::env::temp_dir().join(format!("oj-jsonl-src-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let local = Arc::new(LocalBlob::new(&dir, "/v1/api").unwrap());
+    let body =
+        b"\n{\"id\":1,\"name\":\"a\"}\r\n\n{\"id\":2,\"name\":\"b\"}\n{\"id\":3,\"name\":\"c\"}";
+    local.put("rows.jsonl", body, None).await.unwrap();
+    let reg = SchemaRegistry::new();
+
+    let mut src = JsonlBlobSource::open(
+        local.clone(),
+        "rows.jsonl",
+        &[],
+        &reg,
+        "t",
+        Dialect::Sqlite,
+        1024 * 1024,
+    )
+    .await
+    .unwrap();
+    let r1 = src.next_row().await.unwrap().unwrap();
+    assert_eq!(r1.line, 2);
+    assert_eq!(src.columns.len(), 2);
+    let r2 = src.next_row().await.unwrap().unwrap();
+    assert_eq!(r2.line, 4);
+    let r3 = src.next_row().await.unwrap().unwrap();
+    assert_eq!(r3.line, 5);
+    assert!(src.next_row().await.unwrap().is_none());
+
+    // 显式列 + 非法首行 + 空源 + 超 max_bytes 硬闸
+    assert!(
+        JsonlBlobSource::open(
+            local.clone(),
+            "nope.jsonl",
+            &[],
+            &reg,
+            "t",
+            Dialect::Sqlite,
+            1024
+        )
+        .await
+        .is_err()
+    );
+    local.put("bad.jsonl", b"[1,2,3]\n", None).await.unwrap();
+    assert!(
+        JsonlBlobSource::open(
+            local.clone(),
+            "bad.jsonl",
+            &[],
+            &reg,
+            "t",
+            Dialect::Sqlite,
+            1024
+        )
+        .await
+        .is_err()
+    );
+    local
+        .put(
+            "badrow.jsonl",
+            b"{\"id\":1,\"name\":\"a\"}\n{not-json}\n",
+            None,
+        )
+        .await
+        .unwrap();
+    let mut bad = JsonlBlobSource::open(
+        local.clone(),
+        "badrow.jsonl",
+        &["id".into(), "name".into()],
+        &reg,
+        "t",
+        Dialect::Sqlite,
+        1024,
+    )
+    .await
+    .unwrap();
+    assert!(bad.next_row().await.is_ok());
+    assert!(bad.next_row().await.is_err());
+
+    assert!(
+        JsonlBlobSource::open(
+            local.clone(),
+            "rows.jsonl",
+            &[],
+            &reg,
+            "t",
+            Dialect::Sqlite,
+            4
+        )
+        .await
+        .is_err(),
+        "max_bytes 硬闸须触发"
+    );
+    let _ = registry_with_default(local);
+    let _ = std::fs::remove_dir_all(&dir);
+}

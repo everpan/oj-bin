@@ -629,3 +629,7 @@ pub fn op_blob_list_registered(state: Rc<RefCell<OpState>>) -> Result<String, Js
 #[cfg(test)]
 #[path = "blob_dynamic_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "blobdyn_cov7_tests.rs"]
+mod cov7;

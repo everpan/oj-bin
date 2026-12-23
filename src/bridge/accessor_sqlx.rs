@@ -562,3 +562,7 @@ impl DataAccessor for SqlxAccessor {
 #[cfg(test)]
 #[path = "accessor_sqlx_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "accessor_sqlx_extra_tests.rs"]
+mod extra_tests;

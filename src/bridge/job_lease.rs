@@ -853,3 +853,7 @@ pub async fn op_jobs_audit_query(
 #[cfg(test)]
 #[path = "job_lease_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "job_lease_cov_tests.rs"]
+mod cov_tests;

@@ -1551,3 +1551,11 @@ pub async fn op_mail_profiles(
 #[allow(clippy::await_holding_lock)]
 #[path = "mail_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "mail_extra_tests.rs"]
+mod extra_tests;
+
+#[cfg(test)]
+#[path = "mail_cov_tests.rs"]
+mod cov_tests;

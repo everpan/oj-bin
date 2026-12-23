@@ -954,3 +954,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "guard_cov7_tests.rs"]
+mod cov7;

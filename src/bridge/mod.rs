@@ -476,3 +476,60 @@ mod predict_tests;
 #[cfg(test)]
 #[path = "vector_tests.rs"]
 mod vector_tests;
+
+#[cfg(test)]
+#[path = "cdp_fake_tests.rs"]
+mod cdp_fake_tests;
+
+#[cfg(test)]
+#[path = "blob_gateway_tests.rs"]
+mod blob_gateway_tests;
+
+#[cfg(test)]
+#[path = "db_gateway_tests.rs"]
+mod db_gateway_tests;
+
+#[cfg(test)]
+#[path = "vector_predict_gateway_tests.rs"]
+mod vector_predict_gateway_tests;
+
+#[cfg(test)]
+#[path = "ffi_blob_tests.rs"]
+mod ffi_blob_tests;
+
+#[cfg(test)]
+#[path = "ws_gateway_tests.rs"]
+mod ws_gateway_tests;
+
+#[cfg(test)]
+#[path = "blob_meta_op_tests.rs"]
+mod blob_meta_op_tests;
+#[cfg(test)]
+#[path = "db_seq_gateway_tests.rs"]
+mod db_seq_gateway_tests;
+#[cfg(test)]
+#[path = "mgmt_gateway_tests.rs"]
+mod mgmt_gateway_tests;
+#[cfg(test)]
+#[path = "policy_guard_crypto_tests.rs"]
+mod policy_guard_crypto_tests;
+
+#[cfg(test)]
+#[path = "task_pool_lifecycle_tests.rs"]
+mod task_pool_lifecycle_tests;
+
+#[cfg(test)]
+#[path = "db_catalog_gateway_tests.rs"]
+mod db_catalog_gateway_tests;
+
+#[cfg(test)]
+#[path = "jobs_gateway_tests.rs"]
+mod jobs_gateway_tests;
+
+#[cfg(test)]
+#[path = "dbx_ops_extra_tests.rs"]
+mod dbx_ops_extra_tests;
+
+#[cfg(test)]
+#[path = "dbx_cov17_tests.rs"]
+mod dbx_cov17_tests;

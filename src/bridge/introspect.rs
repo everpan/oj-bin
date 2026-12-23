@@ -1262,3 +1262,7 @@ fn num_of_raw(v: &Value) -> f64 {
 #[cfg(test)]
 #[path = "introspect_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "introspect_cov8_tests.rs"]
+mod cov8;

@@ -478,3 +478,11 @@ pub async fn op_vector_progress(
             .unwrap_or(serde_json::Value::Null),
     )
 }
+
+#[cfg(test)]
+#[path = "vector_cov_tests.rs"]
+mod cov_tests;
+
+#[cfg(test)]
+#[path = "vector_cov7_tests.rs"]
+mod cov7;

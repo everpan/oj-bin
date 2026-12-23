@@ -729,3 +729,7 @@ mod task_driver_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+#[path = "mq_cov_tests.rs"]
+mod cov_tests;

@@ -635,3 +635,7 @@ pub(super) struct Build<'a> {
 
 use super::cond::*;
 use super::verb::*;
+
+#[cfg(test)]
+#[path = "query_types_cov_tests.rs"]
+mod cov_tests;

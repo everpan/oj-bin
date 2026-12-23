@@ -810,3 +810,7 @@ mod tests {
         unsafe { std::env::remove_var(k) };
     }
 }
+
+#[cfg(test)]
+#[path = "secret_extra_tests.rs"]
+mod extra_tests;

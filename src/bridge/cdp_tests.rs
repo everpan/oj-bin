@@ -165,7 +165,7 @@ fn payload_over_limit_display_frozen() {
 /// env / 候选覆写表串行守卫：find_chrome 读 CHROME_PATH env 与（cfg(test)）候选
 /// 覆写表，均为进程全局——并发用例（env 用例 / JS 通道腿 / 真腿 gate）互踩即 flake，
 /// 统一进本锁（每用例恰取一次，chrome_gate 不内取防重入死锁）。
-static ENV_LOCK: Mutex<()> = Mutex::new(());
+pub(crate) static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 /// 系统候选查找：CHROME_PATH env 优先且必须存在；不存在则回落候选表。
 #[test]

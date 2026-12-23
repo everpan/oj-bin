@@ -1449,3 +1449,15 @@ mod await_ffi_poll_tests;
 #[path = "ffi_adapter_tests.rs"]
 #[allow(clippy::await_holding_lock)]
 mod adapter_tests;
+
+#[cfg(test)]
+#[path = "ffi_cov_tests.rs"]
+mod cov_tests;
+
+#[cfg(test)]
+#[path = "ffi_cov2_tests.rs"]
+mod cov2_tests;
+
+#[cfg(test)]
+#[path = "ffi_cov3_tests.rs"]
+mod cov3_tests;

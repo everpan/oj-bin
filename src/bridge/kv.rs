@@ -654,3 +654,11 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "kv_defaults_cov_tests.rs"]
+mod defaults_cov_tests;
+
+#[cfg(test)]
+#[path = "kv_cov8_tests.rs"]
+mod cov8;

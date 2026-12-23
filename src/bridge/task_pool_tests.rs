@@ -98,7 +98,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 /// Bridge 测试工厂（带模块加载器；panic 注入/拒绝路径均不真正执行任务文件）。
-fn test_bridge(root: &std::path::Path) -> Arc<dyn Fn() -> Bridge + Send + Sync> {
+pub(crate) fn test_bridge(root: &std::path::Path) -> Arc<dyn Fn() -> Bridge + Send + Sync> {
     let root = root.to_path_buf();
     Arc::new(move || {
         Bridge::with_dbs_and_loader(

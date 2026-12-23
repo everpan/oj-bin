@@ -717,3 +717,7 @@ mod registry_tests;
 #[cfg(test)]
 #[path = "contract_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "contract_extra_tests.rs"]
+mod extra_tests;

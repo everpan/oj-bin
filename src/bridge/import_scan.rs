@@ -235,3 +235,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "iscan_cov7_tests.rs"]
+mod cov7;

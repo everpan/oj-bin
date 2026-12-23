@@ -339,3 +339,7 @@ pub fn op_nc_zlib(
 #[cfg(test)]
 #[path = "node_compat_tests.rs"]
 mod node_compat_tests;
+
+#[cfg(test)]
+#[path = "node_compat_cov_tests.rs"]
+mod cov_tests;

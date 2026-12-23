@@ -330,3 +330,11 @@ mod tests {
         set_relay(None);
     }
 }
+
+#[cfg(test)]
+#[path = "relay_cov_tests.rs"]
+mod cov_tests;
+
+#[cfg(test)]
+#[path = "relay_cov8_tests.rs"]
+mod cov8;

@@ -606,3 +606,7 @@ mod tests {
         assert!(matches!(err, CapsError::BadJson(_)), "{err:?}");
     }
 }
+
+#[cfg(test)]
+#[path = "dialect_caps_extra_tests.rs"]
+mod extra_tests;

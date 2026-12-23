@@ -563,3 +563,7 @@ pub(super) fn cond_expr_having(
         leaves,
     )
 }
+
+#[cfg(test)]
+#[path = "cond_extra_tests.rs"]
+mod extra_tests;

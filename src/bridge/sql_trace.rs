@@ -307,3 +307,7 @@ mod tests {
         assert!(e.get("retryable").is_none(), "成功事件不含 retryable：{e}");
     }
 }
+
+#[cfg(test)]
+#[path = "sqltrace_cov7_tests.rs"]
+mod cov7;

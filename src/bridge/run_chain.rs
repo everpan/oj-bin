@@ -879,3 +879,7 @@ impl Bridge {
         Ok(capture)
     }
 }
+
+#[cfg(test)]
+#[path = "rc_cov7_tests.rs"]
+mod cov7;
