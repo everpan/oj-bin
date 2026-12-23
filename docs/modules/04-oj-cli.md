@@ -37,6 +37,9 @@
     （S002 同表双声明 → Err）+ `ModuleCtx` map（键 = 模块目录绝对路径）；
     `gate == "auto"` 时逐模块 `schema::reconcile`（安全前向 DDL）；
 12. 种子重放 `seed::replay_all`（各模块 `seed.sql`，三方言，语句级 tracing 日志）；
+    **release（`!ts`）只重放 `manifests.yaml` 锁定的活跃版本目录**（走 `manifest::discover`），
+    冷启动空锁 / 坏锁 / 锁指向缺失或软链目录 → fail-closed（`active_modules(dir, false)`），
+    历史版本目录不进种子集合；dev 树维持首层宽松扫描；日志带 `version=`（dev 树为空串）；
 13. `fixtures=true`（仅 `oj test`）灌 `fixtures/*.sql`；
 14. 鉴权守卫来自 oj-auth 插件；`jwt` / `oidc` 原语配置注入 `Extras`；
 15. `bus`：`registries.bus.connect(&cfg.broker)`；
@@ -85,7 +88,9 @@
   仅指定其一 → 只启用对应功能（api 缺席 = 纯静态，占位缺失目录使模块扫描为空）。
 - `absolutize_cwd`：CLI `--app-path` 相对 CWD 绝对化（config 值相对 config_dir，
   由 `resolve_static_root` 处理）。
-- `is_release(dir)`（:105）：目录含 `manifests.yaml` → release。
+- `is_release(dir)`：目录含 `manifests.yaml` → release。`load_app_config` 的 `ts = !is_release(&dir)`
+  以 `-d/--module-root` **覆盖后的 `dir`** 判定模式（不看被覆盖前的 config 主挂载）；
+  `manifests.yaml` 整个文件缺失 = dev 树。
 - `assemble_blobs`（:144）：逐后端构造；`driver != local` 且无 blob 插件 → fail fast。
 - `connect_dbs`（:188）：经注册表按 scheme 认领，错误带库名。
 - `plugin_cfg`（:232）：cfg 三级回落 —— `plugins.<name>` 非空对象 → 轴适配器 → `{}`。
@@ -183,8 +188,10 @@ default 等于把迁移打在开发库上，与 `oj test --db`（`test_cmd.rs`�
 （`migrate_cmd.rs::run_migrate` → `seed::replay_modules`），不是回到 `App::from_config`。
 迁移全部成功后，在 `slim()` 产物 `s.modules`（含 `--module` 过滤）与 `s.target` 同一连接上
 紧接着重放各模块的 `seed.sql`，严格 migrate→seed、全量预扫 fail-closed 门禁、逐模块
-continue-and-collect；seed 失败使整条命令非零退出。冷启动的 `seed::replay_all`（`app.rs`
-`!reused` 门禁）保持独立、未改动。
+continue-and-collect；seed 失败使整条命令非零退出。模块集合来自 `slim()` 的
+`manifest::discover(&dir, ts, module_index)`——release 树只认活跃版本锁且与路由同口径
+fail-closed（空锁 / 坏锁 / 锁指向缺失或软链目录 → 出错且数据库零副作用）。冷启动的
+`seed::replay_all` 与之同源（同一 `discover` / `active_modules` 判据）。
 
 ## 8. Rust 集成测试（`oj/tests/`）
 

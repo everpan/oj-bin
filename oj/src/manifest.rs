@@ -110,7 +110,7 @@ impl JobSpec {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct Manifest {
     pub name: String,
     pub desc: String,
@@ -222,13 +222,108 @@ pub fn load_modules(
     Ok(out)
 }
 
-/// 模块发现（迁移门禁 / fixture / `oj migrate` 共用）：`index` 覆盖 `dir` 时按索引；
+/// release 活跃模块（锁 + 目录 + 已解析 manifest）的唯一真源：
+/// `discover`、路由构建、`openapi_cmd`、seed 重放共用这一份判定，
+/// 消除此前三处各写一份 `load_lock → 校验 → join → parse_one` 的语义分叉。
+#[derive(Debug, Clone)]
+pub struct ActiveModule {
+    pub name: String,
+    pub version: String,
+    pub dir: PathBuf,
+    pub manifest: Manifest,
+}
+
+/// 按 `manifests.yaml` 锁解析 release 活跃模块。空锁/缺锁 → `Err`（`allow_empty`
+/// 仅给热更复用路径，表示「卸载全部模块」）；锁键白名单、活跃目录存在、非软链、
+/// manifest.yaml 的 name/version 与锁一致全在这里一次性校验。
+pub fn active_modules(dir: &Path, allow_empty: bool) -> Result<Vec<ActiveModule>, String> {
+    let lock_path = dir.join("manifests.yaml");
+    let lock =
+        load_lock(&lock_path).map_err(|e| format!("release mode: {}: {e}", lock_path.display()))?;
+    if lock.is_empty() && !allow_empty {
+        return Err(format!(
+            "release mode: {} missing or empty — run `oj build` first",
+            lock_path.display()
+        ));
+    }
+    lock.into_iter()
+        .map(|(m, v)| {
+            validate_module(&m).map_err(|e| format!("manifests.yaml: {e}"))?;
+            validate_version(&v).map_err(|e| format!("manifests.yaml: {e}"))?;
+            let p = dir.join(format!("{m}-{v}"));
+            if !p.is_dir() {
+                return Err(format!(
+                    "release mode: lock points to missing version dir: {}（先 oj build）",
+                    p.display()
+                ));
+            }
+            // 活跃目录不得是软链：指向历史版本目录的 `<m>-<v>` 软链会绕过锁过滤，
+            // 在 seed 重放等路径上再把旧 seed 灌回库（部署侧禁止目录级软链）。
+            if p.symlink_metadata()
+                .is_ok_and(|md| md.file_type().is_symlink())
+            {
+                return Err(format!(
+                    "release mode: lock points to symlinked version dir: {}（活跃版本目录不得是软链）",
+                    p.display()
+                ));
+            }
+            let mf = p.join("manifest.yaml");
+            if !mf.is_file() {
+                return Err(format!(
+                    "release mode: {} missing — run `oj build {m}`",
+                    mf.display()
+                ));
+            }
+            let manifest = parse_one(&mf)?;
+            if manifest.name != m {
+                return Err(format!(
+                    "manifest name {:?} != module {m:?} (in {})",
+                    manifest.name,
+                    mf.display()
+                ));
+            }
+            if manifest.version != v {
+                return Err(format!(
+                    "manifest version {:?} != directory suffix {v:?} (in {}) — stale or hand-edited dist? run `oj build`",
+                    manifest.version,
+                    mf.display()
+                ));
+            }
+            Ok(ActiveModule {
+                name: m,
+                version: v,
+                dir: p,
+                manifest,
+            })
+        })
+        .collect()
+}
+
+/// 模块发现（迁移门禁 / fixture / `oj migrate` / seed 重放共用）：`index` 覆盖 `dir` 时按索引；
 /// 否则 dev（ts）= 首层子目录（load_modules 已保证 name==目录名）；release = 锁
 /// `dist/manifests.yaml` {m: v} → `<dir>/<m>-<v>/`。返回 (模块名, 模块目录)，按模块名排序。
+///
+/// release 分支经 [`active_modules`] 并以 `allow_empty = false` 解析：缺锁 / 空锁 /
+/// 坏锁 / 锁指向缺失或软链目录 / 白名单不合法 / manifest name·version 与锁不一致
+/// 一律 fail-closed（`oj migrate --with-seed`、`oj schema diff` 等冷启动入口共用同一道门）。
+///
+/// 注：「缺锁文件」与「空锁」的区分在调用方：`is_release` 以 `manifests.yaml` 存在性
+/// 定义 release（无 lock 文件 ⇒ dev 树），因此冷启动路径上真正会走到这里 fail-closed
+/// 的是空锁 `{}`、坏锁与非法锁条目（`discover(dir, false, ..)` 直接调用时缺锁同样报
+/// `missing or empty`）。
 pub fn discover(
     dir: &Path,
     ts: bool,
     index: Option<&ModuleIndex>,
+) -> Result<Vec<(String, PathBuf)>, String> {
+    discover_inner(dir, ts, index, false)
+}
+
+fn discover_inner(
+    dir: &Path,
+    ts: bool,
+    index: Option<&ModuleIndex>,
+    allow_empty_lock: bool,
 ) -> Result<Vec<(String, PathBuf)>, String> {
     if let Some(idx) = covers(index, dir) {
         return Ok(idx
@@ -250,19 +345,13 @@ pub fn discover(
         out.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(out)
     } else {
-        load_lock(&dir.join("manifests.yaml"))?
+        // 冷启动门（v0.2.9）：release 缺锁 / 空锁即 fail-closed，不复用热更的
+        // `allow_empty = true`（热更「卸载全部模块」分支走 `active_modules(dir, reusable)`，
+        // 见 `app/worker_init.rs` 的 `build_route_tables`）。
+        Ok(active_modules(dir, allow_empty_lock)?
             .into_iter()
-            .map(|(m, v)| {
-                let p = dir.join(format!("{m}-{v}"));
-                if !p.is_dir() {
-                    return Err(format!(
-                        "lock points to missing version dir: {}（先 oj build）",
-                        p.display()
-                    ));
-                }
-                Ok((m, p))
-            })
-            .collect()
+            .map(|m| (m.name, m.dir))
+            .collect())
     }
 }
 
@@ -477,5 +566,11 @@ mod tests {
         assert_eq!(ms.len(), 1);
         assert_eq!(ms[0].0, "order");
         assert!(ms[0].1.ends_with("order-0.1.0"));
+        // release 缺锁 / 空锁 → fail-closed（与 active_modules(false) 同口径）。
+        let empty = tmp("disc-empty");
+        std::fs::create_dir_all(empty.0.join("dist")).unwrap();
+        let e = discover(&empty.0.join("dist"), false, None).unwrap_err();
+        assert!(e.contains("missing or empty"), "{e}");
+        let _ = std::fs::remove_dir_all(&empty.0);
     }
 }

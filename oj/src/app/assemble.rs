@@ -400,18 +400,6 @@ pub(super) fn check_platform_squatting(
     Ok(())
 }
 
-/// release 路由构建的空锁门（v0.1.122 D3 / D7 决策）：冷启动空锁 = 忘跑
-/// `oj build`，fail-fast；热更复用路径空锁 = 合法「卸载全部模块」，放行。
-pub(super) fn release_route_lock_check(
-    lock: &std::collections::BTreeMap<String, String>,
-    reused: bool,
-) -> Result<(), String> {
-    if lock.is_empty() && !reused {
-        return Err("manifests.yaml missing or empty — run `oj build` first".into());
-    }
-    Ok(())
-}
-
 /// jwt / oidc 原语配置（装配第 14 步）。auth 与 OIDC 解耦：核心只留原语，端点在 JS；
 /// 装配期构造失败即 fail-fast。
 pub(super) fn build_jwt_and_oidc(cfg: &Config, config_dir: &Path) -> Result<JwtOidcCfg, String> {

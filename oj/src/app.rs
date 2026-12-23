@@ -18,7 +18,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::Request;
 use only_js::bridge::Bridge;
-use only_js::bridge::{EventBroker, PerGenAssembly, StableState};
+use only_js::bridge::{PerGenAssembly, StableState};
 use only_js::contract::InputContractRegistry;
 
 /// 进程内 HTTP 派发契约：测试运行时把 `Arc<App>` 注入 OpState，JS `client` 全局经
@@ -35,8 +35,6 @@ pub trait ClientTransport: Send + Sync + 'static {
 /// 共享运行时：装配产物 + 进程内 dispatch 句柄。
 pub struct App {
     router: Router,
-    #[allow(dead_code)]
-    bus: Arc<dyn EventBroker>,
     /// 与 actor 工厂共享同一组后端的 StableState，供测试运行时（bridge_ext）复用（修正 #2）。
     stable: Arc<StableState>,
     /// 后端装配产物（含所有后端连接池 + 插件 vtable）。热更时复用以避免重连（§5 ②）。

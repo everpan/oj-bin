@@ -508,6 +508,9 @@ mod blob_meta_op_tests;
 #[path = "db_seq_gateway_tests.rs"]
 mod db_seq_gateway_tests;
 #[cfg(test)]
+#[path = "ffi_pure_tests.rs"]
+mod ffi_pure_tests;
+#[cfg(test)]
 #[path = "mgmt_gateway_tests.rs"]
 mod mgmt_gateway_tests;
 #[cfg(test)]

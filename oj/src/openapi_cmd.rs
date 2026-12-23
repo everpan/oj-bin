@@ -82,19 +82,9 @@ pub fn discover_routes(
         }
         return Ok(t);
     }
-    // release：与 app.rs 的 release 分支同构，但收敛到本命令的纯发现职责。
-    let lock = crate::manifest::load_lock(&dir.join("manifests.yaml")).map_err(|e| {
-        format!(
-            "release mode: {}: {e}",
-            dir.join("manifests.yaml").display()
-        )
-    })?;
-    if lock.is_empty() {
-        return Err(format!(
-            "release mode: {} missing or empty — run `oj build` first",
-            dir.join("manifests.yaml").display()
-        ));
-    }
+    // release：与 app.rs / seed 共用 `active_modules` 唯一真源（含空锁门、白名单、
+    // 软链门禁与 manifest name/version 一致性校验）。
+    let active = crate::manifest::active_modules(dir, false)?;
     let make = {
         // 同 dev 分支：canonicalize 对齐 referrer 的 realpath 形态。
         let root = only_js::bridge::strip_verbatim(
@@ -118,25 +108,10 @@ pub fn discover_routes(
     let reader = serve::routes::bridge_default_reader(make);
     let mut entries = Vec::new();
     let b = base.trim_matches('/');
-    for (module, version) in &lock {
-        crate::manifest::validate_module(module).map_err(|e| format!("manifests.yaml: {e}"))?;
-        crate::manifest::validate_version(version).map_err(|e| format!("manifests.yaml: {e}"))?;
-        let mdir = dir.join(format!("{module}-{version}"));
-        let mf = mdir.join("manifest.yaml");
-        if !mf.is_file() {
-            return Err(format!(
-                "release mode: {} missing — run `oj build {module}`",
-                mf.display()
-            ));
-        }
-        let m = crate::manifest::parse_one(&mf)?;
-        if m.name != *module {
-            return Err(format!(
-                "manifest name {:?} != module {module:?} (in {})",
-                m.name,
-                mf.display()
-            ));
-        }
+    for am in &active {
+        let module = &am.name;
+        let version = &am.version;
+        let mdir = &am.dir;
         let rjs = mdir.join("routes.js");
         let v = reader(&rjs).map_err(|e| format!("load {}: {e}", rjs.display()))?;
         for e in serve::routes::entries_from_value(&v) {

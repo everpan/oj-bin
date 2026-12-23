@@ -20,6 +20,7 @@ pub mod mail;
 pub mod mq;
 pub mod path_util;
 pub mod sheet;
+pub mod strings;
 
 pub use auth::AuthGuardVtable;
 pub use blob::BlobBackendVtable;

@@ -25,7 +25,8 @@ db: default         # 可选：模块的 "default" 库重定向到该命名库
 | `load_lock`（:57） | `dist/manifests.yaml`（模块 → 锁定版本）。**缺失 = 空表（首次构建合法）；坏锁 = Err**（不得被当空表静默重置） |
 | `save_lock`（:67） | 原子写（tmp + rename）。⚠️ 多进程并发构建的读-改-写竞争不做锁（已知 ceiling） |
 | `load_modules`（:78） | 首层全部模块 + `name == 目录名` 校验 |
-| `discover`（:113） | dev = 首层子目录；release = 锁 `{m: v}` → `<dir>/<m>-<v>/`。返回按模块名排序 |
+| `active_modules(dir, allow_empty)` | release 活跃模块唯一真源：`load_lock` → 白名单校验 → 活跃目录存在且非软链 → `manifest.yaml` 的 name/version 与锁一致；空锁仅 `allow_empty=true`（热更复用）放行，冷启动 `false` 即 ``release mode: <lock> missing or empty — run oj build first`` |
+| `discover` | dev = 首层子目录；release = 经 `active_modules(dir, false)` 取锁 `{m: v}` → `<dir>/<m>-<v>/`（空锁/坏锁/缺目录/软链一律 Err，fail-closed）。返回按模块名排序 |
 
 ## 2. `schema.rs` —— 声明式表结构（§4.2 / D1=C）
 
@@ -65,6 +66,11 @@ db: default         # 可选：模块的 "default" 库重定向到该命名库
 ## 4. `seed.rs` —— 种子重放（spec P0）
 
 - 顺序：各模块（目录名排序）`seed.sql`；三方言 `default` 库（无 default 库 → warn 跳过）。
+- **release 只认活跃版本锁**：`module_roots(dir, ts, index)` release 分支走 `manifest::discover`
+  （历史版本目录不重放）；`replay_all` 在 `default=None` 早退前先 `active_modules(dir, false)?`
+  （`!ts && !allow_empty_lock`），与路由 / `oj migrate --with-seed` 同口径 fail-closed
+  （`allow_empty_lock` 仅热更复用路径为 `true`，生产冷启动恒 `false`）。dev 树维持首层扫描。
+  成功日志 `seed ok module= version= file（相对 dir） dialect= stmts=`。
 - 语义：幂等 SQL、`;` 朴素切分（语句内不得含分号字面量）；幂等写法以 sqlite 惯用法
   `INSERT OR IGNORE` 为源，`translate_insert` 按方言改写（mysql → `INSERT IGNORE`、
   pg → 句尾 `ON CONFLICT DO NOTHING`；`OR REPLACE` 等其他形态不翻译）。

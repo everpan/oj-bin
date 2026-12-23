@@ -6332,3 +6332,29 @@ const token = jwt.sign({ sub: user.id, roles: user.roles, ttl_secs: 7200 });
 看到这条文案 = token 签发侧没带 roles（而不是账号权限问题）；读端点（GET doc/workers）
 不受影响。角色撤销即时性 = access TTL；更细的动态判权在业务 handler 内自行查库。
 
+
+## 场景 96：release 启动只重放活跃版本 seed——升级/重装权限不回弹（v0.2.9）
+
+问题：`dist/api` 保留多个历史版本目录时，旧版 `seed.sql` 会在每次冷启动/升级后被重放，
+把已清理的旧角色权限重新写回（且旧目录名字典序可能排在活跃版本之后）。
+
+```sh
+# 1) 看活跃锁与目录
+cat dist/api/manifests.yaml           # 例如 wiz-pm: 0.6.283
+ls -1d dist/api/wiz-pm-*              # 可能还含 wiz-pm-0.6.55 等历史目录
+
+# 2) 停服 → 备份 dist/api、manifests.yaml 与数据库 → oj build 刷新锁 → 移出非锁历史目录
+mkdir -p ../wiz-pm-rollback
+mv dist/api/wiz-pm-0.6.55 ../wiz-pm-rollback/   # 保留供回滚，不得留在 API 根
+
+# 3) 重启后核对落盘日志：每条 seed ok 的 version 都等于 manifests.yaml 锁版本
+grep 'seed ok' logs/*.log             # seed ok module=wiz-pm version=0.6.283 file=wiz-pm-0.6.283/seed.sql ...
+```
+
+要点（v0.2.9 起）：
+- release 启动与 `oj migrate --with-seed` 都只按 `manifests.yaml` 活跃版本锁重放 seed，
+  历史版本目录残留不会再触发旧 seed；dev(TS) 树无锁，仍按首层模块目录扫描。
+- 空锁 `{}` / 坏锁 / 锁指向缺失或软链的版本目录 → fail-closed（退出码 1，错误文案形如
+  ``release mode: <dir>/manifests.yaml missing or empty — run oj build first``），不回退扫
+  历史；热更复用空锁放行；dev 树无 `manifests.yaml` 仍按首层模块目录扫描（日志 `version=""`）。
+- 活跃版本目录不得是软链；回滚时还原旧锁与旧 oj 二进制，数据库权限需靠 DB 备份恢复。

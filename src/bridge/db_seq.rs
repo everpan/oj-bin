@@ -161,22 +161,25 @@ pub async fn next_seq_value(da: &dyn DataAccessor, seq: &str) -> Result<i64, Str
         ));
     }
     ensure_seq_table(da).await?;
-    let rows = if da.dialect() == Dialect::MySql {
+    // seq_next 内部已 pick_v 解包出 v 的值；MySQL 分支不可再包 vec 调一次 pick_v
+    //（否则对数值 .get("v") 恒为 None，MySQL 下取 fencing token 必报 no value returned）。
+    let v = if da.dialect() == Dialect::MySql {
         let mut s = da
             .begin()
             .await
             .map_err(|e| format!("nextSeq begin: {e}"))?;
-        let row = seq_next(&mut *s, Dialect::MySql, seq).await?;
+        let v = seq_next(&mut *s, Dialect::MySql, seq).await?;
         s.commit()
             .await
             .map_err(|e| format!("nextSeq commit: {e}"))?;
-        vec![row]
+        v
     } else {
-        da.query_with_params(insert_sql(da.dialect()), &[Value::String(seq.to_string())])
+        let rows = da
+            .query_with_params(insert_sql(da.dialect()), &[Value::String(seq.to_string())])
             .await
-            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        pick_v(rows)?
     };
-    let v = pick_v(rows)?;
     match v {
         Value::Number(n) => n
             .as_i64()

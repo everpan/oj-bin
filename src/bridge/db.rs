@@ -37,14 +37,13 @@ pub enum Dialect {
     Postgres,
 }
 
-/// DSN 前缀 → 方言。未知前缀归 Sqlite（非法 DSN 由装配层 fail-fast）。
+/// DSN 前缀 → 方言。唯一真源为 `oj_plugin_ffi::strings::dsn_dialect`
+/// （宿主与 mysql/postgres 插件共用）；未知前缀归 Sqlite（非法 DSN 由装配层 fail-fast）。
 pub fn dialect_of(dsn: &str) -> Dialect {
-    if dsn.starts_with("mysql://") {
-        Dialect::MySql
-    } else if dsn.starts_with("postgres://") || dsn.starts_with("postgresql://") {
-        Dialect::Postgres
-    } else {
-        Dialect::Sqlite
+    match oj_plugin_ffi::strings::dsn_dialect(dsn) {
+        "mysql" => Dialect::MySql,
+        "postgres" => Dialect::Postgres,
+        _ => Dialect::Sqlite,
     }
 }
 
@@ -822,3 +821,11 @@ pub fn op_db_describe(
 #[cfg(test)]
 #[path = "db_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "db_defaults_cov_tests.rs"]
+mod defaults_cov_tests;
+
+#[cfg(test)]
+#[path = "db_norm_cov7_tests.rs"]
+mod cov7;

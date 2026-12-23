@@ -269,29 +269,9 @@ impl Default for Pipeline {
 /// - `**`：匹配**零个或多个**段 —— `/public/**` 命中 `/public`、`/public/a`、
 ///   `/public/a/b`；中段 `*` 可写 `/public/anchor/*/states`。
 ///
-/// 与 `plugins/oj-auth` 的 `is_anonymous` 是**同一语义的两份实现**（插件不能依赖 server
-/// crate，两处各自持有，注释互指）——改任一侧都必须同步另一侧与两侧的单测矩阵。
-pub fn path_matches(list: &[String], path: &str) -> bool {
-    let seg = split_segments(path);
-    list.iter()
-        .any(|p| segments_match(&split_segments(p), &seg))
-}
-
-/// 路径 → 段（去空段与尾斜杠；`"/a/b/"` → `["a","b"]`）。
-fn split_segments(path: &str) -> Vec<&str> {
-    path.split('/').filter(|s| !s.is_empty()).collect()
-}
-
-/// 段序列匹配（`*` 单段 / `**` 跨段；`**` 用回溯试 0..=n 段）。
-fn segments_match(pat: &[&str], seg: &[&str]) -> bool {
-    match (pat.first(), seg.first()) {
-        (None, None) => true,
-        (None, Some(_)) => false,
-        (Some(p), _) if *p == "**" => (0..=seg.len()).any(|k| segments_match(&pat[1..], &seg[k..])),
-        (Some(_), None) => false,
-        (Some(p), Some(s)) => (*p == *s || *p == "*") && segments_match(&pat[1..], &seg[1..]),
-    }
-}
+/// 与 `plugins/oj-auth` 的 `is_anonymous` 共用 `oj_plugin_ffi::strings::path_matches`
+/// 唯一实现（插件不能依赖 serve crate，故下沉到两侧共有的 FFI crate）。
+pub use oj_plugin_ffi::strings::path_matches;
 
 /// 构造 axum 应用：catch-all fallback（`All("/*")` 语义）。
 /// `mounts` 按前缀长度降序（同长字符串升序）重排后入 state；每个 api 挂载注册

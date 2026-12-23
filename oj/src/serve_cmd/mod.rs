@@ -464,10 +464,10 @@ pub fn load_app_config(
                 d,
             );
             match cfg.mounts.iter().position(|m| m.api.is_some()) {
-                Some(i) => cfg.mounts[i].api = Some(p),
+                Some(i) => cfg.mounts[i].api = Some(p.clone()),
                 None => cfg.mounts.push(config::MountConf {
                     prefix: base_override.unwrap_or(DEFAULT_API_PREFIX).to_string(),
-                    api: Some(p),
+                    api: Some(p.clone()),
                     web: None,
                     spa: None,
                     headers: Default::default(),
@@ -475,7 +475,7 @@ pub fn load_app_config(
                     ..Default::default()
                 }),
             }
-            PathBuf::from(d)
+            PathBuf::from(p)
         }
         None => match &primary {
             Some((d, _, _)) => d.clone(),
@@ -524,6 +524,10 @@ pub fn load_app_config(
             .map(|(_, _, p)| p.clone())
             .unwrap_or_else(|| DEFAULT_API_PREFIX.to_string()),
     };
+    // 模式判定一律看 `dir` 自身（-d/--module-root 覆盖后的目录），不看被覆盖前的
+    // config 主挂载：否则 `-d dist` 指向缺锁的 release 产物树时会被当成 dev 树全扫
+    // 首层目录（v0.2.9 fail-closed 门就绕过了）。`dir` 是绝对化路径；`is_release`
+    // 只探测 `manifests.yaml` 存在性，与绝对/相对无关。
     let ts = !is_release(&dir);
     // --module-root：递归发现模块索引（模块名取 manifest.yaml 的 name，目录名不参与身份）。
     // 产物树（release）没有「模块根」概念——静默忽略会让下游以为生效了，故 fail-fast。

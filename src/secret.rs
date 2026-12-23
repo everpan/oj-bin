@@ -400,32 +400,7 @@ pub fn parse_public_key(pem: &str) -> Result<PubKey, String> {
 /// 非 URL 形态（裸密码、token）整串替换；不带 `@` 的 URL 说明里面没有凭据，原样返回
 /// （`sqlite://path` 这类路径不是秘密）。
 pub fn redact(s: &str) -> String {
-    let masked = match s.split_once("://") {
-        Some((scheme, after_scheme)) => match after_scheme.find('@') {
-            Some(at) => format!("{scheme}://***@{}", &after_scheme[at + 1..]),
-            None => s.to_string(),
-        },
-        None => return "***".into(),
-    };
-    // URL query 中仍可能携带 password/token 等参数（日志二次脱敏兜底）。
-    let Some((base, query)) = masked.split_once('?') else {
-        return masked;
-    };
-    let redacted_q: Vec<String> = query
-        .split('&')
-        .map(|kv| match kv.split_once('=') {
-            Some((k, _)) if is_sensitive_query_key(k) => format!("{k}=***"),
-            _ => kv.to_string(),
-        })
-        .collect();
-    format!("{base}?{}", redacted_q.join("&"))
-}
-
-fn is_sensitive_query_key(k: &str) -> bool {
-    matches!(
-        k.to_ascii_lowercase().as_str(),
-        "password" | "passwd" | "pwd" | "secret" | "token" | "access_token" | "api_key" | "apikey"
-    )
+    oj_plugin_ffi::strings::redact_url(s)
 }
 
 /// 系统随机数：`getrandom`（已在依赖里）填充缓冲区。用于 X25519 密钥种子与 GCM nonce。
@@ -485,7 +460,7 @@ mod tests {
     }
 
     /// 摸 env 的用例（`load_private_key` 会读 `OJ_SECRET_KEY*`）共用一把串行锁。
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(super) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// 运行期密钥装配：私钥推导公钥（零新增配置）＞显式 public_key_path＞皆缺 = None。
     #[test]

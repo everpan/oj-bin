@@ -270,7 +270,6 @@ impl App {
 
         Ok(App {
             router,
-            bus: stable.bus.clone(),
             stable,
             backend,
             base,
@@ -335,8 +334,9 @@ async fn run_migrate_and_seed(
     // 种子重放（P0）：各 api 树的模块 seed.sql（§8-1）。热更复用时不重放
     // （种子是一次性初始化，重载不应再灌库，§5 ②）。
     if !reused && worker_index == 0 {
-        for (tdir, _) in trees {
-            crate::seed::replay_all(stable.dbs.get(db_key), tdir, module_index).await?;
+        for (tdir, tts) in trees {
+            crate::seed::replay_all(stable.dbs.get(db_key), tdir, *tts, module_index, false)
+                .await?;
         }
         eprintln!("oj: startup: seed replay {:?}", t_asm.elapsed());
     }
@@ -381,54 +381,15 @@ fn build_route_tables<MB: Fn() -> Bridge + Send + Sync + Clone + 'static>(
                 routes::bridge_introspector(make_bridge.clone()),
             )
         } else {
-            let lock = manifest::load_lock(&mdir.join("manifests.yaml")).map_err(|e| {
-                format!(
-                    "release mode: {}: {e}",
-                    mdir.join("manifests.yaml").display()
-                )
-            })?;
-            if lock.is_empty() {
-                // 空锁门（v0.1.122 D3）：冷启动拒绝、复用路径（卸载全部）放行。
-                release_route_lock_check(&lock, reused).map_err(|e| {
-                    format!(
-                        "release mode: {}: {e}",
-                        mdir.join("manifests.yaml").display()
-                    )
-                })?;
-            }
+            // 空锁门（v0.1.122 D3）与活跃版本校验统一在 manifest::active_modules。
             let reader = routes::bridge_default_reader(make_bridge.clone());
             let mut entries = Vec::new();
             let b = prefix.trim_matches('/');
-            for (module, version) in &lock {
-                manifest::validate_module(module).map_err(|e| format!("manifests.yaml: {e}"))?;
-                manifest::validate_version(version).map_err(|e| format!("manifests.yaml: {e}"))?;
-                let mdir = mdir.join(format!("{module}-{version}"));
-                let mf = mdir.join("manifest.yaml");
-                if !mf.is_file() {
-                    return Err(format!(
-                        "release mode: {} missing — run `oj build {module}`",
-                        mf.display()
-                    ));
-                }
-                let m = manifest::parse_one(&mf)?;
-                if m.name != *module {
-                    return Err(format!(
-                        "manifest name {:?} != module {module:?} (in {})",
-                        m.name,
-                        mf.display()
-                    ));
-                }
-                // version 一致性（http.module.version 的正确性前提）：manifest 的
-                // version 必须等于目录后缀 <module>-<version>。错位/手改的 dist
-                // manifest 会让 http.module.version 与真实加载版本静默不符——
-                // 正是该注入要防的误判源，与 name 校验同款 fail-fast。
-                if m.version != *version {
-                    return Err(format!(
-                        "manifest version {:?} != directory suffix {version:?} (in {}) — stale or hand-edited dist? run `oj build`",
-                        m.version,
-                        mf.display()
-                    ));
-                }
+            for am in manifest::active_modules(mdir, reused)? {
+                let module = &am.name;
+                let version = &am.version;
+                let mdir = &am.dir;
+                let m = &am.manifest;
                 eprintln!("module {} v{} — {}", m.name, m.version, m.desc);
                 let rjs = mdir.join("routes.js");
                 let v = reader(&rjs)

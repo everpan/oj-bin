@@ -56,25 +56,11 @@ fn sqlx_category(e: &sqlx::Error) -> (&'static str, bool, &'static str) {
             | ErrorKind::ExclusionViolation => ("constraint", false, "keep"),
             // sqlx 的 kind 只覆盖常见几类；其余按 SQLSTATE 前两位分类（标准五字符码，
             // MySQL 同样给出 SQLSTATE）——否则 syntax/timeout/capacity/cancelled 永远没有生产者。
-            _ => sqlstate_class(db.code().as_deref()).unwrap_or(("internal", false, "keep")),
+            _ => oj_plugin_ffi::strings::sqlstate_class(db.code().as_deref())
+                .unwrap_or(("internal", false, "keep")),
         },
         _ => ("internal", false, "keep"),
     }
-}
-
-/// SQLSTATE 类别 → (category, retryable, session_disposition)。
-/// 只认标准类（MySQL 与 PG 共用）；未知类返回 None → 调用方落 internal（禁止猜）。
-pub(crate) fn sqlstate_class(code: Option<&str>) -> Option<(&'static str, bool, &'static str)> {
-    let class = code?.get(..2)?;
-    Some(match class {
-        "08" => ("connection", true, "close"),
-        "23" => ("constraint", false, "keep"),
-        "40" => ("timeout", true, "keep"),
-        "42" => ("syntax", false, "keep"),
-        "53" => ("capacity", true, "keep"),
-        "57" => ("cancelled", false, "keep"),
-        _ => return None,
-    })
 }
 
 fn sqlx_vendor_code(e: &sqlx::Error) -> serde_json::Value {
@@ -117,12 +103,10 @@ fn map_sqlx_err(op: &str, e: &sqlx::Error) -> String {
 
 /// DSN 前缀 → 方言（本插件只接 mysql；dialect 上送 host 选 sea-query builder）。
 fn dialect_of(dsn: &str) -> Dialect {
-    if dsn.starts_with("mysql://") {
-        Dialect::MySql
-    } else if dsn.starts_with("postgres://") || dsn.starts_with("postgresql://") {
-        Dialect::Postgres
-    } else {
-        Dialect::Sqlite
+    match oj_plugin_ffi::strings::dsn_dialect(dsn) {
+        "mysql" => Dialect::MySql,
+        "postgres" => Dialect::Postgres,
+        _ => Dialect::Sqlite,
     }
 }
 

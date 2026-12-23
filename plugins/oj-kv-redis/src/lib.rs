@@ -67,25 +67,10 @@ struct RedisKV {
     conn: redis::aio::ConnectionManager,
 }
 
-/// URL 脱敏（与宿主 `only_js::secret::redact` 同口径）：`scheme://` 与 `@` 之间的
-/// 凭据段换 `***`，host/库名保留。插件不能依赖宿主库（只依赖 oj-plugin-ffi），故本地
-/// 复制——**口径必须保持一致**，否则一处脱敏另一处漏。
-///
+/// URL 脱敏复用 `oj_plugin_ffi::strings::redact_url`（与宿主 `only_js::secret::redact` 同口径）。
 /// 必须脱敏的原因：Err 串回宿主后会经终端镜像落 `logs/`（`serve::logging`），
 /// 而 redis URL 里的密码正是 config 中被 `ENC[...]` 密封的那个值。
-fn redact_url(s: &str) -> String {
-    let Some(rest) = s.split_once("://").map(|(_, r)| r) else {
-        return "***".into();
-    };
-    match rest.find('@') {
-        Some(at) => format!(
-            "{}://***@{}",
-            &s[..s.len() - rest.len() - 3],
-            &rest[at + 1..]
-        ),
-        None => s.to_string(),
-    }
-}
+use oj_plugin_ffi::strings::redact_url;
 
 impl RedisKV {
     /// 连接失败/认证失败 → Err（装配 fail-fast；先单次连接探活——ConnectionManager

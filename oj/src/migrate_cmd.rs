@@ -155,42 +155,7 @@ fn bind_groups(
 /// 也一并抹——对齐根 crate `secret::redact` 的语义并扩展到自由文本）；无
 /// `user@host` 权威段的 URL 原样保留；无 DSN 的消息逐字节原样返回。
 pub(crate) fn sanitize_dsn(msg: &str) -> String {
-    let mut out = String::with_capacity(msg.len());
-    let mut rest = msg;
-    while let Some(pos) = rest.find("://") {
-        // 回溯 scheme 词（[A-Za-z0-9+.-]+）——逐 char 回退，UTF-8 边界安全。
-        let scheme_start = rest[..pos]
-            .char_indices()
-            .rev()
-            .take_while(|(_, c)| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-            .map(|(i, _)| i)
-            .last()
-            .unwrap_or(pos);
-        let auth_start = pos + 3;
-        if scheme_start == pos {
-            // "://" 前无 scheme 词（如 "see ://x"）——原样放行，防误伤。
-            out.push_str(&rest[..auth_start]);
-            rest = &rest[auth_start..];
-            continue;
-        }
-        // 权威段 = "://" 后到 '/' / '?' / '#' / 空白 / 引号 / 行尾。
-        let tail = &rest[auth_start..];
-        let auth_len = tail
-            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '\'' | '"'))
-            .unwrap_or(tail.len());
-        let authority = &tail[..auth_len];
-        match authority.rfind('@') {
-            Some(at) => {
-                out.push_str(&rest[..auth_start]);
-                out.push_str("***");
-                out.push_str(&authority[at..]);
-            }
-            None => out.push_str(&rest[..auth_start + auth_len]),
-        }
-        rest = &tail[auth_len..];
-    }
-    out.push_str(rest);
-    out
+    oj_plugin_ffi::strings::redact_text(msg)
 }
 
 /// 单模块迁移 + schema.yaml 安全前向收敛（§D1：reconcile 只进 apply 路径）。

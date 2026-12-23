@@ -4498,7 +4498,7 @@ dependencies = [
 
 [[package]]
 name = "oj"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "async-trait",
  "axum",
@@ -6463,6 +6463,7 @@ dependencies = [
  "matchit",
  "multer",
  "notify",
+ "oj-plugin-ffi",
  "only-js",
  "percent-encoding",
  "reqwest 0.13.1",

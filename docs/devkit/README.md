@@ -791,3 +791,14 @@ v0.1.52 为评审修复版（无新 API）：`ws.broadcast` 收二进制（与 `
 > `setViewport(opts?)` 两原语（`api-manual.md` §6 六原语 + 256MiB 体积闸与截图报错文案、
 > `sample/global.d.ts` 类型、`scenarios.md` 场景 90 骨架、`SKILL.md` 体积闸与暂存陷阱）；
 > 修复 `xlsx-sidecar` 解析 8 字节非 ASCII hex 颜色时的 UTF-8 字符边界切片 panic。
+
+> v0.2.9 同步记录：修复 release 冷启动 seed 重放忽略 `manifests.yaml` 活跃版本锁
+> （历史版本目录旧 seed 导致权限回弹）；`api-manual.md` §3 seed 节与 §13 限制表补
+> 活跃版本锁 / fail-closed / 日志 `version=` 字段（dev 树 `version=""`），`SKILL.md` 陷阱速查
+> 补升级前置处置与 `oj migrate --with-seed` / `oj schema diff` fail-closed 行（release 空锁/坏锁/
+> 锁指向缺失或软链目录迁移前即拒、`-d dist` 按 `dist/manifests.yaml` 判定 mode），`scenarios.md`
+> 场景 96 补升级/重装权限稳定性配方；`plugins/oj-db-mysql.md` / `oj-db-postgres.md` / `jdbc.md`
+> 补 SQLState class 表共用真源（`0A`→unsupported 对 mysql/pg 为 v0.2.9 行为超集）；另修复
+> `bootstrap.js` 漏导入 4 个已注册 ws op 导致 `ws.broadcast` 二进制臂与 `ws.roomStateSet/Get/Del`
+> 抛 `ReferenceError`（文档契约本就承诺可用，此次恢复实现与文档一致）；另修复 MySQL 下
+> `db_seq::next_seq_value` 二次解包导致 `job_lease` fencing token 取号恒失败。

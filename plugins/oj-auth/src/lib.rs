@@ -104,11 +104,7 @@ impl Guard {
     /// 任意深度）/ `**` 跨段（≥0 段）。旧版尾 `*` 是 `starts_with` 任意深度，与自身注释
     /// 和文档矛盾 —— 收紧后深路径请显式写 `/x/**`（迁移提示见 CHANGELOG v0.1.20）。
     fn is_anonymous(&self, path: &str) -> bool {
-        let seg: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-        self.anon.iter().any(|p| {
-            let pat: Vec<&str> = p.split('/').filter(|s| !s.is_empty()).collect();
-            segments_match(&pat, &seg)
-        })
+        oj_plugin_ffi::strings::path_matches(&self.anon, path)
     }
 
     /// 验签 + exp（leeway 0）；null = 匿名放行；对象 = {"id","roles","claims"}。
@@ -258,19 +254,6 @@ fn init(host: RArc<HostContext>, cfg: RString) -> RResult<PluginDescriptor, RStr
             "auth 轴守卫 cdylib 插件：JWT 验签 + 匿名路径匹配（迁自 server/auth.rs）",
         ),
     })
-}
-
-/// 段序列匹配（`*` 恰好一段 / `**` 跨段 ≥0 段；与 server 侧 `segments_match` 同形）。
-///
-/// `**` 用回溯试 0..=n 段：模式与路径都很短（路径段数 < 20），开销可忽略。
-fn segments_match(pat: &[&str], seg: &[&str]) -> bool {
-    match (pat.first(), seg.first()) {
-        (None, None) => true,
-        (None, Some(_)) => false,
-        (Some(p), _) if *p == "**" => (0..=seg.len()).any(|k| segments_match(&pat[1..], &seg[k..])),
-        (Some(_), None) => false,
-        (Some(p), Some(s)) => (*p == *s || *p == "*") && segments_match(&pat[1..], &seg[1..]),
-    }
 }
 
 oj_plugin_ffi::oj_plugin_entry!(init, auth => &VTABLE);

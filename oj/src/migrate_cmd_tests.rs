@@ -1144,6 +1144,147 @@ async fn with_seed_replays_after_migrate_and_is_idempotent() {
     let _ = std::fs::remove_dir_all(&t);
 }
 
+/// release 冷启动 `--with-seed` 门禁（v0.2.9）：空锁 / 坏锁 / 锁指向缺失版本目录 →
+/// 与路由同口径 fail-closed（review finding #1：此前 migrate/fixture/schema diff 走
+/// `discover` 的 release 分支 `active_modules(dir, true)` 会放行空锁，等于回退全扫
+/// 历史版本目录），`slim` 在迁移前即报错且数据库零副作用。
+///
+/// 注：`manifests.yaml` 整个文件缺失的目录按 `is_release` 定义就是 dev 树（不是 release），
+/// 不在本门禁范围内。
+#[tokio::test(flavor = "current_thread")]
+async fn with_seed_release_empty_or_bad_lock_fails_closed() {
+    for case in ["empty-lock", "bad-lock", "missing-version-dir"] {
+        let t = project(&format!("wseed-lock-{case}"));
+        // 历史版本目录带 seed（若门没关，它会被当活跃模块灌入）。
+        let old = t.join("dist/m");
+        std::fs::create_dir_all(old.join("migrations")).unwrap();
+        std::fs::write(
+            old.join("manifest.yaml"),
+            "name: m\ndesc: d\nversion: 0.1.0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            old.join("migrations/0001__init.sql"),
+            "CREATE TABLE g (id INTEGER PRIMARY KEY);",
+        )
+        .unwrap();
+        std::fs::write(
+            old.join("seed.sql"),
+            "INSERT OR IGNORE INTO g (id) VALUES (1);",
+        )
+        .unwrap();
+        if case == "empty-lock" {
+            std::fs::write(t.join("dist/manifests.yaml"), "{}\n").unwrap();
+        }
+        if case == "bad-lock" {
+            std::fs::write(t.join("dist/manifests.yaml"), "- broken: [\n").unwrap();
+        }
+        if case == "missing-version-dir" {
+            std::fs::write(t.join("dist/manifests.yaml"), "m: 0.1.0\n").unwrap();
+        }
+        if case == "missing-version-dir" {
+            std::fs::remove_dir_all(old).unwrap();
+        }
+        let e = run_migrate(&MigrateArgs {
+            site: None,
+            config: Some(cfg(&t)),
+            dir: Some(t.join("dist").display().to_string()),
+            module_root: None,
+            baseline: false,
+            with_seed: true,
+            module: None,
+            db: None,
+            format: Some("json".into()),
+        })
+        .await
+        .unwrap_err();
+        let ok = match case {
+            "empty-lock" => e.contains("missing or empty") && e.contains("oj build"),
+            "bad-lock" => e.contains("parse"),
+            "missing-version-dir" => e.contains("missing version dir"),
+            _ => unreachable!(),
+        };
+        assert!(ok, "{case}: 须按失败类别点名原因：{e}");
+        // 零副作用：迁移表与 seed 行都不得落库。
+        assert!(!has_table(&t, "g").await, "{case}: 不得建表");
+        assert!(
+            !has_table(&t, "_oj_migrations").await,
+            "{case}: 不得写迁移账本"
+        );
+        let _ = std::fs::remove_dir_all(&t);
+    }
+}
+
+/// release `--with-seed` 只重放活跃锁版本目录的 seed（v0.2.9）：历史版本目录残留
+/// 不参与迁移，也不灌旧 seed；锁版本目录的 seed 正常落库。
+#[tokio::test(flavor = "current_thread")]
+async fn with_seed_release_replays_only_active_version_half() {
+    let t = project("wseed-dist-active");
+    dist_tree(
+        &t,
+        &[(
+            "modA",
+            "1.0.0",
+            &[("0001__a.sql", "CREATE TABLE g (id INTEGER PRIMARY KEY);")],
+        )],
+    );
+    let active = t.join("dist/modA-1.0.0");
+    std::fs::write(
+        active.join("seed.sql"),
+        "INSERT OR IGNORE INTO g (id) VALUES (1);",
+    )
+    .unwrap();
+    // 历史版本目录：旧 seed 落在同一张表（若被误扫会多出一行）。
+    let old = t.join("dist/modA-0.9.0");
+    std::fs::create_dir_all(old.join("migrations")).unwrap();
+    std::fs::write(
+        old.join("manifest.yaml"),
+        "name: modA\ndesc: d\nversion: 0.9.0\n",
+    )
+    .unwrap();
+    std::fs::write(
+        old.join("migrations/0001__old.sql"),
+        "CREATE TABLE old_t (x);",
+    )
+    .unwrap();
+    std::fs::write(
+        old.join("seed.sql"),
+        "INSERT OR IGNORE INTO g (id) VALUES (99);",
+    )
+    .unwrap();
+    run_migrate(&MigrateArgs {
+        site: None,
+        config: Some(cfg(&t)),
+        dir: Some(t.join("dist").display().to_string()),
+        module_root: None,
+        baseline: false,
+        with_seed: true,
+        module: None,
+        db: None,
+        format: Some("json".into()),
+    })
+    .await
+    .unwrap();
+    let acc = connect_db(&t.join("db.sqlite")).await;
+    let ids: Vec<i64> = acc
+        .query("select id from g order by id")
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(ids, vec![1], "只有活跃版本 seed 生效：{ids:?}");
+    assert_eq!(
+        ledger_modules_in(&t.join("db.sqlite")).await,
+        vec!["modA".to_string()]
+    );
+    assert!(
+        !has_table_in(&t.join("db.sqlite"), "old_t").await,
+        "历史版本目录的迁移不得执行"
+    );
+    let _ = std::fs::remove_dir_all(&t);
+}
+
 /// 门禁击穿（§9 #7）：seed 含 DDL → 整条命令非零退出、全量预扫零副作用；
 /// 迁移本身不受影响（迁移门禁先于 seed）。
 #[tokio::test(flavor = "current_thread")]

@@ -150,18 +150,35 @@ pub struct Collected {
     pub misnamed: Vec<(String, String, PathBuf)>,
 }
 
-/// 模块根清单：`index` 覆盖 `dir` 时按索引（模块根可不在首层），否则首层子目录。
-/// 复用 `manifest::discover` 的集合判定，不另扫一套。
-fn module_roots(dir: &Path, index: Option<&ModuleIndex>) -> Vec<(String, PathBuf)> {
-    if let Some(idx) = index {
-        return idx
-            .modules
-            .iter()
-            .map(|(name, e)| (name.clone(), e.root.clone()))
-            .collect();
+/// 模块根清单：
+/// - release（`!ts`）：走 `manifest::discover`，只认 `manifests.yaml` 活跃版本锁
+///   或 `covers()` 命中的索引模块；历史版本目录一律不进种子集合。
+/// - dev（`ts`）：首层子目录宽松扫描（dev 树本无版本目录，`load_modules` 的
+///   `manifest.yaml` 强校验仅属构建期/迁移，不施加于 dev 种子扫描）。
+fn module_roots(
+    dir: &Path,
+    ts: bool,
+    index: Option<&ModuleIndex>,
+    allow_empty_lock: bool,
+) -> Result<Vec<(String, PathBuf)>, String> {
+    if !ts {
+        if allow_empty_lock {
+            if let Some(idx) = crate::manifest::covers(index, dir) {
+                return Ok(idx
+                    .modules
+                    .iter()
+                    .map(|(n, e)| (n.clone(), e.root.clone()))
+                    .collect());
+            }
+            return Ok(crate::manifest::active_modules(dir, true)?
+                .into_iter()
+                .map(|m| (m.name, m.dir))
+                .collect());
+        }
+        return crate::manifest::discover(dir, false, index);
     }
     let Ok(rd) = std::fs::read_dir(dir) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut dirs: Vec<PathBuf> = rd
         .flatten()
@@ -169,31 +186,54 @@ fn module_roots(dir: &Path, index: Option<&ModuleIndex>) -> Vec<(String, PathBuf
         .filter(|p| p.is_dir())
         .collect();
     dirs.sort();
-    dirs.into_iter()
+    Ok(dirs
+        .into_iter()
         .map(|d| (d.file_name().unwrap().to_string_lossy().into_owned(), d))
-        .collect()
+        .collect())
 }
 
 /// 是否存在**任何** seed 候选（用于「无 default 库」的告警判定：零 seed 的工程
 /// 不该因为没配库而每次启动都刷一条 warn）。
-fn any_seed(dir: &Path, index: Option<&ModuleIndex>) -> bool {
-    module_roots(dir, index).iter().any(|(_, root)| {
-        let set = scan(root);
-        !set.candidates.is_empty() || !set.misnamed.is_empty()
-    })
+fn any_seed(
+    dir: &Path,
+    ts: bool,
+    index: Option<&ModuleIndex>,
+    allow_empty_lock: bool,
+) -> Result<bool, String> {
+    Ok(module_roots(dir, ts, index, allow_empty_lock)?
+        .iter()
+        .any(|(_, root)| {
+            let set = scan(root);
+            !set.candidates.is_empty() || !set.misnamed.is_empty()
+        }))
 }
 
 /// 收集各模块的 seed（dev: `src/<m>/`，release: `dist/<m>-<v>/`），按模块名排序。
 ///
-/// 模块根由 [`module_roots`] 定位（`index` 覆盖时模块根可不在首层，首层扫会**静默漏掉
-/// 种子**——评审（丁）：种子不灌且无报错比启动失败更坏）。
-pub fn collect(dir: &Path, index: Option<&ModuleIndex>, dialect: Dialect) -> Collected {
+/// 模块根由 [`module_roots`] 定位：release 只认 manifests.yaml 活跃版本锁，
+/// 不扫描历史版本目录（`index` 覆盖时按 `covers()` 逐树判定）。
+pub fn collect(
+    dir: &Path,
+    ts: bool,
+    index: Option<&ModuleIndex>,
+    dialect: Dialect,
+) -> Result<Collected, String> {
+    collect_with(dir, ts, index, dialect, false)
+}
+
+pub fn collect_with(
+    dir: &Path,
+    ts: bool,
+    index: Option<&ModuleIndex>,
+    dialect: Dialect,
+    allow_empty_lock: bool,
+) -> Result<Collected, String> {
     let mut out = Collected {
         files: Vec::new(),
         skipped: Vec::new(),
         misnamed: Vec::new(),
     };
-    for (name, root) in module_roots(dir, index) {
+    for (name, root) in module_roots(dir, ts, index, allow_empty_lock)? {
         let p = pick(&root, dialect);
         if let Some(f) = p.chosen {
             out.files.push((name.clone(), f));
@@ -205,7 +245,21 @@ pub fn collect(dir: &Path, index: Option<&ModuleIndex>, dialect: Dialect) -> Col
             out.misnamed.push((name.clone(), tag, f));
         }
     }
-    out
+    Ok(out)
+}
+
+/// 相对 `dir` 的诊断路径，避免把部署机绝对路径写进日志。
+fn rel_show(dir: &Path, p: &Path) -> String {
+    show(p.strip_prefix(dir).unwrap_or(p))
+}
+
+/// 从 `<module>-<version>` 目录名解析锁版本，供日志核对活跃版本。
+fn version_of(name: &str, root: &Path) -> Option<String> {
+    let dirname = root.file_name()?.to_string_lossy();
+    dirname
+        .strip_prefix(name)
+        .and_then(|rest| rest.strip_prefix('-'))
+        .map(str::to_string)
 }
 
 /// 提取 SQL 文本里 `CREATE TABLE` 的表名（去 `--` 行注释后扫描；
@@ -341,20 +395,33 @@ pub fn translate_insert<'a>(stmt: &'a str, d: Dialect) -> Cow<'a, str> {
     }
 }
 
-/// 启动重放（from_config 调用）：各模块按当前方言取 `seed.<tag>.sql` / `seed.sql`
-/// （目录名排序，方言件胜出、通用件兜底）。
+/// 启动重放（from_config 调用）：各活跃模块按当前方言取 `seed.<tag>.sql` / `seed.sql`
+/// （方言件胜出、通用件兜底，绝不双跑）。
+///
+/// release（`!ts`）**只重放 manifests.yaml 锁定的活跃版本目录**，历史版本目录一律不进
+/// 种子集合；缺锁/空锁（冷启动，非热更复用）或锁指向缺失/软链目录 → fail-closed，
+/// 绝不回退为全目录扫描。dev（`ts`）按首层模块目录宽松扫描。
 /// 无种子文件 → 静默返回；有种子但 default 库缺失 → warn 跳过；模块只有别的方言件
 /// 且无通用件 → warn 点名（该模块本轮无种子）。
-/// 三方言都重放（幂等靠 S006 门禁 + 方言改写 + SQL 自身）；先全量冲突检查（S002）
-/// 再执行——失败不落任何副作用。
+/// 先全量冲突检查（S002）再执行——失败不落任何副作用。
+#[allow(clippy::too_many_arguments)]
 pub async fn replay_all(
     default: Option<&Arc<dyn DataAccessor>>,
     dir: &Path,
+    ts: bool,
     index: Option<&ModuleIndex>,
+    allow_empty_lock: bool,
 ) -> Result<(), String> {
+    // 空锁门先于 `default=None` 早退：无 default 库的 release 站点同样会在
+    // build_route_tables 因空锁失败，不能在此静默跳过。复用 `active_modules`
+    // 的唯一真源，种子目录集合与路由/迁移/manifest 校验完全同源。
+    // allow_empty_lock 只给热更复用路径（卸载全部模块）；冷启动恒为 false。
+    if !ts && !allow_empty_lock {
+        crate::manifest::active_modules(dir, false)?;
+    }
     let Some(db) = default else {
         // 零 seed 的工程（静态站 / 纯 kv API）不该因为没配库而每次启动刷 warn。
-        if any_seed(dir, index) {
+        if any_seed(dir, ts, index, allow_empty_lock)? {
             tracing::warn!("seed skipped: no default db");
             eprintln!("warn: seed skipped (no default db)");
         }
@@ -367,7 +434,7 @@ pub async fn replay_all(
     let Some(dialect) = Dialect::known(&dialect_name) else {
         return Err(only_js::bridge::db_error::unsupported(&dialect_name, "seed").message);
     };
-    let plan = collect(dir, index, dialect);
+    let plan = collect_with(dir, ts, index, dialect, allow_empty_lock)?;
     // 缺口告警：模块只有**别的**方言的 seed 件、且没有通用件 → 该模块本轮没有种子。
     // 「模块没有 seed」是常态（业务模块大多不灌），不能全量 warn，只在这一种情形提示。
     if !plan.skipped.is_empty() {
@@ -439,7 +506,7 @@ pub async fn replay_all(
             owner.insert(leak_str(name), p.as_path());
         }
     }
-    // 逐语句只在失败时响（error）；成功按文件合并为一条统计（含语句数）。
+    // 逐语句只在失败时响（error）；成功按文件合并为一条统计（含版本、相对路径、语句数）。
     for (name, p, t) in &texts {
         let mut applied = 0usize;
         for (i, stmt) in split_statements(t).into_iter().enumerate() {
@@ -447,18 +514,20 @@ pub async fn replay_all(
             if let Err(e) = db.exec_with_params(&sql, &[]).await {
                 tracing::error!(
                     module = name,
-                    file = %show(p),
+                    file = %rel_show(dir, p),
                     seq = i,
                     stmt = %crate::migrate::log_snip(stmt),
                     "seed failed: {e}"
                 );
-                return Err(format!("seed {} (seq {i}): {e}", show(p)));
+                return Err(format!("seed {} (seq {i}): {e}", rel_show(dir, p)));
             }
             applied += 1;
         }
+        let version = version_of(name, p.parent().unwrap_or(dir));
         tracing::info!(
             module = name,
-            file = %show(p),
+            version = version.as_deref().unwrap_or(""),
+            file = %rel_show(dir, p),
             dialect = dialect.as_str(),
             stmts = applied,
             "seed ok"
@@ -786,7 +855,7 @@ mod tests {
             .connect("sqlite::memory:", root)
             .await
             .map_err(|e| e.to_string())?;
-        replay_all(Some(&db), dir, None).await?;
+        replay_all(Some(&db), dir, true, None, false).await?;
         db.query_with_params(
             "select name from sqlite_master where type='table' order by name",
             &[],
@@ -840,7 +909,7 @@ mod tests {
             t.join("src/u/seed.mysql.sql"),
             "INSERT IGNORE INTO t VALUES (1);",
         );
-        let plan = collect(&t.join("src"), None, Dialect::Sqlite);
+        let plan = collect(&t.join("src"), true, None, Dialect::Sqlite).unwrap();
         assert!(plan.files.is_empty(), "{:?}", plan.files);
         assert_eq!(plan.skipped.len(), 1, "{:?}", plan.skipped);
         assert_eq!(plan.skipped[0].0, "u");
@@ -857,7 +926,7 @@ mod tests {
             "INSERT IGNORE INTO t VALUES (1);",
         );
         write(t.join("src/u/seed.pg.sql"), "INSERT INTO t VALUES (1);");
-        let plan = collect(&t.join("src"), None, Dialect::Sqlite);
+        let plan = collect(&t.join("src"), true, None, Dialect::Sqlite).unwrap();
         let files: Vec<String> = plan
             .skipped
             .iter()
@@ -879,7 +948,7 @@ mod tests {
             t.join("src/u/SEED.MYSQL.SQL"),
             "INSERT IGNORE INTO t VALUES (1);",
         );
-        let plan = collect(&t.join("src"), None, Dialect::Postgres);
+        let plan = collect(&t.join("src"), true, None, Dialect::Postgres).unwrap();
         assert!(plan.files.is_empty(), "{:?}", plan.files);
         let tags: Vec<&str> = plan
             .misnamed
@@ -896,9 +965,9 @@ mod tests {
     fn any_seed_is_false_without_any_candidate() {
         let t = tmp("anys");
         std::fs::create_dir_all(t.join("src/u")).unwrap();
-        assert!(!any_seed(&t.join("src"), None));
+        assert!(!any_seed(&t.join("src"), true, None, false).unwrap());
         write(t.join("src/u/seed.sql"), "x;");
-        assert!(any_seed(&t.join("src"), None));
+        assert!(any_seed(&t.join("src"), true, None, false).unwrap());
         let _ = std::fs::remove_dir_all(&t);
     }
 
@@ -964,7 +1033,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&t);
         write(t.join("src/u/seed.sql"), "CREATE TABLE r (x);");
         // 无 default 库 → warn 跳过（有库时三方言都重放，无方言豁免）。
-        replay_all(None, &t, None).await.unwrap();
+        replay_all(None, &t, true, None, false).await.unwrap();
         let _ = std::fs::remove_dir_all(&t);
     }
 
@@ -1087,6 +1156,255 @@ mod tests {
         replay_modules(&db, &mods).await.unwrap();
         let rows = db.query("select count(*) as n from g").await.unwrap();
         assert_eq!(rows[0]["n"].as_i64().unwrap(), 2, "重放不得翻倍");
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    // ===== release 活跃版本锁（2026-12-23 权限回弹缺陷回归）====================
+
+    /// 构造 release 夹具：dist/manifests.yaml 仅锁 active_ver，历史目录写旧标记权限。
+    fn release_fixture(tag: &str, active_ver: &str, old_ver: &str) -> PathBuf {
+        let t = tmp(tag);
+        let dist = t.join("dist");
+        write(
+            dist.join("manifests.yaml"),
+            &format!("wiz-pm: {active_ver}\n"),
+        );
+        write(
+            dist.join(format!("wiz-pm-{active_ver}/manifest.yaml")),
+            &format!("name: wiz-pm\nversion: {active_ver}\ndesc: active\n"),
+        );
+        write(
+            dist.join(format!("wiz-pm-{active_ver}/seed.sql")),
+            "INSERT OR IGNORE INTO markers (k) VALUES ('sentinel.active.seed');",
+        );
+        write(
+            dist.join(format!("wiz-pm-{old_ver}/seed.sql")),
+            "INSERT OR IGNORE INTO markers (k) VALUES ('sentinel.old.seed');",
+        );
+        t
+    }
+
+    async fn markers(db: &Arc<dyn DataAccessor>) -> Vec<String> {
+        let rows = db.query("select k from markers order by k").await.unwrap();
+        rows.into_iter()
+            .map(|r| r["k"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// 字典序反向场景：历史 `0.6.55` 排在活跃 `0.6.283` 之后（原缺陷精确复现）。
+    /// 两次重启只执行活跃 seed，历史标记不存在。
+    #[tokio::test(flavor = "current_thread")]
+    async fn release_replay_only_active_version_when_old_sorts_after() {
+        let t = release_fixture("lock-after", "0.6.283", "0.6.55");
+        let db = seed_db(&t).await;
+        db.exec_with_params("CREATE TABLE markers (k TEXT PRIMARY KEY)", &[])
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            replay_all(Some(&db), &t.join("dist"), false, None, false)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            markers(&db).await,
+            vec!["sentinel.active.seed"],
+            "历史版本 seed 不得重放"
+        );
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    /// 字典序正向场景：历史 `0.5.8` 排在活跃 `0.6.283` 之前，同样只认锁。
+    #[tokio::test(flavor = "current_thread")]
+    async fn release_replay_only_active_version_when_old_sorts_before() {
+        let t = release_fixture("lock-before", "0.6.283", "0.5.8");
+        let db = seed_db(&t).await;
+        db.exec_with_params("CREATE TABLE markers (k TEXT PRIMARY KEY)", &[])
+            .await
+            .unwrap();
+        replay_all(Some(&db), &t.join("dist"), false, None, false)
+            .await
+            .unwrap();
+        assert_eq!(markers(&db).await, vec!["sentinel.active.seed"]);
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    /// 旧权限写回击穿：历史 seed 用 INSERT OR REPLACE 覆盖角色权限，重启两次
+    /// 角色权限表保持不变、旧 `.manage` 权限不出现。
+    #[tokio::test(flavor = "current_thread")]
+    async fn release_replay_does_not_restore_old_role_permission() {
+        let t = tmp("lock-rbac");
+        let dist = t.join("dist");
+        write(dist.join("manifests.yaml"), "wiz-pm: 0.6.283\n");
+        write(
+            dist.join("wiz-pm-0.6.283/manifest.yaml"),
+            "name: wiz-pm\nversion: 0.6.283\ndesc: active\n",
+        );
+        write(
+            dist.join("wiz-pm-0.6.283/seed.sql"),
+            "INSERT OR IGNORE INTO sys_role_permission (role, code) VALUES ('viewer', 'wiz-pm.project.view');",
+        );
+        write(
+            dist.join("wiz-pm-0.6.55/seed.sql"),
+            "INSERT OR REPLACE INTO sys_role_permission (role, code) VALUES ('viewer', 'wiz-pm.project.manage');",
+        );
+        let db = seed_db(&t).await;
+        db.exec_with_params(
+            "CREATE TABLE sys_role_permission (role TEXT, code TEXT, PRIMARY KEY (role, code))",
+            &[],
+        )
+        .await
+        .unwrap();
+        for _ in 0..2 {
+            replay_all(Some(&db), &dist, false, None, false)
+                .await
+                .unwrap();
+        }
+        let rows = db
+            .query("select role, code from sys_role_permission order by code")
+            .await
+            .unwrap();
+        let codes: Vec<&str> = rows.iter().map(|r| r["code"].as_str().unwrap()).collect();
+        assert_eq!(codes, vec!["wiz-pm.project.view"], "{codes:?}");
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    /// fail-closed：release 缺 manifests.yaml / 空锁 / 锁指向缺失活跃目录，
+    /// 即便存在历史版本目录也绝不回退全扫，且数据库零副作用。
+    #[tokio::test(flavor = "current_thread")]
+    async fn release_fail_closed_never_scans_history() {
+        for case in ["missing-lock", "empty-lock", "missing-active"] {
+            let t = tmp(&format!("fail-{case}"));
+            let dist = t.join("dist");
+            write(
+                dist.join("wiz-pm-0.6.55/seed.sql"),
+                "INSERT OR IGNORE INTO markers (k) VALUES ('sentinel.old.seed');",
+            );
+            match case {
+                "missing-lock" => {}
+                "empty-lock" => write(dist.join("manifests.yaml"), "{}\n"),
+                "missing-active" => {
+                    write(dist.join("manifests.yaml"), "wiz-pm: 0.6.283\n");
+                }
+                _ => unreachable!(),
+            }
+            let db = seed_db(&t).await;
+            db.exec_with_params("CREATE TABLE markers (k TEXT PRIMARY KEY)", &[])
+                .await
+                .unwrap();
+            let e = replay_all(Some(&db), &dist, false, None, false)
+                .await
+                .unwrap_err();
+            assert!(
+                e.contains("oj build") || e.contains("missing version dir"),
+                "{case}: {e}"
+            );
+            assert!(markers(&db).await.is_empty(), "{case}: 零副作用");
+            // 热更复用路径空锁合法放行（卸载全部模块）。
+            if case == "empty-lock" {
+                replay_all(Some(&db), &dist, false, None, true)
+                    .await
+                    .unwrap();
+                assert!(markers(&db).await.is_empty());
+            }
+            let _ = std::fs::remove_dir_all(&t);
+        }
+    }
+
+    /// 锁白名单 + 活跃目录软链击穿尝试：均须拒绝，不执行历史 seed。
+    #[tokio::test(flavor = "current_thread")]
+    async fn release_rejects_illegal_lock_and_symlinked_active_dir() {
+        let t = tmp("lock-guard");
+        let dist = t.join("dist");
+        write(
+            dist.join("wiz-pm-0.6.55/seed.sql"),
+            "INSERT OR IGNORE INTO markers (k) VALUES ('sentinel.old.seed');",
+        );
+        let db = seed_db(&t).await;
+        db.exec_with_params("CREATE TABLE markers (k TEXT PRIMARY KEY)", &[])
+            .await
+            .unwrap();
+
+        write(dist.join("manifests.yaml"), "wiz-pm: ../0.6.55\n");
+        assert!(
+            replay_all(Some(&db), &dist, false, None, false)
+                .await
+                .is_err()
+        );
+
+        write(dist.join("manifests.yaml"), "wiz-pm: 0.6.283\n");
+        #[cfg(unix)]
+        {
+            if std::os::unix::fs::symlink(dist.join("wiz-pm-0.6.55"), dist.join("wiz-pm-0.6.283"))
+                .is_ok()
+            {
+                let e = replay_all(Some(&db), &dist, false, None, false)
+                    .await
+                    .unwrap_err();
+                assert!(e.contains("symlink"), "{e}");
+            }
+        }
+        assert!(markers(&db).await.is_empty(), "击穿尝试须零副作用");
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    /// dev 树不读锁：无 manifests.yaml 仍按首层模块目录重放。
+    #[tokio::test(flavor = "current_thread")]
+    async fn dev_replay_ignores_manifests_lock() {
+        let t = tmp("dev-lock");
+        write(
+            t.join("src/u/seed.sql"),
+            "INSERT OR IGNORE INTO markers (k) VALUES ('sentinel.dev.seed');",
+        );
+        let db = seed_db(&t).await;
+        db.exec_with_params("CREATE TABLE markers (k TEXT PRIMARY KEY)", &[])
+            .await
+            .unwrap();
+        replay_all(Some(&db), &t.join("src"), true, None, false)
+            .await
+            .unwrap();
+        assert_eq!(markers(&db).await, vec!["sentinel.dev.seed"]);
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    /// 方言优先 + `oj migrate --with-seed` 同源：活跃目录仅执行方言件；
+    /// replay_modules 对 discover 给出的活跃模块集合也不碰历史目录。
+    #[tokio::test(flavor = "current_thread")]
+    async fn release_dialect_priority_and_with_seed_same_source() {
+        let t = tmp("lock-dial");
+        let dist = t.join("dist");
+        write(dist.join("manifests.yaml"), "wiz-pm: 0.6.283\n");
+        write(
+            dist.join("wiz-pm-0.6.283/manifest.yaml"),
+            "name: wiz-pm\nversion: 0.6.283\ndesc: active\n",
+        );
+        write(
+            dist.join("wiz-pm-0.6.283/seed.sql"),
+            "INSERT OR IGNORE INTO markers (k) VALUES ('sentinel.generic.seed');",
+        );
+        write(
+            dist.join("wiz-pm-0.6.283/seed.sqlite.sql"),
+            "INSERT OR IGNORE INTO markers (k) VALUES ('sentinel.sqlite.seed');",
+        );
+        write(
+            dist.join("wiz-pm-0.6.55/seed.sql"),
+            "INSERT OR IGNORE INTO markers (k) VALUES ('sentinel.old.seed');",
+        );
+        let db = seed_db(&t).await;
+        db.exec_with_params("CREATE TABLE markers (k TEXT PRIMARY KEY)", &[])
+            .await
+            .unwrap();
+        replay_all(Some(&db), &dist, false, None, false)
+            .await
+            .unwrap();
+        assert_eq!(markers(&db).await, vec!["sentinel.sqlite.seed"]);
+
+        let active = crate::manifest::discover(&dist, false, None).unwrap();
+        assert_eq!(active.len(), 1, "discover 只给活跃版本目录：{active:?}");
+        let res = replay_modules(&db, &active).await.unwrap();
+        assert_eq!(res.len(), 1);
+        assert!(res[0].ok);
+        assert_eq!(res[0].file.as_deref(), Some("seed.sqlite.sql"));
+        assert_eq!(markers(&db).await, vec!["sentinel.sqlite.seed"]);
         let _ = std::fs::remove_dir_all(&t);
     }
 }

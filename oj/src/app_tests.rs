@@ -203,6 +203,9 @@ fn platform_grants_squatting_protection() {
         .unwrap();
     }
     let dist = dir.join("dist");
+    // dist 是市场安装树（release 产物带 manifests.yaml 锁）：空锁即 fail-closed，
+    // 夹具补 `manifests.yaml=[]` 以复刻真实 dist 形态。
+    std::fs::write(dist.join("manifests.yaml"), "{}\n").unwrap();
     let proot = dir.join("platform-modules");
     let trees = vec![(dist.clone(), true), (proot.clone(), true)];
     let installed: std::collections::HashSet<String> = trees
@@ -387,6 +390,7 @@ fn platform_grants_sample_demo_assembles() {
     )
     .unwrap();
     std::fs::create_dir_all(dir.join("dist")).unwrap();
+    std::fs::write(dir.join("dist/manifests.yaml"), "{}\n").unwrap();
     std::fs::create_dir_all(dir.join("platform-root/ojm-demo")).unwrap();
     std::fs::write(
         dir.join("platform-root/ojm-demo/manifest.yaml"),

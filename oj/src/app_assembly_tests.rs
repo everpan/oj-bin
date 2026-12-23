@@ -10,7 +10,6 @@ use only_js::bridge::InMemoryKV;
 use only_js::bridge::blob::BlobRegistry;
 use only_js::bridge::platform::PlatformGrant;
 use only_js::bridge::{ModuleCtx, NamedRegistry, SchemaRegistry, SqlGuard, StableState};
-use std::collections::BTreeMap;
 
 /// 最小 StableState（仅 platform 授权 + 旧代装配；其余字段全空）——
 /// 抢注检查只读这两个面。
@@ -140,10 +139,18 @@ fn squatting_check_allows_predeployed_platform_module() {
 }
 
 /// Given: 空 manifests.yaml；When: 冷启动 → Err（忘跑 oj build）；复用路径 → Ok
-/// （合法「卸载全部模块」，D7 决策）。
+/// （合法「卸载全部模块」，D7 决策）。判据唯一真源为 manifest::active_modules。
 #[test]
 fn empty_lock_allowed_on_reuse_rejected_on_cold() {
-    let lock: BTreeMap<String, String> = BTreeMap::new();
-    assert!(release_route_lock_check(&lock, false).is_err());
-    assert!(release_route_lock_check(&lock, true).is_ok());
+    let t = std::env::temp_dir().join(format!("oj-empty-lock-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&t);
+    std::fs::create_dir_all(&t).unwrap();
+    std::fs::write(t.join("manifests.yaml"), "{}\n").unwrap();
+    assert!(crate::manifest::active_modules(&t, false).is_err());
+    assert!(
+        crate::manifest::active_modules(&t, true)
+            .unwrap()
+            .is_empty()
+    );
+    let _ = std::fs::remove_dir_all(&t);
 }

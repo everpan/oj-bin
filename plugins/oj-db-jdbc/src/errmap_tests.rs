@@ -2,7 +2,8 @@
 
 use crate::errmap::{classify, redact};
 
-/// SQLState class 表镜像 oj-db-mysql（plugins/oj-db-mysql/src/lib.rs `sqlstate_class`）：
+/// SQLState class 表与 mysql/postgres 共用 `oj_plugin_ffi::strings::sqlstate_class`
+/// （本文件钉死 jdbc 侧在此基础上不另加/不减项）：
 /// (sql_state, category, retryable, session_disposition)。
 #[test]
 fn sqlstate_class_table() {

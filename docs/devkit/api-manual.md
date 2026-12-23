@@ -275,8 +275,15 @@ version: "0.1.0"
   `OR IGNORE` / `OR REPLACE` / `ON CONFLICT`；mysql 件：`INSERT IGNORE` /
   `ON DUPLICATE KEY`；pg 件：`ON CONFLICT`），S006 按文件所属方言判定，
   不会把 mysql 写法拿到 pg 件上误判。
-- 成功日志打印实际执行的文件与方言：
-  `seed ok module=… file=… dialect=mysql stmts=N`。
+- 成功日志打印实际执行的模块、锁版本、相对路径与方言：
+  `seed ok module=… version=… file=… dialect=mysql stmts=N`。
+- **release 模式（v0.2.9 起）只重放 `manifests.yaml` 锁定的活跃版本目录**：历史版本目录
+  残留不再触发旧 seed（避免升级/重启后旧角色权限回弹）；`oj migrate --with-seed` 同口径。
+  空锁 `{}` / 坏锁 / 锁指向缺失或软链的版本目录 → **fail-closed**（退出码 1，错误文案形如
+  ``release mode: <dir>/manifests.yaml missing or empty — run oj build first``），绝不回退
+  扫描历史版本；活跃版本目录不得是软链。热更复用（空锁 = 卸载全部）不重放 seed。
+  dev(TS) 树无锁（`manifests.yaml` 整个文件不存在即判 dev，按首层模块目录扫描；此时日志
+  `version=` 为空串 `""`，因 dev 模块目录名不含 `-<version>` 后缀）。
 - `oj build` 不执行 seed（构建零磁盘副作用，db 用内存库）。
 
 ### dist 产物布局（预览）
@@ -4286,6 +4293,7 @@ ldap:                            # 不透明段里的 bind_pw 同样支持
 | `illegal module name '<n>'` / `illegal version '<v>'` | （v0.1.85）`--module-root` 递归发现期白名单（name：`[A-Za-z0-9_-]`；version：`[A-Za-z0-9._-]`、拒连续点）——它们要进产物目录名与路由 pattern，不留给运行期 |
 | `--module-root` 下嵌套 manifest.yaml | （v0.1.85）S008：模块根之下再出现 `manifest.yaml` 即报（嵌套会改写别名锚点）；`too many module roots (> 上限)` 同理——确认指向的是模块树而非仓库根 |
 
+| release 启动 `manifests.yaml missing or empty` / `lock points to missing version dir` / `lock points to symlinked version dir` | （v0.2.9）seed 重放与路由同口径 fail-closed（退出码 1）：只重放锁定的活跃版本目录，不回退扫描历史版本目录；先 `oj build` 刷新锁与活跃目录，活跃目录不得是软链；热更复用空锁放行 |
 | `server.html_meta_handler` 未命中 GET 路由 | `server.html_meta_handler: "…" 不在路由表（拼错了？）` / `未映射 GET 方法` 退出（v0.1.25；后果只在爬虫侧可见，故不留到运行期） |
 | config 里有 `ENC[…]` 但找不到私钥 / 解密失败 | `config has ENC[...] sealed values but …` 退出（v0.1.33；**不静默把密文当明文用**） |
 | `vars:` 段值不是标量（嵌套 map/list） | 解析期报错（值只能是字符串/数字/布尔） |

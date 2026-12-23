@@ -16,6 +16,38 @@
 
 详见 `docs/devkit/README.md`「版本同步要求」。
 
+## 下一版（v0.2.9，未打标签）
+
+- **修复：release 冷启动 seed 重放只执行 `manifests.yaml` 活跃版本，历史版本目录不再重放**：
+  此前 `seed::replay_all` 直接扫 API 根目录全部首层子目录并按目录名字典序重放 `seed*.sql`，
+  未按 `dist/api/manifests.yaml` 锁过滤；历史版本目录（如 `wiz-pm-0.6.55` 字典序排在
+  `wiz-pm-0.6.283` 之后）的旧种子会在每次启动/升级后把旧角色权限无审计写回。现改为：
+  release 树复用 `manifest::discover` 只重放锁定的活跃版本目录（dev 树维持首层宽松扫描），
+  `manifest::discover` 补齐锁键/版本白名单校验与拒绝活跃目录级软链；release 冷启动缺
+  `manifests.yaml` / 空锁 / 锁指向缺失目录时 **fail-closed**（`manifests.yaml missing or
+  empty — run `oj build` first`，退出码 1），绝不回退扫描历史版本；热更复用路径空锁仍放行。
+  成功日志 `seed ok` 增 `version=` 与相对 `file=`，便于核对实际执行的活跃版本。
+  `oj migrate --with-seed` 同源（已走 `discover`）。`docs/devkit/` 四件已同步。
+  - 补齐 `manifest::discover` 的 release 分支为 fail-closed（空锁 / 坏锁 / 锁指向缺失或软链
+    目录一律 `Err`，此前 migrate/fixture/schema diff 走 `allow_empty=true` 会放行空锁）；
+    `oj migrate --with-seed` / `oj schema diff` 冷启动同样在迁移前报错且数据库零副作用。
+  - `-d/--module-root` 覆盖目录时 mode 判定（`ts = !is_release(&dir)`）改以覆盖后的 `dir`
+    自身为准（此前看 config 主挂载，`-d dist` 指向缺锁产物树会被误判为 dev 树绕开锁门）；
+    `manifests.yaml` 整个文件缺失的目录仍按 dev 树处理。
+  - `sqlstate_class` 下沉共享到 `oj_plugin_ffi::strings`（mysql / postgres / jdbc 三插件共用），
+    `0A`（unsupported）对 mysql/pg 为行为超集（此前落 internal），已补插件单测与
+    `docs/devkit/plugins/` 类表述；jdbc `errmap::redact` 与宿主 `redact_text` 的差异
+    （要求 `:` 前有凭据形态、终止符含 `,<>()` 且不在 `/` 停）属刻意保留，注释已说明。
+- **修复：`bootstrap.js` 漏导入 4 个已注册 op，导致 `ws.broadcast(room, 二进制)` 与
+  `ws.roomStateSet/Get/Del` 运行期抛 `ReferenceError`**：`op_ws_broadcast_bin` /
+  `op_ws_room_state_set` / `op_ws_room_state_get` / `op_ws_room_state_del` 已在 Rust
+  侧注册并在 `ws.*` 包装中调用，但未列入 `ext:core/ops` 的 import 块。现补齐导入，并加
+  `bootstrap_js_imports_every_op_it_calls` 静态守卫与 `ws_gateway_tests` 全链回归钉死。
+- **修复：MySQL 下 `db_seq::next_seq_value`（`job_lease` fencing token 取号）必报
+  `db.nextSeq: no value returned`**：`seq_next` 内部已 `pick_v` 解包出 `v` 字段值，MySQL 分支
+  又把它包成单元素数组二次 `pick_v`，对数值 `.get("v")` 恒为 None，导致 MySQL 上任务租约
+  fencing token 分配恒失败。现 MySQL 分支直接使用已解包值，补 `db_seq_gateway_tests` 三方言回归。
+
 ## v0.2.8
 
 - **修复/增强：supervisor 形态装/卸/升级模块免手动重启（force 恒物理换代 + manifests 锁 diff）**：

@@ -474,6 +474,62 @@ fn sqlx_category_maps_io_to_connection_and_close() {
     assert_eq!((cat, retry, disp), ("connection", true, "close"));
 }
 
+/// 测试替身：非约束类（不覆盖 UniqueViolation 等 ErrorKind 族）的数据库错误，只控 SQLSTATE 码。
+struct SqlStateErr(&'static str);
+
+impl std::fmt::Display for SqlStateErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "mock db error ({})", self.0)
+    }
+}
+
+impl std::fmt::Debug for SqlStateErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SqlStateErr({:?})", self.0)
+    }
+}
+
+impl std::error::Error for SqlStateErr {}
+
+impl sqlx::error::DatabaseError for SqlStateErr {
+    fn message(&self) -> &str {
+        "mock db error"
+    }
+
+    fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+        Some(std::borrow::Cow::Borrowed(self.0))
+    }
+
+    fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+        self
+    }
+
+    fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+        self
+    }
+
+    fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+        self
+    }
+
+    fn kind(&self) -> sqlx::error::ErrorKind {
+        sqlx::error::ErrorKind::Other
+    }
+}
+
+/// SQLSTATE 分类表（v0.2.9 共享自 `oj_plugin_ffi::strings::sqlstate_class`）经
+/// `sqlx::Error::Database` 臂透传到本插件的 `sqlx_category`：非约束类按 class 归类，
+/// 其中 `0A`（unsupported）是 JDBC 标准类，mysql 此前未收录（会落 internal），v0.2.9
+/// 起与 jdbc 同表多认这一类；未知码仍落 internal。
+#[test]
+fn sqlx_category_maps_sqlstate_class_and_unsupported_0a() {
+    let mk = |code| sqlx::Error::database(SqlStateErr(code));
+    assert_eq!(sqlx_category(&mk("0A000")), ("unsupported", false, "keep"));
+    assert_eq!(sqlx_category(&mk("22012")), ("internal", false, "keep"));
+    assert_eq!(sqlx_category(&mk("42000")), ("syntax", false, "keep"));
+    assert_eq!(sqlx_category(&mk("08006")), ("connection", true, "close"));
+}
+
 /// 大整数参数（v0.1.22）：`toBigInt()` 的标记形态 → i64 → bigint 列，精确往返。
 /// env-gated：`OJ_TEST_MYSQL=mysql://…`；未设 env 直接跳过（不进网络）。
 #[tokio::test(flavor = "multi_thread")]
