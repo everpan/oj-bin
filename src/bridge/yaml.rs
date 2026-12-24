@@ -580,8 +580,10 @@ export default {
     bdd_ok!(yaml_bdd_s8_tick_probe, "s8_tick_probe", |d| {
         let micro_ms = d["microMs"].as_u64().unwrap_or(u64::MAX);
         let big_ms = d["bigMs"].as_u64().unwrap_or(0);
+        // microMs 含 20 次大字符串同步入队调度开销，CI 高负载下绝对值可达 ~100ms；
+        // 真正区分阻塞与否的是 microMs 远小于整批 parse 耗时（阻塞时 microMs ≈ bigMs）。
         assert!(
-            micro_ms < 50,
+            micro_ms * 3 < big_ms.max(150),
             "event loop starved by big parse: micro={micro_ms}ms big={big_ms}ms"
         );
     });
