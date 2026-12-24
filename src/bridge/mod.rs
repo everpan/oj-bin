@@ -477,7 +477,7 @@ mod predict_tests;
 #[path = "vector_tests.rs"]
 mod vector_tests;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "cdp_fake_tests.rs"]
 mod cdp_fake_tests;
 

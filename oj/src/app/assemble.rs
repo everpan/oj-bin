@@ -175,6 +175,7 @@ pub(super) async fn build_schema_and_modules(
     guard: SqlGuard,
     shared_allow: &[String],
     module_index: Option<&ModuleIndex>,
+    allow_empty_lock: bool,
 ) -> Result<
     (
         SchemaRegistry,
@@ -188,7 +189,7 @@ pub(super) async fn build_schema_and_modules(
     let mut module_owner: std::collections::HashMap<String, PathBuf> =
         std::collections::HashMap::new();
     for (dir, ts) in trees {
-        for (name, mdir) in manifest::discover(dir, *ts, module_index)? {
+        for (name, mdir) in manifest::discover_inner(dir, *ts, module_index, allow_empty_lock)? {
             if let Some(prev) = module_owner.get(&name) {
                 return Err(format!(
                     "module {name:?} declared in multiple places ({} and {}) — module names must be unique across api mounts",
@@ -827,8 +828,14 @@ async fn assemble_data_plane(
     let ownership_deny = ownership_deny_of(cfg)?;
     let sql_guard = sql_guard_of(cfg);
     // §4.8 归属图 + SchemaRegistry 复活。
-    let (registry, modules) =
-        build_schema_and_modules(trees, sql_guard, &cfg.tenant.shared_allow, module_index).await?;
+    let (registry, modules) = build_schema_and_modules(
+        trees,
+        sql_guard,
+        &cfg.tenant.shared_allow,
+        module_index,
+        false,
+    )
+    .await?;
     // platform 段装配（ojm 批次）：受控挂载根校验 + 抢注防护（特权名 ∩ 安装树
     // 模块名，豁免受控根产物 → fail-fast）+ grants 冻结。必须在
     // build_schema_and_modules 之后——安装树模块名集合取自其产物。

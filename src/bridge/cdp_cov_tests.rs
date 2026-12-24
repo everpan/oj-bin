@@ -1,7 +1,10 @@
 use super::*;
+#[cfg(unix)]
 use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 
+#[cfg(unix)]
 const COV_FAKE_CHROME: &str = r###"#!/usr/bin/env python3
 import base64, json, os, sys
 
@@ -71,6 +74,7 @@ while True:
         send({"id": mid, "result": result})
 "###;
 
+#[cfg(unix)]
 fn cov_chrome(mode: &str) -> (std::sync::Arc<ChromeManager>, std::path::PathBuf) {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let root = std::env::temp_dir().join(format!(
@@ -121,6 +125,7 @@ fn chrome_error_display_all_variants() {
 }
 
 #[test]
+#[cfg(unix)]
 fn navigate_stale_reuse_residual_target_and_slow_ready_poll() {
     let (mgr, root) = cov_chrome("ok");
     let inst = mgr.launch().expect("launch");
@@ -143,6 +148,7 @@ fn navigate_stale_reuse_residual_target_and_slow_ready_poll() {
 }
 
 #[test]
+#[cfg(unix)]
 fn create_tab_attach_missing_session_closes_new_target() {
     let (mgr, root) = cov_chrome("attach_fail");
     let inst = mgr.launch().expect("launch");
@@ -155,13 +161,16 @@ fn create_tab_attach_missing_session_closes_new_target() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[cfg(unix)]
 struct BadReader;
+#[cfg(unix)]
 impl Read for BadReader {
     fn read(&mut self, _b: &mut [u8]) -> std::io::Result<usize> {
         Err(std::io::Error::other("read-err"))
     }
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn close_current_and_stderr_tail_and_unix_pipe_helpers() {
     let (mgr, root) = cov_chrome("ok");

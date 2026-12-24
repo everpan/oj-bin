@@ -319,7 +319,7 @@ pub fn discover(
     discover_inner(dir, ts, index, false)
 }
 
-fn discover_inner(
+pub(crate) fn discover_inner(
     dir: &Path,
     ts: bool,
     index: Option<&ModuleIndex>,

@@ -1145,6 +1145,6 @@ fn is_executable_file(p: &std::path::Path) -> bool {
 #[path = "exec_tests.rs"]
 mod tests;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "exec_extra_tests.rs"]
 mod extra_tests;

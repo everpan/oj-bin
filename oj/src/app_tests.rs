@@ -751,7 +751,7 @@ async fn build_schema_rejects_cross_tree_module_name_dup() {
         .unwrap();
     }
     let trees = vec![(dirs[0].clone(), true), (dirs[1].clone(), true)];
-    let e = build_schema_and_modules(&trees, only_js::bridge::SqlGuard::Off, &[], None)
+    let e = build_schema_and_modules(&trees, only_js::bridge::SqlGuard::Off, &[], None, false)
         .await
         .err()
         .unwrap_or_else(|| panic!("expected cross-tree dup error"));
@@ -759,7 +759,7 @@ async fn build_schema_rejects_cross_tree_module_name_dup() {
     // 同一树两份没问题（不触发跨树重名）。
     let trees = vec![(dirs[0].clone(), true)];
     assert!(
-        build_schema_and_modules(&trees, only_js::bridge::SqlGuard::Off, &[], None)
+        build_schema_and_modules(&trees, only_js::bridge::SqlGuard::Off, &[], None, false)
             .await
             .is_ok()
     );

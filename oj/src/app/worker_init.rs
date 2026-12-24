@@ -145,6 +145,8 @@ impl App {
                 sql_guard,
                 &cfg.tenant.shared_allow,
                 module_index.as_deref(),
+                // 热更复用影子装配同样允许「卸载全部模块」的空锁（与路由层 reused 同口径）。
+                reused,
             )
             .await?;
             let asm = PerGenAssembly {
