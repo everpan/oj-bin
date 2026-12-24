@@ -221,11 +221,7 @@ static EV_VT: EventBrokerVtable = EventBrokerVtable {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn blob_ffi_all_methods_and_fallbacks() {
     assert!(plugin_file_name("foo").contains("foo"));
-    assert!(is_plugin_file(Path::new(if cfg!(target_os = "macos") {
-        "libfoo.dylib"
-    } else {
-        "libfoo.so"
-    })));
+    assert!(is_plugin_file(Path::new(&plugin_file_name("foo"))));
     assert!(!triple().is_empty());
     assert_eq!(
         ffi_err("ctx", "blob:auth: denied").to_string(),

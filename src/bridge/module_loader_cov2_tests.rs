@@ -17,11 +17,12 @@ fn pure_path_helpers_and_resolve_relative_tails() {
         normalize_lexically(Path::new("../x")),
         PathBuf::from("../x")
     );
-    assert!(
-        referrer_dir("file:///tmp/ojcov/src/mod/a.ts?v=12")
-            .unwrap()
-            .ends_with("src/mod")
-    );
+    let ref_url = if cfg!(windows) {
+        "file:///C:/tmp/ojcov/src/mod/a.ts?v=12"
+    } else {
+        "file:///tmp/ojcov/src/mod/a.ts?v=12"
+    };
+    assert!(referrer_dir(ref_url).unwrap().ends_with("src/mod"));
     assert!(referrer_dir("not a url").is_err());
     assert!(referrer_dir("ojshim:node:fs").is_err());
 
