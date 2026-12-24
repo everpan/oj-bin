@@ -2,8 +2,9 @@
 
 #![cfg(unix)]
 
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 fn free_port() -> u16 {
@@ -90,6 +91,39 @@ fn child_pids(parent: u32) -> Vec<u32> {
         .lines()
         .filter_map(|l| l.trim().parse().ok())
         .collect()
+}
+
+/// 等 supervisor 打印初始 `oj serve listening on`：该行在初始全部 `respawn_slot`
+/// 完成（各槽已 Ready）之后才输出。只看 `child_pids` 数量只能证明进程已 fork，
+/// 高负载下 worker 还没读完 manifests.yaml，此时改锁会让初始 boot 失败拖垮 supervisor。
+fn wait_initial_listening(child: &mut Child) {
+    let stdout = child.stdout.take().expect("supervisor stdout piped");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let ready = line.contains("oj serve listening on");
+                    if tx.send(ready).is_err() || ready {
+                        break;
+                    }
+                }
+            }
+        }
+        let mut buf = [0u8; 8192];
+        while matches!(reader.read(&mut buf), Ok(n) if n > 0) {}
+    });
+    loop {
+        match rx.recv_timeout(Duration::from_secs(60)) {
+            Ok(true) => return,
+            Ok(false) => continue,
+            Err(e) => panic!("supervisor initial listening wait failed: {e}"),
+        }
+    }
 }
 
 async fn wait_http(port: u16, deadline: Duration) -> serde_json::Value {
@@ -427,17 +461,19 @@ async fn given_release_dist_when_module_upgraded_then_force_reload_rolls_and_rep
     run_build(&src, &dist);
     let port = free_port();
     write_yaml_config(&tmp.0, port, 2, "v1", &dist, &tmp.0.join("app.db")).unwrap();
-    let child = Guard(
+    let mut child = Guard(
         Command::new(env!("CARGO_BIN_EXE_oj"))
             .arg("serve")
             .arg("-c")
             .arg(tmp.0.join("config.yaml"))
             .arg("--api-path")
             .arg(&dist)
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap(),
     );
     let sup_pid = child.0.id();
+    wait_initial_listening(&mut child.0);
     let url = format!("http://127.0.0.1:{port}/v1/api/ping/");
     assert_eq!(
         wait_http(port, Duration::from_secs(30)).await["data"]["mark"],
@@ -561,17 +597,19 @@ async fn given_broken_manifests_when_force_reload_then_pre_flight_400_and_no_rol
     run_build(&src, &dist);
     let port = free_port();
     write_yaml_config(&tmp.0, port, 2, "v1", &dist, &tmp.0.join("app.db")).unwrap();
-    let child = Guard(
+    let mut child = Guard(
         Command::new(env!("CARGO_BIN_EXE_oj"))
             .arg("serve")
             .arg("-c")
             .arg(tmp.0.join("config.yaml"))
             .arg("--api-path")
             .arg(&dist)
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap(),
     );
     let sup_pid = child.0.id();
+    wait_initial_listening(&mut child.0);
     assert_eq!(
         wait_http(port, Duration::from_secs(30)).await["data"]["mark"],
         "code-v1"
@@ -624,17 +662,19 @@ async fn given_module_dir_incomplete_when_force_reload_then_rollback_500_and_old
     run_build(&src, &dist);
     let port = free_port();
     write_yaml_config(&tmp.0, port, 2, "v1", &dist, &tmp.0.join("app.db")).unwrap();
-    let child = Guard(
+    let mut child = Guard(
         Command::new(env!("CARGO_BIN_EXE_oj"))
             .arg("serve")
             .arg("-c")
             .arg(tmp.0.join("config.yaml"))
             .arg("--api-path")
             .arg(&dist)
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap(),
     );
     let sup_pid = child.0.id();
+    wait_initial_listening(&mut child.0);
     assert_eq!(
         wait_http(port, Duration::from_secs(30)).await["data"]["mark"],
         "code-v1"
