@@ -721,8 +721,10 @@ pub async fn op_db_query_begin(
         let mut meter = super::db_quota::ByteMeter::new(max_result_bytes, on_exceed);
         let res = match timeout_ms {
             Some(ms) => {
-                let mut fut = Box::pin(da.query_cancelable(&norm, &params, &mut meter, &shared));
-                let mut delay = Box::pin(tokio::time::sleep(std::time::Duration::from_millis(ms)));
+                let mut fut =
+                    std::pin::pin!(da.query_cancelable(&norm, &params, &mut meter, &shared));
+                let mut delay =
+                    std::pin::pin!(tokio::time::sleep(std::time::Duration::from_millis(ms)));
                 let mut timed_out = false;
                 loop {
                     tokio::select! {
@@ -805,8 +807,9 @@ pub async fn op_db_exec_begin(
     tokio::spawn(async move {
         let res = match timeout_ms {
             Some(ms) => {
-                let mut fut = Box::pin(da.exec_cancelable(&norm, &params, &shared));
-                let mut delay = Box::pin(tokio::time::sleep(std::time::Duration::from_millis(ms)));
+                let mut fut = std::pin::pin!(da.exec_cancelable(&norm, &params, &shared));
+                let mut delay =
+                    std::pin::pin!(tokio::time::sleep(std::time::Duration::from_millis(ms)));
                 let mut timed_out = false;
                 loop {
                     tokio::select! {
