@@ -934,8 +934,11 @@ mod tests {
         let mod_dir = t.join("src/app/api/_platform");
         write(mod_dir.join("seed.sql"), "INSERT INTO users VALUES (1);");
         write(t.join("src/app/other.txt"), "x");
-        let base = std::fs::canonicalize(t.join("src")).unwrap();
-        let root = std::fs::canonicalize(&mod_dir).unwrap();
+        // ModuleIndex.base/root 产品口径为 canonical + 去 verbatim（Windows canonicalize 带 \\?\ 前缀，covers 左侧剥前缀比对）
+        let canon =
+            |p: PathBuf| only_js::bridge::strip_verbatim(&std::fs::canonicalize(p).unwrap());
+        let base = canon(t.join("src"));
+        let root = canon(mod_dir.clone());
         let mut modules = std::collections::BTreeMap::new();
         modules.insert(
             "_platform".to_string(),
@@ -965,8 +968,10 @@ mod tests {
             t.join("other/second/seed.sql"),
             "INSERT INTO other_t VALUES (2);",
         );
-        let base = std::fs::canonicalize(t.join("src")).unwrap();
-        let root = std::fs::canonicalize(t.join("src/a/api/_platform")).unwrap();
+        let canon =
+            |p: PathBuf| only_js::bridge::strip_verbatim(&std::fs::canonicalize(p).unwrap());
+        let base = canon(t.join("src"));
+        let root = canon(t.join("src/a/api/_platform"));
         let mut modules = std::collections::BTreeMap::new();
         modules.insert(
             "_platform".to_string(),
