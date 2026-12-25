@@ -957,8 +957,14 @@ mod tests {
     #[test]
     fn dev_module_root_index_does_not_cross_trees() {
         let t = tmp("idxdev2");
-        write(t.join("src/a/api/_platform/seed.sql"), "INSERT INTO users VALUES (1);");
-        write(t.join("other/second/seed.sql"), "INSERT INTO other_t VALUES (2);");
+        write(
+            t.join("src/a/api/_platform/seed.sql"),
+            "INSERT INTO users VALUES (1);",
+        );
+        write(
+            t.join("other/second/seed.sql"),
+            "INSERT INTO other_t VALUES (2);",
+        );
         let base = std::fs::canonicalize(t.join("src")).unwrap();
         let root = std::fs::canonicalize(t.join("src/a/api/_platform")).unwrap();
         let mut modules = std::collections::BTreeMap::new();
@@ -971,7 +977,8 @@ mod tests {
             },
         );
         let idx = ModuleIndex { base, modules };
-        let plan = collect_with(&t.join("other"), true, Some(&idx), Dialect::Sqlite, false).unwrap();
+        let plan =
+            collect_with(&t.join("other"), true, Some(&idx), Dialect::Sqlite, false).unwrap();
         assert_eq!(plan.files.len(), 1, "{:?}", plan.files);
         assert_eq!(plan.files[0].0, "second");
         let _ = std::fs::remove_dir_all(&t);
