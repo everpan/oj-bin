@@ -6353,8 +6353,8 @@ grep 'seed ok' logs/*.log             # seed ok module=wiz-pm version=0.6.283 fi
 
 要点（v0.2.9 起）：
 - release 启动与 `oj migrate --with-seed` 都只按 `manifests.yaml` 活跃版本锁重放 seed，
-  历史版本目录残留不会再触发旧 seed；dev(TS) 树无锁，仍按首层模块目录扫描。
+  历史版本目录残留不会再触发旧 seed；dev(TS) 树无锁：`--module-root` 有索引覆盖时按索引模块根，否则按首层模块目录扫描。
 - 空锁 `{}` / 坏锁 / 锁指向缺失或软链的版本目录 → fail-closed（退出码 1，错误文案形如
   ``release mode: <dir>/manifests.yaml missing or empty — run oj build first``），不回退扫
-  历史；热更复用空锁放行；dev 树无 `manifests.yaml` 仍按首层模块目录扫描（日志 `version=""`）。
+  历史；热更复用空锁放行；dev 树无 `manifests.yaml`：有 `ModuleIndex` 覆盖按索引模块根，否则按首层模块目录扫描（日志 `version=""`）。
 - 活跃版本目录不得是软链；回滚时还原旧锁与旧 oj 二进制，数据库权限需靠 DB 备份恢复。

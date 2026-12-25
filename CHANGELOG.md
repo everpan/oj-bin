@@ -16,6 +16,16 @@
 
 详见 `docs/devkit/README.md`「版本同步要求」。
 
+## v0.2.10
+
+- **修复：dev `--module-root` 启动种子重放漏执行（0.2.9 回归）**：0.2.9 给 `seed::module_roots`
+  引入 release/dev 分流时，dev（`ts`）分支改为硬扫挂载目录首层子目录且丢弃 `ModuleIndex`，
+  导致 `--module-root src`（尤其模块根不在首层的聚合布局 `src/app/api/<mod>`）下 `oj serve`
+  找不到任何 `seed.sql`、静默跳过种子重放——全新 dev 库迁移后 `users` 为空、登录恒 401。
+  现 dev 分支在 `manifest::covers(index, dir)` 命中本树时恢复按索引返回模块根（与 0.2.3 一致），
+  未覆盖的其他挂载树仍走首层扫描互不污染；release（`!ts`）锁语义不变。回归测试
+  `dev_module_root_index_used_for_nested_seed` / `dev_module_root_index_does_not_cross_trees` 钉死。
+
 ## v0.2.9
 
 - **修复：release 冷启动 seed 重放只执行 `manifests.yaml` 活跃版本，历史版本目录不再重放**：

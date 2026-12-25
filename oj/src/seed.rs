@@ -177,6 +177,15 @@ fn module_roots(
         }
         return crate::manifest::discover(dir, false, index);
     }
+    // dev 的 --module-root 模块根可不在 dir 首层（如聚合容器 src/app/api/<mod>）：
+    // 索引覆盖本树时必须按索引取模块根，否则首层扫描静默漏掉 seed（0.2.9 回归）。
+    if let Some(idx) = crate::manifest::covers(index, dir) {
+        return Ok(idx
+            .modules
+            .iter()
+            .map(|(n, e)| (n.clone(), e.root.clone()))
+            .collect());
+    }
     let Ok(rd) = std::fs::read_dir(dir) else {
         return Ok(Vec::new());
     };
@@ -914,6 +923,57 @@ mod tests {
         assert_eq!(plan.skipped.len(), 1, "{:?}", plan.skipped);
         assert_eq!(plan.skipped[0].0, "u");
         assert!(plan.skipped[0].1.ends_with("seed.mysql.sql"));
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    /// 回归（0.2.9 dev 种子漏灌）：--module-root 下模块根不在 src 首层（如聚合容器 src/app/api/<mod>），
+    /// dev 分支必须经 ModuleIndex 定位模块根，否则扫 dir 首层拿不到 seed.sql、全新库静默无用户。
+    #[test]
+    fn dev_module_root_index_used_for_nested_seed() {
+        let t = tmp("idxdev");
+        let mod_dir = t.join("src/app/api/_platform");
+        write(mod_dir.join("seed.sql"), "INSERT INTO users VALUES (1);");
+        write(t.join("src/app/other.txt"), "x");
+        let base = std::fs::canonicalize(t.join("src")).unwrap();
+        let root = std::fs::canonicalize(&mod_dir).unwrap();
+        let mut modules = std::collections::BTreeMap::new();
+        modules.insert(
+            "_platform".to_string(),
+            only_js::bridge::ModuleEntry {
+                root: root.clone(),
+                version: "0.1.0".into(),
+                prefix: "_platform".into(),
+            },
+        );
+        let idx = ModuleIndex { base, modules };
+        let plan = collect_with(&t.join("src"), true, Some(&idx), Dialect::Sqlite, false).unwrap();
+        assert_eq!(plan.files.len(), 1, "{:?}", plan.files);
+        assert_eq!(plan.files[0].1, root.join("seed.sql"));
+        assert_eq!(plan.files[0].0, "_platform");
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    /// 多挂载隔离：index 只覆盖其 base 树，另一棵挂载树不得误用前一棵树的模块清单。
+    #[test]
+    fn dev_module_root_index_does_not_cross_trees() {
+        let t = tmp("idxdev2");
+        write(t.join("src/a/api/_platform/seed.sql"), "INSERT INTO users VALUES (1);");
+        write(t.join("other/second/seed.sql"), "INSERT INTO other_t VALUES (2);");
+        let base = std::fs::canonicalize(t.join("src")).unwrap();
+        let root = std::fs::canonicalize(t.join("src/a/api/_platform")).unwrap();
+        let mut modules = std::collections::BTreeMap::new();
+        modules.insert(
+            "_platform".to_string(),
+            only_js::bridge::ModuleEntry {
+                root,
+                version: "0.1.0".into(),
+                prefix: "_platform".into(),
+            },
+        );
+        let idx = ModuleIndex { base, modules };
+        let plan = collect_with(&t.join("other"), true, Some(&idx), Dialect::Sqlite, false).unwrap();
+        assert_eq!(plan.files.len(), 1, "{:?}", plan.files);
+        assert_eq!(plan.files[0].0, "second");
         let _ = std::fs::remove_dir_all(&t);
     }
 

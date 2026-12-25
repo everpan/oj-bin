@@ -282,7 +282,7 @@ version: "0.1.0"
   空锁 `{}` / 坏锁 / 锁指向缺失或软链的版本目录 → **fail-closed**（退出码 1，错误文案形如
   ``release mode: <dir>/manifests.yaml missing or empty — run oj build first``），绝不回退
   扫描历史版本；活跃版本目录不得是软链。热更复用（空锁 = 卸载全部）不重放 seed。
-  dev(TS) 树无锁（`manifests.yaml` 整个文件不存在即判 dev，按首层模块目录扫描；此时日志
+  dev(TS) 树无锁（`manifests.yaml` 整个文件不存在即判 dev，`--module-root` 有索引覆盖按索引模块根、否则按首层模块目录扫描；此时日志
   `version=` 为空串 `""`，因 dev 模块目录名不含 `-<version>` 后缀）。
 - `oj build` 不执行 seed（构建零磁盘副作用，db 用内存库）。
 
